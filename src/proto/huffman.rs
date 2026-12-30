@@ -1,12 +1,3 @@
-//! The HPACK Huffman code (RFC 7541 Appendix B) and its decoder.
-//!
-//! Decoding looks the next 8 bits up in a table built at compile time from the code: the
-//! symbol they start with and the length of its code, so a symbol costs one lookup and no
-//! branch that depends on it. The symbols with longer codes, which header fields rarely have,
-//! are found by their length: the code is canonical, so all of one length are consecutive
-//! numbers, above those of every shorter one.
-
-/// `(code, bits)` per symbol, the code right-aligned; entry 256 is EOS.
 const CODES: [(u32, u8); 257] = [
     (0x1ff8, 13),
     (0x7fffd8, 23),
@@ -268,13 +259,10 @@ const CODES: [(u32, u8); 257] = [
 ];
 
 const EOS: usize = 256;
-/// The bits of the longest code.
 const LONGEST: usize = 30;
 
-/// What 8 bits start with, when it is a whole code.
 struct Short {
     symbol: [u8; 256],
-    /// The length of the code, or 0 when it is longer than 8 bits.
     bits: [u8; 256],
 }
 
@@ -301,7 +289,6 @@ impl Short {
         short
     }
 
-    /// The symbol whose code `next` starts with and the length of the code, 0 for a long one.
     #[inline(always)]
     fn at(&self, next: u64) -> (u8, usize) {
         let top = (next >> 56) as usize;
@@ -309,18 +296,13 @@ impl Short {
     }
 }
 
-/// The codes of one length.
 #[derive(Clone, Copy)]
 struct Length {
-    /// The first of them.
     first: u32,
-    /// How many there are.
     count: u32,
-    /// Where their symbols start in [`BY_LENGTH`].
     from: u32,
 }
 
-/// The symbols in the order of their codes, and where those of each length are.
 const fn by_length() -> ([u16; CODES.len()], [Length; LONGEST + 1]) {
     let mut symbols = [0; CODES.len()];
     let mut lengths = [Length {
@@ -355,7 +337,6 @@ const fn by_length() -> ([u16; CODES.len()], [Length; LONGEST + 1]) {
 static SHORT: Short = Short::new();
 static BY_LENGTH: ([u16; CODES.len()], [Length; LONGEST + 1]) = by_length();
 
-/// The symbol, or [`EOS`], whose code of more than 8 bits `next` starts with, and its bits.
 #[cold]
 fn long(next: u64) -> (usize, usize) {
     let (symbols, lengths) = &BY_LENGTH;
@@ -370,16 +351,11 @@ fn long(next: u64) -> (usize, usize) {
     unreachable!("30 bits start with a code")
 }
 
-/// A string that is not a sequence of whole symbols followed by valid padding.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct BadCode;
 
-/// Symbols decoded from one 8-byte read: it holds at least 57 bits past those of a byte that
-/// were decoded before, and a short code has up to 8.
 const PER_READ: usize = 7;
 
-/// Appends the bytes `coded` stands for to `out`. On an error `out` keeps what was decoded
-/// up to it. The output is at most 8/5 of the input.
 pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
     let start = out.len();
     out.resize(start + coded.len() * 8 / 5 + PER_READ, 0);
@@ -389,7 +365,6 @@ pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
     decoded
 }
 
-/// Writes the bytes `coded` stands for to `out` from `len` on, which moves past them.
 fn decode_into(coded: &[u8], out: &mut [u8], len: &mut usize) -> Result<(), BadCode> {
     let mut at = 0;
     while let Some(word) = coded.get(at / 8..).and_then(<[u8]>::first_chunk) {
@@ -446,7 +421,6 @@ fn decode_into(coded: &[u8], out: &mut [u8], len: &mut usize) -> Result<(), BadC
     }
 }
 
-/// The length in bytes of the code of `plain`.
 pub(super) fn coded_len(plain: &[u8]) -> usize {
     let bits: usize = plain
         .iter()
@@ -455,7 +429,6 @@ pub(super) fn coded_len(plain: &[u8]) -> usize {
     bits.div_ceil(8)
 }
 
-/// Appends the code of `plain` to `out`, padded with ones to a whole byte.
 pub(super) fn encode(plain: &[u8], out: &mut Vec<u8>) {
     let mut acc = 0u64;
     let mut held = 0u32;
@@ -463,8 +436,6 @@ pub(super) fn encode(plain: &[u8], out: &mut Vec<u8>) {
         let (code, bits) = CODES[usize::from(byte)];
         acc = acc << bits | u64::from(code);
         held += u32::from(bits);
-        // At most 31 bits were pending and a code adds at most 30, so the
-        // accumulator always has room and one word suffices to drain it.
         if held >= 32 {
             held -= 32;
             out.extend_from_slice(&((acc >> held) as u32).to_be_bytes());
@@ -498,7 +469,6 @@ mod tests {
         decode(coded, &mut out).map(|()| out)
     }
 
-    /// RFC 7541 Appendix C.4 and C.6: the strings of the Huffman-coded examples.
     const RFC: &[(&str, &str)] = &[
         ("f1e3 c2e5 f23a 6ba0 ab90 f4ff", "www.example.com"),
         ("a8eb 1064 9cbf", "no-cache"),
@@ -548,7 +518,6 @@ mod tests {
         }
     }
 
-    /// Decodes a bit at a time, as RFC 7541 5.2 says it, by the symbol of each code.
     fn bitwise(coded: &[u8], symbols: &HashMap<(u32, u8), usize>) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
         let (mut code, mut bits) = (0u32, 0u8);
@@ -586,7 +555,6 @@ mod tests {
         };
         for round in 0..20_000 {
             let bytes: Vec<u8> = (0..next(40)).map(|_| next(256) as u8).collect();
-            // Of any bytes, and of the codes of any bytes and of text, some of them damaged.
             let mut coded = Vec::new();
             match round % 4 {
                 0 => coded = bytes,
@@ -606,7 +574,6 @@ mod tests {
 
     #[test]
     fn padding_must_be_short_and_all_ones() {
-        // 'a' is 00011 (5 bits).
         assert_eq!(decoded(&[0b0001_1111]).unwrap(), b"a");
         assert_eq!(
             decoded(&[0b0001_1000]),

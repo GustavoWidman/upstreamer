@@ -1,12 +1,3 @@
-//! The HTTP/1.1 and HTTP/2 connection drivers on an in-memory transport, for the fuzz targets.
-//!
-//! One core per thread serves one connection per input: the driver gets one end of a Unix
-//! socket pair, the client's bytes go in at the other end in the pieces the input asks for,
-//! and everything the driver writes is read back until it closes. The routes answer from
-//! memory, from files, by redirect, by error route, with compression, or through an origin
-//! in the same runtime that reads requests with this crate's own parser and answers in
-//! every framing, with `100 Continue` and with upgrades.
-//!
 //! The runtime's clock is paused and moves only when nothing is ready, so every timeout
 //! (header, keep-alive, idle origin) passes at once and the same input is served the same
 //! way each time. Bytes to and from the origin cross the kernel's loopback, and a loaded
@@ -21,18 +12,13 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Longer than every timeout of the plan: a connection still open after it never ends.
 const HANG: Duration = Duration::from_secs(3600);
-/// The real time each second of the paused clock takes at least: an hour of it, the bound
-/// on a connection, is at least 72 ms.
 const SECOND: Duration = Duration::from_micros(20);
 
 struct Server {
     rt: tokio::runtime::Runtime,
     core: Rc<Core>,
     listener: ListenerKey,
-    /// The core's unix clock and the runtime's clock when the server started: the core's
-    /// clock moves with the runtime's, as the core's timer moves it with the system's.
     epoch: (i64, tokio::time::Instant),
 }
 
@@ -80,7 +66,6 @@ impl Server {
                 "routes": [
                     { "when": { "path": "/up/*" }, "proxy": {
                         "to": format!("http://{origin}"),
-                        // A tunnel both ends leave idle stays open without it.
                         "timeouts": { "tunnelIdle": "10m" },
                     } },
                     { "when": { "path": "/files/*" }, "stripPrefix": "/files" },
@@ -118,9 +103,6 @@ impl Server {
         }
     }
 
-    /// Serves one connection: writes `pieces` one at a time, each once the driver has had
-    /// the chance to act on the one before, then half-closes when `close`; returns what the
-    /// driver wrote until it closed.
     fn serve(&self, proto: Proto, pieces: &[&[u8]], close: bool) -> Vec<u8> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
@@ -180,7 +162,6 @@ impl Server {
     }
 }
 
-/// A request head the origin reads; the origin answers by what the path holds.
 async fn origin(mut sock: tokio::net::TcpStream) {
     let limits = Limits {
         max_head_bytes: 1 << 20,
@@ -218,7 +199,6 @@ async fn origin(mut sock: tokio::net::TcpStream) {
                 .await;
             return;
         }
-        // The request body, read and dropped.
         let mut received = 0u64;
         match framing {
             Framing::Length(mut left) => {
@@ -288,7 +268,6 @@ async fn origin(mut sock: tokio::net::TcpStream) {
             return;
         }
         if upgrade {
-            // The tunnel echoes until the proxy closes it.
             let _ = sock.write_all(&buf).await;
             let mut chunk = [0u8; 4096];
             while let Ok(n @ 1..) = sock.read(&mut chunk).await {
@@ -305,12 +284,6 @@ async fn origin(mut sock: tokio::net::TcpStream) {
 }
 
 #[cfg(feature = "internals")]
-/// Fuzz entry: a client's bytes on an HTTP/1.1 connection. The first byte says whether the
-/// client half-closes at the end (bit 0 clear) or keeps its side open, and the size of the
-/// pieces the rest arrives in (bit 1 set: `1 + (byte >> 2) * 17` bytes, else one piece).
-///
-/// Every connection ends, and what the server wrote is responses to the requests that
-/// were sent, in order, as [`codec::harness::check_conversation`] reads them.
 pub fn h1_input(data: &[u8]) {
     let Some((&options, stream)) = data.split_first() else {
         return;
@@ -325,12 +298,6 @@ pub fn h1_input(data: &[u8]) {
 }
 
 #[cfg(feature = "internals")]
-/// Fuzz entry: a client's HTTP/2 frames after the preface and an empty SETTINGS, as
-/// [`h2_frames`](crate::proto::h2::harness::frames_input) cuts them into reads. Bit 0 of the
-/// first byte keeps the client's side open at the end.
-///
-/// Every connection ends, and what the server wrote is whole frames within the client's
-/// flow-control windows, as [`crate::proto::h2::harness::check_conversation`] reads them.
 pub fn h2_input(data: &[u8]) {
     let Some((&options, mut rest)) = data.split_first() else {
         return;
@@ -359,7 +326,6 @@ mod tests {
         out
     }
 
-    /// The frames of `out`, as (type, stream, payload).
     fn frames(mut out: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
         let mut frames = Vec::new();
         while out.len() >= 9 {
@@ -374,9 +340,6 @@ mod tests {
 
     #[test]
     fn a_stream_the_client_grants_no_window_is_reset_and_the_connection_ends() {
-        // The client's preface sets every stream window to 0, acknowledges the server's
-        // SETTINGS and asks for a response with a body; then it reads, keeps its side open,
-        // and grants nothing.
         let mut block = Vec::new();
         for (name, value) in [
             (":method", "GET"),
@@ -411,7 +374,6 @@ mod tests {
 
     #[test]
     fn a_proxied_request_body_that_goes_silent_fails_and_the_connection_ends() {
-        // Half of the declared body, then nothing, with the client's side open.
         let request = b"POST /up/x HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nhello";
         let out = SERVER.with(|s| s.serve(Proto::H1, &[request], false));
         let out = String::from_utf8_lossy(&out);
@@ -432,7 +394,6 @@ mod tests {
         }
         let mut preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         preface.extend(frame(4, 0, 0, &[]));
-        // HEADERS without END_STREAM, one DATA frame, and nothing after it.
         let pieces = [
             preface,
             frame(4, 1, 0, &[]),

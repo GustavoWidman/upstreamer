@@ -1,9 +1,3 @@
-//! Logging to stderr with syslog priority prefixes (`<4>...`), which journald reads as the
-//! message's level. No logging crate: nothing here runs per request unless debug logging is on,
-//! and a disabled `debug!` costs one relaxed load.
-//!
-//! `UPSTREAMER_DEBUG=1` in the environment turns debug messages on; [`init`] reads it once.
-
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,7 +11,6 @@ pub(crate) enum Level {
     Debug = 7,
 }
 
-/// Reads `UPSTREAMER_DEBUG` once, at startup.
 pub(crate) fn init() {
     let on = std::env::var_os("UPSTREAMER_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
     DEBUG.store(on, Ordering::Relaxed);

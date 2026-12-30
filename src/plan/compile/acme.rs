@@ -1,5 +1,3 @@
-//! Lowering of a site's `tls.acme`.
-
 use super::{Compiler, Where};
 use crate::acme::AcmePlan;
 use crate::acme::http::Url;
@@ -7,18 +5,10 @@ use crate::config::acme::{AcmeSettings, Challenge, SiteAcme};
 use crate::plan::CertSource;
 use std::path::{Path, PathBuf};
 
-/// Let's Encrypt's production directory.
 const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 const STATE_DIRECTORY: &str = "/var/lib/upstreamer";
 
 impl Compiler<'_> {
-    /// The certificate source of a TLS site whose names get certificates from an ACME CA,
-    /// recording what the ACME client must issue in `self.acme`. `None` (with a diagnostic)
-    /// when the site cannot be served that way.
-    ///
-    /// The pair lives at `<stateDirectory>/acme/<CA>/certificates/<first name>/` and the
-    /// account key at `<stateDirectory>/acme/<CA>/accounts/<email>.pem`, so a second CA (the
-    /// staging one, say) never overwrites the first one's files.
     pub(super) fn acme_certificate(
         &mut self,
         site: &str,
@@ -116,7 +106,6 @@ impl Compiler<'_> {
     }
 }
 
-/// `local@domain`, with no whitespace, commas or angle brackets (a `mailto:` URI holds it).
 fn is_email(text: &str) -> bool {
     let Some((local, domain)) = text.split_once('@') else {
         return false;
@@ -131,8 +120,6 @@ fn is_email(text: &str) -> bool {
         && !domain.contains('@')
 }
 
-/// The account key's file name: the address, with every byte a file name should not hold
-/// replaced by `_`.
 fn account_file(email: &str) -> PathBuf {
     let name: String = email
         .to_ascii_lowercase()

@@ -1,9 +1,3 @@
-//! TLS towards an origin (`https://` upstreams). The stream drives a rustls client connection
-//! through its buffered API: rustls owns the record buffers, and this module moves ciphertext
-//! between them and the socket. Origins behind TLS are rare and local (an admin interface
-//! with a self-signed certificate), so this path favours being small over being
-//! allocation-free.
-
 use crate::net::{Socket, Transport};
 use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
@@ -20,7 +14,6 @@ pub(crate) struct ClientStream {
 }
 
 impl ClientStream {
-    /// Handshakes on a connected socket. The caller bounds it with the dial timeout.
     pub async fn connect(
         sock: Socket,
         config: Arc<rustls::ClientConfig>,
@@ -49,7 +42,6 @@ impl ClientStream {
         self.poll_send(cx)
     }
 
-    /// Writes the ciphertext rustls holds to the socket.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tls.wants_write() {
             let mut socket = Blocking {
@@ -65,8 +57,6 @@ impl ClientStream {
         Poll::Ready(Ok(()))
     }
 
-    /// Reads ciphertext from the socket into rustls and decrypts it. `Ok(0)` when the origin
-    /// closed the socket.
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut socket = Blocking {
             io: &mut self.io,
@@ -78,7 +68,6 @@ impl ClientStream {
             Err(e) => return Poll::Ready(Err(e)),
         };
         if let Err(e) = self.tls.process_new_packets() {
-            // The alert rustls queued for the origin goes out if the socket takes it now.
             let _ = self.poll_send(cx);
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
         }
@@ -86,8 +75,6 @@ impl ClientStream {
     }
 }
 
-/// The socket as the blocking reader and writer rustls expects, inside one poll: a wait
-/// becomes `WouldBlock`, with the task's waker registered.
 struct Blocking<'a, 'b> {
     io: &'a mut Transport,
     cx: &'a mut Context<'b>,
@@ -141,8 +128,6 @@ impl AsyncRead for ClientStream {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Poll::Ready(Ok(())),
                 Err(e) => return Poll::Ready(Err(e)),
             }
-            // Ciphertext still held here (the request, a key update) goes out before waiting
-            // for the origin's answer to it.
             ready!(this.poll_send(cx))?;
             if ready!(this.poll_receive(cx))? == 0 {
                 return Poll::Ready(Ok(()));
@@ -152,15 +137,12 @@ impl AsyncRead for ClientStream {
 }
 
 impl AsyncWrite for ClientStream {
-    /// Accepts plaintext into rustls and pushes ciphertext out. Bytes the socket does not
-    /// take yet stay in rustls until `poll_flush` or the next read.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // Sending first keeps the ciphertext rustls buffers bounded by one write.
         ready!(this.poll_send(cx))?;
         let n = this.tls.writer().write(buf)?;
         if let Poll::Ready(Err(e)) = this.poll_send(cx) {

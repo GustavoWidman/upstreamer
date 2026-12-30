@@ -1,6 +1,3 @@
-//! HTTP/1.1 towards upstreams: the request head as the origin gets it. The proxy drives the
-//! IO; this module only knows which fields go out.
-
 use crate::exchange::Exchange;
 use crate::exchange::Scheme;
 use crate::msg::Known;
@@ -11,16 +8,6 @@ use crate::plan::{
 use crate::proto::h1::codec::{self, OutFraming};
 use std::io::Write;
 
-/// Writes the upstream request head into `ex.out`, replacing what was there:
-/// - the request's fields are edited first: a TRACE or OPTIONS request's Max-Forwards becomes
-///   the value received less one, or `u64::MAX` when that is less (RFC 9110 §7.6.2), then the
-///   [`forwarding`] fields are written, then the config's header ops apply, values expanded
-///   from templates;
-/// - request line: method, `RequestHead::write_upstream_target`, `HTTP/1.1`;
-/// - every live field except hop-by-hop ones, those named in `Connection`, and `Expect`;
-/// - framing, and `Connection: upgrade` + `Upgrade` copied when the client asked to upgrade.
-///
-/// Host is the client's, passed through unchanged, unless an op sets it.
 pub(crate) fn write_request_head(
     ex: &mut Exchange,
     proxy: &ProxyPlan,
@@ -49,10 +36,6 @@ pub(crate) fn write_request_head(
     codec::write_request_head(&ex.req, framing, upgrade, &mut ex.out);
 }
 
-/// Writes the fields the step's [`Forwarding`] owns: X-Forwarded-For, -Proto and -Host,
-/// X-Real-IP, and the [`CLIENT_FIELDS`] the request carries, which name the client in place of
-/// what it sent; Forwarded is removed. One pass over the request's fields drops the ones the
-/// step writes and their underscore spellings ([`underscored`]), then each is appended once.
 fn forwarding(ex: &mut Exchange, f: Forwarding) {
     let chain = (f.forwarded_for && f.chain).then(|| {
         let Exchange {
@@ -79,7 +62,6 @@ fn forwarding(ex: &mut Exchange, f: Forwarding) {
                         true
                     }
                     Some(_) => false,
-                    // An underscore spelling goes with its field and is not written back.
                     None => match underscored(name) {
                         Some(Written::ForwardedFor) => f.forwarded_for,
                         Some(Written::ForwardedProto) => f.forwarded_proto,
@@ -97,8 +79,6 @@ fn forwarding(ex: &mut Exchange, f: Forwarding) {
     }
     let carried = (present | 1 << X_REAL_IP) & f.client & !(1 << FORWARDED);
     let client = ex.client;
-    // The client's address is written once, as the value of the first field that carries it,
-    // and copied into the others.
     let mut addr = None;
     if f.forwarded_for {
         let xff = (Known::XForwardedFor.name(), Known::XForwardedFor);

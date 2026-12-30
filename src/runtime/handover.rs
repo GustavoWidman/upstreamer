@@ -1,52 +1,3 @@
-//! Replacing the running binary without closing a listening socket.
-//!
-//! On SIGHUP the control thread compares the file at the path it was started from with the
-//! file it runs ([`Launch::replaced`]). The same file: a config reload. Another file: a
-//! handover to it, the two processes called predecessor and successor here.
-//!
-//! 1. The predecessor starts the file with its own arguments, as a child of its own parent
-//!    (the service manager), and hands it a descriptor of every listening socket of every
-//!    core, the socket it is asked to reload on ([`super::reload`]), its session ticket keys,
-//!    and two pipes. The [`Document`] that says which descriptor is what travels on a third
-//!    pipe, whose number is in [`ENV`].
-//! 2. The successor loads the config and starts its cores with every listener held: it accepts
-//!    nothing and binds nothing. It then writes `ready` to the first pipe. A successor that
-//!    cannot start writes `failed <reason>`, or just exits.
-//! 3. On `ready` the predecessor's cores stop accepting, each keeping its sockets. Once every
-//!    core has, the predecessor tells the service manager that the successor is the main
-//!    process, writes one byte to the second pipe, and drains. On anything else (a failure, an
-//!    exit, [`READY_TIMEOUT`]) it kills the successor and keeps serving: no connection ever
-//!    reached the successor, and its cores never stopped accepting. When the byte cannot be
-//!    written, which is a successor that went away after it reported, its cores accept again
-//!    and it keeps serving.
-//! 4. On that byte the successor serves the TCP listeners: the same sockets, so a connection
-//!    that arrived since the predecessor's cores stopped waited in their queues, and none
-//!    that arrives after the handover is reported reaches the predecessor. The QUIC listeners
-//!    stay held until the second pipe closes, which the predecessor's cores do once they read
-//!    no UDP socket any more: their QUIC connections are gone. A predecessor that dies closes
-//!    it as well.
-//!
-//! The document is read by another version of this program. A field may be added and is
-//! ignored by a version that does not know it; a change an older version must not ignore
-//! raises [`VERSION`], and a successor refuses a version it does not know, which fails the
-//! handover and leaves the predecessor serving.
-//!
-//! What a successor can do beyond that it says after `ready`, on the same line: words of the
-//! form `name=value` ([`Capabilities`]). A predecessor ignores a word it does not know, and a
-//! successor says a word only in answer to the field of the document that asks for it, so
-//! each of two versions meets in the other the protocol it knows: a predecessor that knows no
-//! capability reads `ready` alone, as it expects, because it wrote no such field.
-//!
-//! There are two capabilities:
-//!
-//! - Taking tunnels. The predecessor makes a Unix socket pair per core ([`channel`]) and names
-//!   the successor's ends in the document; a successor that can continue a tunnel it is sent
-//!   ([`tunnel`]) says `tunnels=1`.
-//! - Taking a response cache in memory. The predecessor makes one more pair, and a successor
-//!   whose cache is in memory too says `cache=<format>`, with the format of the responses it
-//!   reads (`cache::store::handover`). One with its cache on disk, or with none, says `cache=0`:
-//!   it takes no responses, but hears what changes in the predecessor's cache.
-
 pub(crate) mod channel;
 pub(crate) mod moving;
 pub(crate) mod tunnel;
@@ -60,80 +11,51 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
-/// The environment variable that names the descriptor a successor reads its [`Document`]
-/// from.
 pub(crate) const ENV: &str = "UPSTREAMER_HANDOVER";
 
 const VERSION: u32 = 1;
 
-/// How long a successor has to report that it is ready. Whoever waits for the reload waits
-/// longer: [`super::reload::PATIENCE`] for a client of the reload socket, `TimeoutStartSec`
-/// (90 s by default) for systemd.
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a successor waits to be made the main process after it reported ready.
 const PROMOTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The byte that makes a successor the main process.
 const PROMOTED: u8 = b'M';
 
-/// What a predecessor tells its successor: the descriptors the successor inherited, by
-/// number, and the state worth carrying over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Document {
     version: u32,
-    /// The pipe the successor reports on: one line, `ready` or `failed <reason>`.
     ready: RawFd,
-    /// The pipe the predecessor answers on: [`PROMOTED`], then its end.
     control: RawFd,
     listeners: Vec<Sockets>,
-    /// The listening socket the predecessor is asked to reload on, when it has one: the
-    /// successor accepts on it once it is the main process.
     #[serde(default)]
     reload_socket: Option<RawFd>,
     #[serde(default)]
     tickets: Option<Tickets>,
-    /// The successor's ends of the channels tunnels move on, one per core of the predecessor
-    /// in core order. A successor that takes tunnels says so when it reports ready.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tunnels: Vec<RawFd>,
-    /// Names the response cache on disk that the predecessor leaves when the successor has taken
-    /// over. None when it has no such cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache: Option<Token>,
-    /// The successor's end of the socket that a response cache in memory is sent over. None when
-    /// the predecessor has no such cache. A successor that takes it says so when it reports ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_socket: Option<RawFd>,
 }
 
-/// Where a predecessor has its response cache.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CacheKept {
-    /// The successor finds it by this name.
     OnDisk(Token),
     InMemory,
 }
 
-/// What a successor says it can do, after `ready`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Capabilities {
-    /// It continues the tunnels it is sent on the channels the document names.
     pub tunnels: bool,
-    /// It takes a response cache in memory over the socket the document names. This is the format
-    /// of the responses it reads, or 0 if it only hears what changes.
     pub cache: Option<u32>,
 }
 
 impl Capabilities {
-    /// The word that says a successor takes tunnels, and how: the number is the channel's
-    /// protocol, and another number is another protocol.
     const TUNNELS: &str = "tunnels=1";
-    /// The word that says a successor takes a cache, up to the format.
     const CACHE: &str = "cache=";
 
-    /// The line a successor reports ready with.
     fn line(self) -> String {
         let mut line = "ready".to_owned();
         if self.tunnels {
@@ -147,7 +69,6 @@ impl Capabilities {
         line
     }
 
-    /// Reads a successor's line. `None` when it does not say ready.
     fn parse(line: &str) -> Option<Capabilities> {
         let mut words = line.split(' ');
         if words.next() != Some("ready") {
@@ -164,7 +85,6 @@ impl Capabilities {
     }
 }
 
-/// The sockets of one address, one per core of the predecessor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sockets {
     transport: SocketKind,
@@ -172,12 +92,10 @@ struct Sockets {
     fds: Vec<RawFd>,
 }
 
-/// Session ticket keys, so a session resumes on the successor.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tickets {
     lifetime_secs: u32,
-    /// Since the current key became current: the successor rotates on the same schedule.
     age_secs: u64,
     current: Key,
     #[serde(default)]
@@ -186,9 +104,7 @@ pub(crate) struct Tickets {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Key {
-    /// 4 bytes, hexadecimal.
     id: String,
-    /// 32 bytes, hexadecimal.
     secret: String,
 }
 
@@ -214,7 +130,6 @@ impl Tickets {
         }
     }
 
-    /// The keys, and how long the current one has been current.
     fn keys(&self) -> Result<(TicketKeys, Duration), String> {
         let key = |key: &Key| -> Result<TicketKey, String> {
             let id = unhex(&key.id).ok_or("a ticket key id is not 4 hexadecimal bytes")?;
@@ -247,8 +162,6 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 impl Document {
-    /// Describes `sockets` (each core's, in core order), the reload socket and the two pipe
-    /// ends by their descriptor numbers, which are the same in a process forked from this one.
     fn describe(
         ready: RawFd,
         control: RawFd,
@@ -286,8 +199,6 @@ impl Document {
         }
     }
 
-    /// Reads a document: a version this build knows, and descriptor numbers that can be an
-    /// inherited descriptor each, none of them twice.
     fn parse(text: &str) -> Result<Document, String> {
         #[derive(Deserialize)]
         struct Versioned {
@@ -319,7 +230,6 @@ impl Document {
         Ok(document)
     }
 
-    /// Every descriptor the document names.
     fn fds(&self) -> impl Iterator<Item = RawFd> {
         let sockets = self.listeners.iter().flat_map(|l| l.fds.iter().copied());
         [self.ready, self.control]
@@ -339,7 +249,6 @@ impl Document {
     /// descriptors this process inherited, and is claimed once.
     unsafe fn claim(self) -> Result<Start, String> {
         if let Some(closed) = self.fds().find(|&fd| !is_open(fd)) {
-            // Nothing is owned yet, so nothing of the document is closed on this path.
             return Err(format!("descriptor {closed} is not open"));
         }
         // SAFETY: open, distinct (`parse`), and nothing else owns them (the caller).
@@ -348,7 +257,6 @@ impl Document {
         let reload = self.reload_socket.map(own);
         let tunnels: Vec<OwnedFd> = self.tunnels.iter().copied().map(own).collect();
         let cache = self.cache_socket.map(own);
-        // Owned before any is checked, so an error closes them all.
         let owned: Vec<(SocketKind, SocketAddr, OwnedFd)> = self
             .listeners
             .iter()
@@ -411,26 +319,17 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// What a process starts with besides its config.
 #[derive(Default)]
 pub(crate) struct Start {
-    /// How to start this program again, where a running binary can be replaced.
     pub launch: Option<Launch>,
-    /// Listening sockets to serve instead of binding new ones.
     pub sockets: Vec<Inherited>,
-    /// Session ticket keys to start with, and the age of the current one.
     pub tickets: Option<(TicketKeys, Duration)>,
-    /// The response cache that the predecessor leaves.
     pub cache: cache::Left,
-    /// Where this process is asked to reload.
     pub reload: Option<super::reload::Source>,
-    /// The process this one takes over from.
     pub predecessor: Option<Predecessor>,
 }
 
 impl Start {
-    /// What this process was started with: as a successor when [`ENV`] says so, else with the
-    /// sockets the service manager kept for it, if any.
     pub fn from_env() -> Result<Start, String> {
         let var = |name: &str| std::env::var(name).ok();
         let mut start = match var(ENV) {
@@ -511,35 +410,26 @@ unsafe fn stored(passed: impl IntoIterator<Item = RawFd>) -> Vec<Inherited> {
     sockets
 }
 
-/// A successor's end of the handover.
 pub(crate) struct Predecessor {
     ready: Option<OwnedFd>,
     control: Option<OwnedFd>,
     pipe: Option<tokio::net::unix::pipe::Receiver>,
-    /// This process's ends of the channels the predecessor sends tunnels on, one per core of
-    /// the predecessor. Empty when the predecessor sends none.
     tunnels: Vec<OwnedFd>,
 }
 
 impl Predecessor {
-    /// Reports that this process is ready to serve, and what else it can do. A capability
-    /// the predecessor did not ask about is left unsaid: a predecessor that knows none
-    /// takes nothing but `ready` for an answer.
     pub fn ready(&mut self, can: Capabilities) -> io::Result<()> {
         let asked = Capabilities {
             tunnels: can.tunnels && !self.tunnels.is_empty(),
-            // Only a process that was given the socket has one that takes it over.
             cache: can.cache,
         };
         self.report(&asked.line())
     }
 
-    /// The channels the predecessor sends tunnels on, to be read from now on.
     pub fn take_tunnels(&mut self) -> Vec<OwnedFd> {
         std::mem::take(&mut self.tunnels)
     }
 
-    /// Reports why this process cannot serve. Says nothing once `ready` was reported.
     pub fn failed(&mut self, reason: &str) {
         let _ = self.report(&format!("failed {}\n", reason.replace('\n', " ")));
     }
@@ -560,8 +450,6 @@ impl Predecessor {
             .ok_or_else(|| io::Error::other("the handover pipe is closed"))
     }
 
-    /// Resolves once the predecessor made this process the main one. An error when it went
-    /// away instead, or said nothing for [`PROMOTION_TIMEOUT`].
     pub async fn promoted(&mut self) -> io::Result<()> {
         use tokio::io::AsyncReadExt;
         let pipe = self.pipe()?;
@@ -578,7 +466,6 @@ impl Predecessor {
         }
     }
 
-    /// Resolves once the predecessor reads the UDP sockets no more: it said so, or it is gone.
     pub async fn released(&mut self) {
         use tokio::io::AsyncReadExt;
         let Ok(pipe) = self.pipe() else { return };
@@ -587,7 +474,6 @@ impl Predecessor {
     }
 }
 
-/// Identity of a file: the device it is on and its inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
     dev: u64,
@@ -605,19 +491,14 @@ impl FileId {
     }
 }
 
-/// How this process was started, to start its replacement the same way.
 #[derive(Debug, Clone)]
 pub(crate) struct Launch {
-    /// The path the program was started from, symbolic links unresolved: the name whose
-    /// target changes when the program is replaced.
     path: std::path::PathBuf,
     args: Vec<std::ffi::OsString>,
     running: FileId,
 }
 
 impl Launch {
-    /// `None` where a handover is not supported (anything but Linux), or when the running
-    /// file cannot be told from another: SIGHUP then always reloads the config.
     pub fn capture() -> Option<Launch> {
         if !cfg!(any(target_os = "linux", target_os = "epitaph")) {
             return None;
@@ -645,8 +526,6 @@ impl Launch {
         &self.path
     }
 
-    /// Whether the file at the start path is another file than the one this process runs.
-    /// A path that cannot be read (a replacement under way) counts as the same file.
     pub fn replaced(&self) -> bool {
         FileId::of(&self.path).is_ok_and(|now| now != self.running)
     }
@@ -654,8 +533,6 @@ impl Launch {
 
 pub(crate) use predecessor::{Successor, offer};
 
-/// Without the system calls a handover takes, [`Launch::capture`] finds nothing to hand over
-/// to and no offer is ever made.
 #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 mod predecessor {
     use super::*;
@@ -692,25 +569,15 @@ mod predecessor {
     use std::sync::Arc;
     use tokio::io::AsyncBufReadExt;
 
-    /// A started successor. Killed when dropped, unless it was promoted.
     pub(crate) struct Successor {
         pub pid: libc::pid_t,
-        /// This process's ends of the channels tunnels move on, one per core in core order.
-        /// Empty when the successor takes none.
         pub tunnels: Vec<OwnedFd>,
-        /// The successor as the one that a response cache in memory is sent to. None when there is
-        /// no such cache, or the successor takes none.
         pub cache: Option<Heir>,
-        /// A handle on the process that cannot come to mean another one, where the kernel
-        /// has them.
         pidfd: Option<OwnedFd>,
         control: Option<OwnedFd>,
     }
 
     impl Successor {
-        /// Tells the successor it is the main process. The returned descriptor is the
-        /// handover pipe: the successor serves QUIC once every copy of it is closed. An error
-        /// when the successor is gone: nothing reads the pipe.
         pub fn promote(mut self) -> io::Result<Arc<OwnedFd>> {
             let control = self.control.take().expect("promoted once");
             let mut pipe = std::fs::File::from(control);
@@ -718,7 +585,6 @@ mod predecessor {
             Ok(Arc::new(pipe.into()))
         }
 
-        /// Whether no process holds the read end of the handover pipe any more.
         #[cfg(test)]
         pub fn unread(&self) -> bool {
             let control = self.control.as_ref().expect("not promoted");
@@ -775,9 +641,6 @@ mod predecessor {
         }
     }
 
-    /// Starts the program at `launch` as a successor that inherits `sockets`,
-    /// `reload_socket`, one end of a tunnel channel per core of `cores` and, for a `cache` in
-    /// memory, one of the socket it is sent over, and waits until it is ready. An error says why it is not; the successor is dead by then.
     pub(crate) async fn offer(
         launch: &Launch,
         sockets: Vec<Inherited>,
@@ -799,7 +662,6 @@ mod predecessor {
             Ok(Ok(_)) => match (line.trim_end(), Capabilities::parse(line.trim_end())) {
                 (_, Some(can)) => {
                     if !can.tunnels {
-                        // Closed: a successor that takes no tunnel never reads its ends.
                         successor.tunnels.clear();
                     }
                     let heir = successor.cache.take().zip(can.cache);
@@ -812,7 +674,6 @@ mod predecessor {
         }
     }
 
-    /// Starts the successor; returns it and the pipe it reports on.
     fn start(
         launch: &Launch,
         sockets: Vec<Inherited>,
@@ -825,7 +686,6 @@ mod predecessor {
         let (ready_r, ready_w) = pipe()?;
         let (control_r, control_w) = pipe()?;
         let (pid_r, pid_w) = pipe()?;
-        // A handover needs no channel: without them the tunnels stay in this process.
         let pairs = (0..cores)
             .map(|_| channel::Channel::pair())
             .collect::<io::Result<Vec<_>>>()
@@ -859,7 +719,6 @@ mod predecessor {
         };
         write_document(document_w, &document)?;
 
-        // The descriptors the successor keeps, at the numbers they have here.
         let keep: Vec<RawFd> = document.fds().chain([document_r.as_raw_fd()]).collect();
         let pid_w_fd = pid_w.as_raw_fd();
         let mut command = std::process::Command::new(&launch.path);
@@ -917,7 +776,6 @@ mod predecessor {
         let successor = Successor {
             pid,
             tunnels,
-            // It says which format it reads when it is ready.
             cache: cache.map(|socket| Heir { socket, format: 0 }),
             pidfd,
             control: Some(control_w),
@@ -945,12 +803,10 @@ mod predecessor {
     }
 }
 
-/// Shell scripts that stand in for a successor.
 #[cfg(all(test, any(target_os = "linux", target_os = "epitaph")))]
 pub(crate) mod stand_in {
     use super::{FileId, Launch};
 
-    /// A launch of `/bin/sh -c script`.
     pub(crate) fn shell(script: &str) -> Launch {
         let path = std::path::PathBuf::from("/bin/sh");
         Launch {
@@ -981,7 +837,6 @@ mod tests {
         (read.into(), write.into())
     }
 
-    /// A document for `sockets` and two fresh pipes, with the ends the predecessor keeps.
     fn described(
         sockets: &[Inherited],
         tickets: Option<Tickets>,
@@ -1000,8 +855,6 @@ mod tests {
         (document, ready_r, ready_w, control_r, control_w)
     }
 
-    /// Gives up the descriptors a document names, as a process forked from the describing one
-    /// holds them: by number only.
     fn hand_down(ready_w: OwnedFd, control_r: OwnedFd, sockets: Vec<Inherited>) {
         let _ = ready_w.into_raw_fd();
         let _ = control_r.into_raw_fd();
@@ -1010,8 +863,6 @@ mod tests {
         }
     }
 
-    /// A document that names `cores` channels for tunnels, claimed as the successor claims
-    /// it, with the ends the predecessor keeps: of the ready pipe and of each channel.
     fn claimed_with_channels(cores: usize) -> (Result<Start, String>, OwnedFd, Vec<OwnedFd>) {
         let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = (0..cores)
             .map(|_| channel::Channel::pair().unwrap())
@@ -1131,8 +982,6 @@ mod tests {
         predecessor.ready(Capabilities::default()).unwrap();
         assert_eq!(said(ready_r), "ready\n", "a successor that takes none");
 
-        // A predecessor that names no channel knows no capability: to it, any line but
-        // `ready` is a failure.
         let (start, ready_r, _ours) = claimed_with_channels(0);
         start.unwrap().predecessor.unwrap().ready(takes).unwrap();
         assert_eq!(said(ready_r), "ready\n");
@@ -1348,8 +1197,6 @@ mod tests {
         let tcp = Inherited::fresh(Http);
         let addr = tcp.addr;
         let (read, _write) = pipe();
-        // A socket, a pipe and a number that is no descriptor, as if passed by the service
-        // manager.
         let passed = [tcp.fd.into_raw_fd(), read.into_raw_fd(), RawFd::MAX];
         // SAFETY: the test gave up the two descriptors, and the third is not one.
         let sockets = unsafe { stored(passed) };
@@ -1506,7 +1353,6 @@ mod tests {
     fn a_descriptor_that_is_not_open_fails_the_claim_and_leaves_the_others_alone() {
         let sockets = vec![Inherited::fresh(Http)];
         let (mut document, _ready_r, ready_w, _control_r, _control_w) = described(&sockets, None);
-        // No process has this many descriptors, so the number is never an open one.
         document.control = RawFd::MAX;
         // SAFETY: nothing is taken when a descriptor is not open; the test keeps its own.
         let error = unsafe { document.claim() }.err().unwrap();
@@ -1575,7 +1421,6 @@ mod tests {
             offered_channels(script, 0, patience)
         }
 
-        /// An offer by a predecessor of `cores` cores.
         fn offered_channels(
             script: &str,
             cores: usize,
@@ -1596,8 +1441,6 @@ mod tests {
             ))
         }
 
-        /// The descriptors a document names for tunnels, as the successor `script` saw them
-        /// written to `seen`.
         fn named_channels(seen: &std::path::Path) -> Vec<RawFd> {
             let document: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(seen).unwrap()).unwrap();
@@ -1608,8 +1451,6 @@ mod tests {
         fn a_successor_that_knows_no_capability_is_ready_and_is_sent_no_tunnel() {
             let dir = tempfile::tempdir().unwrap();
             let seen = dir.path().join("document");
-            // What a version without tunnels does with the document: it reads the fields it
-            // knows and answers `ready`.
             let script = format!(
                 r#"{READ}
                 printf %s "$doc" > {seen}.part && mv {seen}.part {seen}
@@ -1667,7 +1508,6 @@ mod tests {
             assert!(successor.tunnels.is_empty());
         }
 
-        /// Whether `pid` still runs (a process that exited and awaits its parent does not).
         fn runs(pid: libc::pid_t) -> bool {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))

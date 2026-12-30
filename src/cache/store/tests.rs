@@ -27,9 +27,7 @@ impl Meta for u32 {
     }
 }
 
-/// Four grains: a body over [`SMALL_BODY`] is just over a quarter of it.
 const SEGMENT: usize = 256 * 1024;
-/// A segment that several bodies over [`SMALL_BODY`] share.
 const WIDE: usize = MIB;
 
 fn store_of(segments: usize, segment: usize) -> Arc<Store<u32>> {
@@ -42,7 +40,6 @@ fn store() -> Arc<Store<u32>> {
     store_of(32, SEGMENT)
 }
 
-/// A store and, if it is on disk, its directory.
 struct Kept {
     store: Arc<Store<u32>>,
     dir: Option<tempfile::TempDir>,
@@ -55,7 +52,6 @@ impl std::ops::Deref for Kept {
     }
 }
 
-/// Runs each test on a store in memory and on one on disk.
 macro_rules! on_both_kinds {
     ($($test:ident)*) => {
         mod in_memory {
@@ -95,7 +91,6 @@ on_both_kinds! {
     a_body_keeps_its_name_and_no_other_gets_it
 }
 
-/// Publishes, and says whether the response is stored now.
 fn publish(guard: FillGuard<u32>, matches: impl Fn(&[u8], &u32) -> bool + Send + 'static) -> bool {
     let (store, uri, version) = (guard.store.clone(), guard.uri, guard.version());
     let published = guard.publish(matches);
@@ -108,7 +103,6 @@ fn publish(guard: FillGuard<u32>, matches: impl Fn(&[u8], &u32) -> bool + Send +
     slots.any(|slot| slot.version == version)
 }
 
-/// Waits until the store's thread has nothing left to do.
 fn settle(store: &Store<u32>) {
     let start = std::time::Instant::now();
     while store.segments.pool.is_short() {
@@ -121,7 +115,6 @@ fn every(_: &[u8], _: &u32) -> bool {
     true
 }
 
-/// Matches a head that starts with `variant`.
 fn starts(variant: u8) -> impl Fn(&[u8], &u32) -> bool + Copy {
     move |head, _| head[0] == variant
 }
@@ -162,12 +155,10 @@ fn follow(store: &Arc<Store<u32>>, uri: u64) -> Follow<u32> {
     }
 }
 
-/// Gives a fill its whole response and publishes it.
 fn finish(mut guard: FillGuard<u32>, head: &[u8], body: &[u8]) -> bool {
     guard.head(head, 7, Some(body.len())) && guard.push(body) && publish(guard, every)
 }
 
-/// Stores a response that comes slowly enough for memory to be ready at its end.
 fn put(store: &Arc<Store<u32>>, uri: u64, body: &[u8]) {
     let mut guard = lead(store, uri);
     assert!(guard.head(b"head", 7, Some(body.len())));
@@ -176,7 +167,6 @@ fn put(store: &Arc<Store<u32>>, uri: u64, body: &[u8]) {
 }
 
 impl Object<u32> {
-    /// The whole body, however it is sent.
     fn bytes(&self) -> bytes::Bytes {
         bytes_of(&self.body(), self.body_len())
     }
@@ -198,7 +188,6 @@ fn get(local: &Local<u32>, uri: u64) -> Option<Rc<Object<u32>>> {
     local.lookup(uri, b"key", every)
 }
 
-/// Retires segments until every one there was at the start has had its turn.
 fn evict_round(store: &Store<u32>) {
     for _ in 0..store.segments.count() {
         store.evict();
@@ -255,7 +244,6 @@ fn a_hit_takes_no_lock_and_allocates_nothing() {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     get(&local, 1).unwrap();
-    // A hit that wanted a lock would wait for this thread.
     let locked = store.shard(1).lock();
     let before = thread_allocations();
     let body = get(&local, 1).unwrap().bytes();
@@ -334,7 +322,6 @@ fn a_page_with_one_variant_does_not_hide_a_later_one(store: Kept) {
     };
     publish(b"old");
     publish(b"new");
-    // Only the first of the two answers this request, and both the next.
     let old = local.lookup(1, b"key", |head, _| head == b"old");
     assert_eq!(old.unwrap().head(), b"old");
     assert_eq!(get(&local, 1).unwrap().head(), b"new");
@@ -364,7 +351,6 @@ fn one_request_leads_and_the_others_follow(store: Kept) {
         assert_eq!(ended, Ended::Again);
         assert_eq!(body.unwrap(), "body");
     }
-    // Stored between the lookup and the question.
     assert_eq!(role(&store, 1), "again");
 }
 
@@ -403,7 +389,6 @@ fn a_head_that_does_not_answer_lets_the_follower_go(store: Kept) {
         assert!(follow.head_known());
         let deadline = Instant::now() + Duration::from_secs(3);
         assert_eq!(follow.wait(deadline, starts(2)).await, Ended::Again);
-        // It is no answer to this request, which leads its own, and is to another.
         let other = lead_as(&store, 1, b"key", starts(2));
         let same = store.fill(1, b"key", 0, None, starts(1), starts(1));
         assert_eq!(name(&same), "follow");
@@ -448,7 +433,6 @@ fn an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one(store:
         assert!(!finish(old, b"head", b"old"));
         assert_eq!(get(&local, 1).unwrap().bytes(), "new");
 
-        // Nor when the later response is gone again.
         store.invalidate(1);
         let old = lead(&store, 1);
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -473,7 +457,6 @@ fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends(store: Kept) {
     });
 }
 
-/// As when each use of the object needs an answer of the origin.
 fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed(store: Kept) {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
@@ -509,7 +492,6 @@ fn a_marked_key_has_one_leader_and_no_followers(store: Kept) {
         assert_eq!(role(&store, 1), "follow", "the mark has ended");
         guard.refuse();
 
-        // Storing a response ends it too.
         put(&store, 1, b"body");
         store.invalidate(1);
         let _guard = lead(&store, 1);
@@ -530,7 +512,6 @@ async fn a_failure_is_told_and_leaves_no_mark() {
 }
 
 fn marks_take_a_fixed_room(store: Kept) {
-    // More than all shards have room for.
     for uri in 0..10_000 {
         lead(&store, uri).refuse();
     }
@@ -566,7 +547,6 @@ fn copies_in_flight_are_bounded(store: Kept) {
     assert_eq!(role(&store, 5), "alone", "no room for another copy");
 }
 
-/// A client that reads a large body slowly has a copy of what it was sent, no more.
 fn a_copy_takes_room_as_it_grows(store: Kept) {
     let large = store.largest() / 2;
     let mut slow: Vec<_> = (0..8).map(|uri| lead(&store, uri)).collect();
@@ -579,7 +559,6 @@ fn a_copy_takes_room_as_it_grows(store: Kept) {
     assert_eq!(store.copies.load(Relaxed), 0);
 }
 
-/// The key and the head count too.
 fn a_response_that_can_never_fit_is_refused_by_its_head(store: Kept) {
     let most = store.largest() - b"keyhead".len();
     let mut guard = lead(&store, 1);
@@ -592,7 +571,6 @@ fn a_response_that_can_never_fit_is_refused_by_its_head(store: Kept) {
     assert!(store.marked(1, b"key"));
     assert_eq!(store.stats().no_room, 0);
 
-    // One of unknown length that has grown past it.
     let mut guard = lead(&store, 2);
     assert!(guard.head(b"head", 0, None));
     let piece = [0; 50_000];
@@ -637,7 +615,6 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight(store: Kept) {
 
 fn a_purge_removes_what_it_picks_and_the_fills_in_flight(store: Kept) {
     let local = Local::new(store.clone());
-    // Under one hash too, and in more shards than one.
     for uri in 0..100 {
         for (key, variant) in [(b"key", 1), (b"key", 2), (b"oth", 1)] {
             let mut guard = lead_as(&store, uri, key, starts(variant));
@@ -682,7 +659,6 @@ fn a_purge_removes_what_it_picks_and_the_fills_in_flight(store: Kept) {
     assert_eq!(store.stats().objects, 0);
 }
 
-/// The count is unsigned: an object taken off it before it was added would show as 2^64 - 1.
 #[test]
 fn an_object_is_counted_before_it_can_be_removed() {
     let store = store();
@@ -723,7 +699,6 @@ fn a_freshened_object_has_a_new_head_over_the_same_body(store: Kept) {
     );
     assert_eq!(store.stats().objects, 1);
 
-    // The old object names nothing any more.
     store.remove(&stale);
     assert!(get(&local, 1).is_some());
     store.remove(&fresh);
@@ -736,7 +711,6 @@ fn a_body_keeps_its_name_and_no_other_gets_it(store: Kept) {
     let local = Local::new(store.clone());
     let mut names = std::collections::HashSet::new();
     for uri in 0..40 {
-        // Those of one segment and those that have one for themselves.
         let len = [1, 700, SEGMENT / 4 + 1][uri as usize % 3];
         put(&store, uri, &vec![b'a'; len]);
         let object = get(&local, uri).unwrap();
@@ -783,11 +757,9 @@ fn a_used_object_with_a_segment_of_its_own_stays_where_it_is() {
     put(&store, 1, &body);
     put(&store, 2, &body);
     let at = get(&local, 1).unwrap().bytes().as_ptr();
-    // The turn of the first comes before that of the second, which was not used.
     store.evict();
     assert!(get(&local, 2).is_none());
     assert_eq!(get(&local, 1).unwrap().bytes().as_ptr(), at);
-    // Looking at it there counts again, and without another look it goes.
     put(&store, 3, &body);
     store.evict();
     assert_eq!(get(&local, 1).unwrap().bytes().as_ptr(), at);
@@ -805,7 +777,6 @@ fn a_slot_that_changed_while_its_object_was_copied_is_right() {
         (object.slot.record.clone(), object.slot.body.clone())
     };
 
-    // Invalidated meanwhile: it stays gone, also with another in its place.
     put(&store, 1, b"old");
     let (record, body) = parts(1);
     let segment = record.segment.clone();
@@ -816,7 +787,6 @@ fn a_slot_that_changed_while_its_object_was_copied_is_right() {
     store.relocate(&segment, 1, record, body);
     assert_eq!(get(&local, 1).unwrap().bytes(), "new");
 
-    // Freshened meanwhile: the new head stays, and the body moves.
     put(&store, 2, b"body");
     let (record, body) = parts(2);
     let stale = get(&local, 2).unwrap();
@@ -854,7 +824,6 @@ fn nothing_is_added_to_a_retired_segment() {
     put(&store, 1, b"body");
     let object = get(&local, 1).unwrap();
     object.slot.body.segment.retire();
-    // Its segment is still the open one.
     assert!(!finish(lead(&store, 2), b"head", b"body"));
     let guard = match store.fill(1, b"key", 0, Some(&object), every, every) {
         Role::Lead(guard) => guard,
@@ -892,7 +861,6 @@ fn a_slow_reader_neither_stops_eviction_nor_pushes_the_rest_out() {
     put(&store, 0, &large);
     let slow = get(&local, 0).unwrap().bytes();
     local.sweep();
-    // Several times the budget.
     for uri in 1..400 {
         put(&store, uri, &[uri as u8; 100_000]);
         local.sweep();
@@ -913,7 +881,6 @@ fn clients_that_stall_on_small_bodies_do_not_empty_the_cache() {
     let local = Local::new(store.clone());
     let mut stalled = Vec::new();
     for uri in 0..1000 {
-        // Room or not: what counts is what is left.
         finish(lead(&store, uri), b"head", &[uri as u8; 20_000]);
         if let Some(object) = get(&local, uri) {
             stalled.push((uri, object.bytes()));
@@ -942,7 +909,6 @@ fn clients_that_stall_on_small_bodies_do_not_empty_the_cache() {
 fn without_ready_memory_a_response_is_not_stored_and_is_counted() {
     let store = store_of(8, SEGMENT);
     let local = Local::new(store.clone());
-    // Nothing more becomes ready.
     store.segments.pool.stop();
     let stored = (0..100)
         .take_while(|&uri| finish(lead(&store, uri), b"head", &[1; 10_000]))
@@ -966,7 +932,6 @@ fn a_budget_is_kept_when_it_is_no_multiple_of_the_segment() {
     assert!(store.stats().evictions > 0);
 }
 
-/// The first response may come as soon as the store is there.
 #[test]
 fn a_new_store_has_its_first_segment_ready() {
     for _ in 0..20 {

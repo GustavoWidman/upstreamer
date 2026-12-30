@@ -1,7 +1,6 @@
 use super::*;
 use crate::msg::Version;
 
-/// Sun, 06 Nov 1994 08:49:37 GMT.
 const DATE: i64 = 784_111_777;
 const DATE_LINE: &str = "Date: Sun, 06 Nov 1994 08:49:37 GMT";
 const MODIFIED: &str = "Last-Modified: Sun, 06 Nov 1994 07:00:00 GMT";
@@ -77,7 +76,6 @@ const NOT_FOR_THIS_REQUEST: Storable = Storable::No {
     for_everyone: false,
 };
 
-/// The live lines of a head, in order.
 fn shown(head: &ResponseHead) -> Vec<String> {
     let text = |v: &[u8]| String::from_utf8(v.to_vec()).unwrap();
     head.fields
@@ -368,8 +366,6 @@ fn every_stored_status_is_stored_with_explicit_freshness() {
     }
 }
 
-/// Every row has a validator, so that none is refused for being stale: `None` is a response
-/// that is never used without validation.
 #[test]
 fn freshness_lifetimes() {
     const EXPIRES: &str = "Expires: Sun, 06 Nov 1994 08:50:37 GMT";
@@ -671,8 +667,6 @@ fn responses_to_requests_with_authorization() {
     }
 }
 
-/// The config's lifetime is for responses that are the same for everyone, which nothing says of
-/// one to a request with a cookie.
 #[test]
 fn responses_to_requests_with_a_cookie() {
     let rows: &[(&str, &[&str], bool)] = &[
@@ -723,14 +717,12 @@ fn responses_to_requests_with_a_cookie() {
             false => assert_eq!(answer, NOT_FOR_THIS_REQUEST, "{rule}"),
         }
     }
-    // Without `ttl`, nobody would have got one that can be stored.
     let head = head(200, &["ETag: \"a\""]);
     assert_eq!(storable(WITH_COOKIE, &head, &NO_DEFAULTS, AT_ONCE), NEVER);
 }
 
 #[test]
 fn ages_on_arrival_and_after() {
-    // (rule, fields, seconds from request to receipt, seconds from Date to receipt, age)
     let rows: &[(&str, &[&str], i64, i64, u32)] = &[
         ("9111 4.2.3 at once", &[DATE_LINE], 0, 0, 0),
         ("9111 4.2.3 apparent_age", &[DATE_LINE], 0, 7, 7),
@@ -800,7 +792,6 @@ fn ages_on_arrival_and_after() {
     }
 }
 
-/// The clock's second changes between the request and the response, which took less than one.
 #[test]
 fn a_change_of_the_second_on_the_way_is_no_age() {
     let arrival = Arrival {
@@ -809,14 +800,12 @@ fn a_change_of_the_second_on_the_way_is_no_age() {
         delay: 0,
         until_close: false,
     };
-    // (fields, seconds from Date to the request, age)
     let rows: &[(&[&str], i64, u32)] = &[
         (&[], 0, 0),
         (&[DATE_LINE], 0, 0),
         (&[DATE_LINE], -1, 0),
         (&["Age: 0"], 0, 0),
         (&[DATE_LINE, "Age: 7"], 0, 7),
-        // It was made before it was asked for.
         (&[DATE_LINE], 1, 2),
         (&[DATE_LINE], 9, 10),
     ];
@@ -836,7 +825,6 @@ fn a_change_of_the_second_on_the_way_is_no_age() {
     assert!(!fresh.never_fresh());
 }
 
-/// States by seconds since the receipt.
 #[test]
 fn stale_responses_and_what_allows_them() {
     use State::*;
@@ -1489,7 +1477,6 @@ mod any_input {
     use super::super::harness;
     use proptest::prelude::*;
 
-    /// A field line that has to do with caching, right or wrong.
     fn a_line() -> impl Strategy<Value = Vec<u8>> {
         let directive = prop_oneof![
             4 => (
@@ -1547,7 +1534,6 @@ mod any_input {
         ]
     }
 
-    /// The bytes before the text, with clocks near the dates of the lines more often than not.
     fn a_prefix() -> impl Strategy<Value = Vec<u8>> {
         let seconds = prop_oneof![4 => -100i32..4000, 1 => any::<i32>()];
         (
@@ -1558,7 +1544,6 @@ mod any_input {
             any::<u16>(),
         )
             .prop_map(|(mut options, received, delay, now, later)| {
-                // Close-delimited bodies and requests with content only now and then.
                 if options[5] % 4 != 0 {
                     options[0] &= !5;
                 }
@@ -1575,9 +1560,6 @@ mod any_input {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(5000))]
 
-        /// Never stored with `no-store`, `private` or Set-Cookie, never younger or fresher as
-        /// time passes, the same in any order and case of the fields, the same after a second
-        /// merge of a 304 as after the first (the checks are the harness's).
         #[test]
         fn the_rules_hold_for_any_exchange_and_clock(
             prefix in a_prefix(),

@@ -1,23 +1,6 @@
-//! Protocol-neutral message heads. h1 parses into them, h2/h3 convert into them, the router and
-//! the proxy read and edit them, and the h1 encoder serialises them.
-//!
-//! A head owns one byte buffer holding everything it refers to (start line pieces, the
-//! decoded path, header names and values) plus a small table of spans into it. The buffer is a
-//! `Vec<u8>` recycled with its [`crate::exchange::Exchange`], so filling a head allocates
-//! nothing once a connection has served its first request, and no refcount is touched.
-//!
-//! Header lookups the proxy does itself (Host, Connection, Content-Length, ...) go through a
-//! [`Known`] tag assigned once when a field is added, never through string comparison.
-//!
-//! Building a request head, for every producer (h1 codec, h2/h3 adapters, tests):
-//! [`RequestHead::clear`], [`RequestHead::set_line`], [`RequestHead::push_field`] per field,
-//! then [`RequestHead::set_host`].
-
 use smallvec::SmallVec;
 use std::ops::Range;
 
-/// Byte range into the owning head's buffer. Heads are capped well below 4 GiB, so `u32`
-/// suffices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
     pub start: u32,
@@ -50,7 +33,6 @@ pub(crate) enum Method {
     Patch,
     Connect,
     Trace,
-    /// Any other token; its bytes are in the head buffer, see [`RequestHead::method_bytes`].
     Other,
 }
 
@@ -71,8 +53,6 @@ impl Method {
         }
     }
 
-    /// Safe to replay on a fresh upstream connection when a pooled one failed before any byte
-    /// of the response arrived.
     pub fn idempotent(self) -> bool {
         matches!(
             self,
@@ -94,7 +74,6 @@ pub(crate) enum Version {
     H3,
 }
 
-/// A status code known to be in 100..=999 (validated where it is created).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Status(u16);
 
@@ -133,7 +112,6 @@ impl Status {
     pub fn code(self) -> u16 {
         self.0
     }
-    /// Reason phrase for `{err.status_text}` and the h1 status line; `""` for unknown codes.
     pub fn text(self) -> &'static str {
         match self.0 {
             100 => "Continue",
@@ -192,14 +170,11 @@ impl Status {
     pub fn is_error(self) -> bool {
         self.0 >= 400
     }
-    /// 1xx, 204 and 304 never carry a body (RFC 9110 §6.4.1).
     pub fn has_body(self) -> bool {
         !(self.0 < 200 || self.0 == 204 || self.0 == 304)
     }
 }
 
-/// Headers the proxy interprets. Assigned when a field is added, from its lowercase name;
-/// everything else is `Other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Known {
@@ -240,7 +215,6 @@ pub(crate) enum Known {
 }
 
 impl Known {
-    /// The tag of a lowercase field name.
     pub const fn from_lowercase(name: &[u8]) -> Known {
         match name {
             b"host" => Known::Host,
@@ -280,8 +254,6 @@ impl Known {
         }
     }
 
-    /// The tag of a name in any case. Only for short tokens such as `Connection` options; field
-    /// names are lowercased once when the field is added and tagged with [`Known::from_lowercase`].
     fn from_lowercase_ci(name: &[u8]) -> Known {
         let mut lower = [0u8; 24];
         match lower.get_mut(..name.len()) {
@@ -294,7 +266,6 @@ impl Known {
         }
     }
 
-    /// The lowercase name; empty for `Other`.
     pub fn name(self) -> &'static [u8] {
         match self {
             Known::Host => b"host",
@@ -348,7 +319,6 @@ impl Known {
         )
     }
 
-    /// Framing headers the config may not set (the codec owns them).
     pub fn framing(self) -> bool {
         matches!(
             self,
@@ -360,9 +330,6 @@ impl Known {
     }
 }
 
-/// Whether `value` is an RFC 3986 authority without userinfo: a host (reg-name or IP literal)
-/// and at most a `:` with a number, or with nothing, after it. The host picks the site, and an
-/// origin that reads the whole value must find no other host in it.
 pub(crate) fn is_authority(value: &[u8]) -> bool {
     let named = |b: &u8| REG_NAME[usize::from(*b)];
     let end = value.iter().position(|b| !named(b)).unwrap_or(value.len());
@@ -379,7 +346,6 @@ pub(crate) fn is_authority(value: &[u8]) -> bool {
     }
 }
 
-/// The host of an authority, IPv6 brackets kept, and what follows it: the port with its `:`.
 pub(crate) fn split_port(authority: &[u8]) -> (&[u8], &[u8]) {
     let end = match authority.first() {
         Some(b'[') => authority.iter().position(|&b| b == b']').map(|i| i + 1),
@@ -388,7 +354,6 @@ pub(crate) fn split_port(authority: &[u8]) -> (&[u8], &[u8]) {
     authority.split_at(end.unwrap_or(authority.len()))
 }
 
-/// RFC 9110 `tchar`.
 pub(crate) fn is_tchar(b: u8) -> bool {
     TCHAR[usize::from(b)]
 }
@@ -396,8 +361,6 @@ pub(crate) fn is_tchar(b: u8) -> bool {
 const REG_NAME: [bool; 256] = alphanumeric_and(b"-._~!$&'()*+,;=%");
 const TCHAR: [bool; 256] = alphanumeric_and(b"!#$%&'*+-.^_`|~");
 
-/// A byte class as a table: a lookup per byte, where testing membership in `extra` would
-/// search it.
 const fn alphanumeric_and(extra: &[u8]) -> [bool; 256] {
     let mut table = [false; 256];
     let mut b = 0;
@@ -413,8 +376,6 @@ const fn alphanumeric_and(extra: &[u8]) -> [bool; 256] {
     table
 }
 
-/// A validated, lowercased header name with its tag. Built by the compiler from config names;
-/// `name` is ASCII lowercase tchar only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HeaderName {
     pub name: Box<[u8]>,
@@ -422,7 +383,6 @@ pub(crate) struct HeaderName {
 }
 
 impl HeaderName {
-    /// `None` when `name` is empty or holds a byte that is not a token character.
     pub fn new(name: &str) -> Option<HeaderName> {
         let bytes = name.as_bytes();
         if bytes.is_empty() || !bytes.iter().all(|&b| is_tchar(b)) {
@@ -446,46 +406,28 @@ pub(crate) struct Field {
     pub name: Span,
     pub value: Span,
     pub tag: Known,
-    /// Cleared instead of shifting the table when a field is removed.
     pub live: bool,
-    /// The value holds no CR, LF or NUL: it came from a parser that refuses them, or the proxy
-    /// wrote it from bytes of its own. Edits never change a value in place, so such a field
-    /// needs no second look before it is written on a field line.
     pub clean: bool,
-    /// What the key of a cached step has of it ([`Fields::told`]).
     told: Told,
 }
 
-/// Whether a `requestHeaders` op of the config gave a field its value, and what of it is part of
-/// the key of a cached step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Told {
     No,
     Value,
-    /// The op's template, whose length and bytes follow the field's line in the buffer.
     Source,
 }
 
 impl Field {
-    /// The field's line in its buffer, `name: value\r\n`: every field is stored that way.
     pub fn line(&self) -> Range<usize> {
         self.name.start as usize..self.value.end as usize + 2
     }
 }
 
-/// The header block of one head: an append-only byte buffer and a field table into it.
-/// Edits append (set) or clear `live` (remove); nothing is moved, so spans stay valid.
-/// Names are stored lowercase; values with surrounding spaces and tabs trimmed.
-///
-/// Each field is stored as the HTTP/1.1 field line it is written as, `name: value\r\n`, with
-/// its spans on the name and the value, so fields that follow each other in the buffer go out
-/// in one copy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
     pub table: Vec<Field>,
-    /// One bit per [`Known`] tag a field of the table has had, live or not: a lookup of a tag
-    /// whose bit is clear needs no walk of the table.
     tags: u64,
 }
 
@@ -498,8 +440,6 @@ fn bit(tag: Known) -> u64 {
     1 << tag as u8
 }
 
-/// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
-/// live, one bit each.
 pub(crate) struct Checkpoint {
     table: usize,
     buf: usize,
@@ -518,7 +458,6 @@ fn trim_ows(v: &[u8]) -> &[u8] {
     &v[start..end]
 }
 
-/// Appends `bytes` after their length.
 fn frame(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
@@ -541,11 +480,9 @@ pub(crate) fn steers(name: &[u8]) -> bool {
         b"x-original-host",
         b"x-host",
         b"x-http-method-override",
-        // The proxy writes these itself; what is left are other spellings.
         b"x-forwarded-host",
         b"x-forwarded-proto",
     ];
-    /// Bit `n` set: some name is `n` bytes long.
     const LENGTHS: u32 = {
         let (mut lengths, mut i) = (0, 0);
         while i < NAMES.len() {
@@ -582,19 +519,16 @@ impl Fields {
         });
     }
 
-    /// Whether a field tagged `tag` may be in the table: `false` means none is.
     fn may_have(&self, tag: Known) -> bool {
         self.tags & bit(tag) != 0
     }
 
-    /// Marks every field so far as parsed: its value holds no CR, LF or NUL.
     pub fn mark_parsed(&mut self) {
         for f in &mut self.table {
             f.clean = true;
         }
     }
 
-    /// Bytes the buffer and the table keep allocated.
     pub fn retained(&self) -> usize {
         self.buf.capacity() + self.table.capacity() * size_of::<Field>()
     }
@@ -605,14 +539,11 @@ impl Fields {
         Span::new(start, self.buf.len())
     }
 
-    /// Appends the field line `name: value\r\n`, `name` already lowercase, and its entry.
     fn line(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
         let (name, value) = write_line(&mut self.buf, name, value);
         self.add(name, value, tag, clean);
     }
 
-    /// Appends a field the proxy writes from bytes of its own, which hold no CR, LF or NUL:
-    /// `name` lowercase and tagged `tag`.
     pub fn append_own(&mut self, name: &[u8], tag: Known, value: &[u8]) {
         debug_assert!(
             !value.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)),
@@ -621,8 +552,6 @@ impl Fields {
         self.line(name, tag, value, true);
     }
 
-    /// Appends a field named `name` (lowercase, tagged `tag`) whose value `write` appends to
-    /// the buffer, and returns where the value lies. `clean`: the value holds no CR, LF or NUL.
     pub fn append_with(
         &mut self,
         name: &[u8],
@@ -640,16 +569,12 @@ impl Fields {
         value
     }
 
-    /// Appends a field named `name` (lowercase, tagged `tag`) whose value is a copy of the
-    /// buffer's bytes at `value`, such as another field's value.
     pub fn append_copy(&mut self, name: &[u8], tag: Known, value: Span, clean: bool) {
         self.append_with(name, tag, clean, |buf| {
             buf.extend_from_within(value.start as usize..value.end as usize);
         });
     }
 
-    /// Appends the field lines `lines`, copied out of [`Fields::buf`] once, whose names and
-    /// values have these lengths. Their values hold no CR, LF or NUL.
     pub fn append_lines(&mut self, lines: &[u8], lengths: impl Iterator<Item = (u32, u32)>) {
         let mut at = self.buf.len();
         self.buf.extend_from_slice(lines);
@@ -667,11 +592,6 @@ impl Fields {
         }
     }
 
-    /// Appends the fields of a received HTTP/1.1 field block: `block` holds their lines, and
-    /// `fields` gives each one's name and value as slices of `block`, from a parser that refuses
-    /// CR, LF and NUL in values and trims the whitespace around them. The block is copied once
-    /// and each name lowercased in place; a field whose line is not `name: value\r\n` exactly
-    /// is written again that way after the block.
     pub fn push_block<'b>(
         &mut self,
         block: &'b [u8],
@@ -714,15 +634,12 @@ impl Fields {
         }
     }
 
-    /// Appends a field whose name is lowercase already, tagged `tag`, as HTTP/2 and HTTP/3
-    /// carry them. `clean`: the value holds no CR, LF or NUL.
     pub fn push_lowercase(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
         debug_assert!(!name.iter().any(u8::is_ascii_uppercase), "a lowercase name");
         debug_assert_eq!(tag, Known::from_lowercase(name), "the name's tag");
         self.line(name, tag, trim_ows(value), clean);
     }
 
-    /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
         let (name, value) = write_line(&mut self.buf, name, trim_ows(value));
         let lower = &mut self.buf[name.start as usize..name.end as usize];
@@ -731,7 +648,6 @@ impl Fields {
         self.add(name, value, tag, false);
     }
 
-    /// First live field with this tag.
     pub fn get(&self, tag: Known) -> Option<&[u8]> {
         debug_assert!(tag != Known::Other, "look up other fields by name");
         if !self.may_have(tag) {
@@ -743,7 +659,6 @@ impl Fields {
             .map(|f| f.value.get(&self.buf))
     }
 
-    /// Values of every live field with this tag.
     pub fn values_known(&self, tag: Known) -> impl Iterator<Item = &[u8]> + '_ {
         debug_assert!(tag != Known::Other, "look up other fields by name");
         let table = match self.may_have(tag) {
@@ -756,7 +671,6 @@ impl Fields {
             .map(|f| f.value.get(&self.buf))
     }
 
-    /// Values of every live field with this name, for `{header.X}` and header matchers.
     pub fn values<'a>(&'a self, name: &'a HeaderName) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.table
             .iter()
@@ -764,7 +678,6 @@ impl Fields {
             .map(|f| f.value.get(&self.buf))
     }
 
-    /// [`Fields::values`] for a lowercase name that is not a [`HeaderName`].
     pub fn values_named<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
         let tag = Known::from_lowercase(name);
         self.table
@@ -800,18 +713,11 @@ impl Fields {
         }
     }
 
-    /// Replaces every field of this name with one field holding `value`.
     pub fn set(&mut self, name: &HeaderName, value: &[u8]) {
         self.remove(name);
         self.append(name, value);
     }
 
-    /// Notes that the field added last has its value from the config. Other fields of its name
-    /// are not marked: whoever adds several calls this after each.
-    ///
-    /// `source` stands for the value where that is only the client's address and constant text:
-    /// a key with the address in it would keep a copy for each client, and one with nothing
-    /// would give what an origin says to such a request to those it says something else.
     pub fn mark_told(&mut self, source: Option<&[u8]>) {
         let Some(field) = self.table.last_mut() else {
             return;
@@ -828,14 +734,11 @@ impl Fields {
         };
     }
 
-    /// Whether a field with this tag is as the client sent it.
     pub fn has_own(&self, tag: Known) -> bool {
         let own = |f: &Field| f.live && f.tag == tag && f.told == Told::No;
         self.tags & bit(tag) != 0 && self.table.iter().any(own)
     }
 
-    /// Appends to `out` the live fields whose value the config gave: how many there are, then for
-    /// each whether its value or its template follows, and the name and that after their lengths.
     pub fn told(&self, out: &mut Vec<u8>) {
         let told = || self.table.iter().filter(|f| f.live && f.told != Told::No);
         out.extend_from_slice(&(told().count() as u32).to_le_bytes());
@@ -855,8 +758,6 @@ impl Fields {
         }
     }
 
-    /// Appends to `out` the name and value of each field that names the URL as a proxy in front
-    /// saw it ([`steers`]), each after its length and with a 1 before them, and a 0 at the end.
     pub fn steering(&self, out: &mut Vec<u8>) {
         let other = self
             .table
@@ -884,7 +785,6 @@ impl Fields {
         self.line(tag.name(), tag, value, false);
     }
 
-    /// Every live field in order: (lowercase name, value, tag).
     pub fn live(&self) -> impl Iterator<Item = (&[u8], &[u8], Known)> + '_ {
         self.table
             .iter()
@@ -892,8 +792,6 @@ impl Fields {
             .map(|f| (f.name.get(&self.buf), f.value.get(&self.buf), f.tag))
     }
 
-    /// The lines of the live fields whose value can go on a field line, without CR, LF or
-    /// NUL, as ranges of [`Fields::buf`], with their tags.
     pub fn lines(&self) -> impl Iterator<Item = (Range<usize>, Known)> + '_ {
         self.table.iter().filter_map(|f| {
             let fits =
@@ -902,7 +800,6 @@ impl Fields {
         })
     }
 
-    /// The fields as they are now, for [`Fields::rollback`].
     pub fn checkpoint(&self) -> Checkpoint {
         let mut live = SmallVec::new();
         live.resize(self.table.len().div_ceil(64), 0);
@@ -916,8 +813,6 @@ impl Fields {
         }
     }
 
-    /// Undoes every edit made since `checkpoint`: fields added since are gone, and fields
-    /// removed since are back. Edits only append and clear `live`, so this restores them all.
     pub fn rollback(&mut self, checkpoint: Checkpoint) {
         self.table.truncate(checkpoint.table);
         self.buf.truncate(checkpoint.buf);
@@ -926,17 +821,12 @@ impl Fields {
         }
     }
 
-    /// Whether a comma-separated field with this tag lists `token` (ASCII case-insensitive),
-    /// as in `Connection: keep-alive, Upgrade`.
     pub fn has_token(&self, tag: Known, token: &[u8]) -> bool {
         self.values_known(tag)
             .flat_map(|v| v.split(|&b| b == b','))
             .any(|t| trim_ows(t).eq_ignore_ascii_case(token))
     }
 
-    /// Removes the fields a received `Connection` names (RFC 9110 §7.6.1), so they never
-    /// cross this hop. Hop-by-hop fields stay for the codec to read (the writers never emit
-    /// them), and so do Host and the framing fields, which the codec has already interpreted.
     /// `close` is the connection option of RFC 9112 §9.6, never a field name: the writers
     /// send it themselves.
     pub fn drop_connection_named(&mut self) {
@@ -971,8 +861,6 @@ impl Fields {
     }
 }
 
-/// Appends `name: value\r\n` to `buf` with one capacity check, and returns where the name and
-/// the value lie.
 fn write_line(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) -> (Span, Span) {
     let start = buf.len();
     let len = name.len() + value.len() + 4;
@@ -998,10 +886,6 @@ fn write_line(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) -> (Span, Span) {
     )
 }
 
-/// A path that starts with `/`, is percent-decoded, and has no empty, `.` or `..` segments,
-/// except that a trailing `/` is kept (`/blog/` and `/blog` are different paths). Only
-/// [`clean_path`] and the head's edits make one, so a file root joined with it cannot escape
-/// the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CleanPath<'a>(&'a [u8]);
 
@@ -1020,12 +904,6 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// Decodes `%XX`, then resolves dot segments and merges slashes, appending the result to
-/// `out`. Decoding comes first, so `%2e%2e` and `%2f` cannot smuggle a segment past the
-/// resolution. `None` for a path that does not start with `/`, holds a malformed escape, or
-/// climbs above the root with `..`. A decoded `%00` or other control byte is kept and left to
-/// matchers. Allocation-free once `out` has capacity (paths with more than 32 segments use a
-/// heap stack).
 pub(crate) fn clean_path(raw_path: &[u8], out: &mut Vec<u8>) -> Option<Span> {
     let start = out.len();
     let span = decode(raw_path, out).and_then(|()| normalize(out, start));
@@ -1035,7 +913,6 @@ pub(crate) fn clean_path(raw_path: &[u8], out: &mut Vec<u8>) -> Option<Span> {
     span
 }
 
-/// Appends `raw_path` to `out` with each `%XX` decoded; `None` at a malformed escape.
 fn decode(raw_path: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut i = 0;
     while i < raw_path.len() {
@@ -1056,9 +933,6 @@ fn decode(raw_path: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// Turns the decoded path in `out[start..]` into the one an origin acts on, in place, for steps
-/// that decide by it who gets through.
-///
 /// Origins differ in what they make of a path, so what two of them could read as different
 /// paths is refused: a `\`, which some take for a `/`; a control byte, where some end the path;
 /// a `.` or `..` segment, which some resolve before they decode `%2F`, and some only after,
@@ -1097,7 +971,6 @@ fn judge(out: &mut Vec<u8>, start: usize, how: Reading) -> Option<Span> {
     normalize(out, start)
 }
 
-/// Whether a decoded segment is `.` or `..`, each dot written as it is or as `%2e`.
 fn is_dots(segment: &[u8]) -> bool {
     let mut rest = segment;
     let mut dots = 0;
@@ -1111,15 +984,10 @@ fn is_dots(segment: &[u8]) -> bool {
     matches!(dots, 1 | 2)
 }
 
-/// What an origin makes of the bytes that origins read in two ways. The default is an origin
-/// that acts on each of them, which makes the shortest path.
 #[derive(Clone, Copy, Default)]
 struct Reading {
-    /// `%2F` is a byte of a name, and written `%2F` in the path; else it is a slash.
     keeps_slash: bool,
-    /// A `;` is a byte of a name; else it ends the name, and a parameter follows.
     keeps_parameters: bool,
-    /// `%3F` and `%23` are bytes of a name; else they end the path.
     keeps_end: bool,
 }
 
@@ -1183,9 +1051,6 @@ fn read(raw: &[u8], how: Reading) -> Option<Vec<u8>> {
     Some(path)
 }
 
-/// Whether [`clean_path`] returns `raw_path` unchanged: it starts with `/` and has no escape,
-/// no empty segment and no segment that starts with a dot. One pass with no early exit, which
-/// the compiler turns into vector compares.
 fn is_clean(raw_path: &[u8]) -> bool {
     let odd = raw_path
         .iter()
@@ -1196,7 +1061,6 @@ fn is_clean(raw_path: &[u8]) -> bool {
     raw_path.first() == Some(&b'/') && !odd
 }
 
-/// Resolves dot segments and empty segments of the decoded path in `out[start..]`, in place.
 fn normalize(out: &mut Vec<u8>, start: usize) -> Option<Span> {
     let end = out.len();
     if out.get(start) != Some(&b'/') {
@@ -1235,12 +1099,9 @@ fn normalize(out: &mut Vec<u8>, start: usize) -> Option<Span> {
     Some(Span::new(start, start + len))
 }
 
-/// Whether the target forwarded upstream is the client's bytes or rebuilt from the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
-    /// Forward `raw_target` unchanged (preserves S3 signatures, odd encodings).
     Original,
-    /// A rewrite or strip happened: forward the percent-encoded path plus the query.
     Rebuilt,
 }
 
@@ -1252,14 +1113,10 @@ pub(crate) struct RequestHead {
     method_span: Span,
     raw_target: Span,
     path: Span,
-    /// Raw (still percent-encoded) query without the `?`.
     query: Option<Span>,
-    /// Lowercased host without port, from Host (h1) or :authority (h2/h3).
     host: Span,
     target: Target,
-    /// Steps decide by the path who gets through ([`RequestHead::judge_path`]).
     judged: bool,
-    /// What else than `path` origins read in the target, once it is judged.
     others: Vec<Span>,
 }
 
@@ -1286,7 +1143,6 @@ impl RequestHead {
         Self::default()
     }
 
-    /// Resets for the next request, keeping the buffer's capacity.
     pub fn clear(&mut self) {
         self.fields.clear();
         self.method = Method::Get;
@@ -1301,9 +1157,6 @@ impl RequestHead {
         self.others.clear();
     }
 
-    /// The request line. `target` is origin-form (`/p?q`), absolute-form
-    /// (`http://host/p?q`, whose authority becomes the host) or, for OPTIONS only, `*`, whose
-    /// path is `/` (RFC 9112 §3.2.4, RFC 9113 §8.3.1). The path is cleaned into the buffer;
     /// the raw target is kept for forwarding. A target with a raw `#` is refused: it would be
     /// routed with the `#` as a path byte and forwarded to an origin that may cut the target
     /// there (RFC 3986 §3.5), so the two would act on different paths.
@@ -1338,9 +1191,6 @@ impl RequestHead {
             }
         };
         let (path, query) = split_target(path_and_query).ok_or(BadPath)?;
-        // The path and the query are spans of the target's copy, unless cleaning changes the
-        // path (or it is not the target's, as the `/` of `*`): then the clean path is written
-        // after it.
         let raw = self.raw_target.start as usize;
         let within = |part: &[u8]| {
             let at = (part.as_ptr() as usize).checked_sub(target.as_ptr() as usize)?;
@@ -1355,22 +1205,17 @@ impl RequestHead {
         Ok(())
     }
 
-    /// Makes the request one of `method` for `target`, whatever was made of its own. `target` is
-    /// one that [`RequestHead::set_line`] takes.
     pub fn retarget(&mut self, method: &[u8], target: &[u8]) {
         let set = self.set_line(method, target, self.version);
         debug_assert!(set.is_ok(), "{target:?} is no target");
         self.target = Target::Original;
     }
 
-    /// Appends a header field (see [`Fields::push`]).
     #[cfg(any(test, feature = "internals"))]
     pub fn push_field(&mut self, name: &[u8], value: &[u8]) {
         self.fields.push(name, value);
     }
 
-    /// Sets the routing host from an authority (`Host` or `:authority`): lowercased, port and
-    /// a trailing dot removed, IPv6 brackets kept.
     pub fn set_host(&mut self, authority: &[u8]) {
         let host = host_of(authority);
         let start = self.fields.buf.len();
@@ -1380,9 +1225,6 @@ impl RequestHead {
         self.host = Span::new(start, self.fields.buf.len());
     }
 
-    /// [`RequestHead::set_host`] from an authority already in the head's buffer, such as the
-    /// value of its Host field. A host with no uppercase letter is the span of the authority
-    /// it came from; only one to lowercase is copied.
     pub fn set_host_at(&mut self, authority: Span) {
         let buf = &mut self.fields.buf;
         let host = host_of(authority.get(buf));
@@ -1399,7 +1241,6 @@ impl RequestHead {
     }
 }
 
-/// The host of an authority: port and a trailing dot removed, IPv6 brackets kept.
 pub(crate) fn host_of(authority: &[u8]) -> &[u8] {
     let (host, _) = split_port(authority);
     host.strip_suffix(b".").unwrap_or(host)
@@ -1409,14 +1250,12 @@ impl RequestHead {
     pub fn path(&self) -> CleanPath<'_> {
         CleanPath(self.path.get(&self.fields.buf))
     }
-    /// The raw query, without `?`; `None` when the target had no `?`.
     pub fn query(&self) -> Option<&[u8]> {
         self.query.map(|q| q.get(&self.fields.buf))
     }
     pub fn host(&self) -> &[u8] {
         self.host.get(&self.fields.buf)
     }
-    /// Writes the host that picked the site, and the port when the client's `Host` has one.
     pub fn write_authority(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.host());
         let (_, port) = split_port(self.fields.get(Known::Host).unwrap_or_default());
@@ -1424,14 +1263,12 @@ impl RequestHead {
             out.extend_from_slice(port);
         }
     }
-    /// Where [`RequestHead::host`] lies in the fields' buffer.
     pub fn host_span(&self) -> Span {
         self.host
     }
     pub fn method_bytes(&self) -> &[u8] {
         self.method_span.get(&self.fields.buf)
     }
-    /// The request-target as the client sent it.
     pub fn raw_target(&self) -> &[u8] {
         self.raw_target.get(&self.fields.buf)
     }
@@ -1440,10 +1277,7 @@ impl RequestHead {
         self.target
     }
 
-    /// Writes the path and query of the target as the client sent it, whatever steps made of it.
     pub fn write_client_target(&self, out: &mut Vec<u8>) {
-        // `set_line` copies the target right behind the method, and `strip_prefix` moves only the
-        // start of `raw_target`.
         let whole = Span {
             start: self.method_span.end,
             ..self.raw_target
@@ -1458,7 +1292,6 @@ impl RequestHead {
         });
     }
 
-    /// The path of the target as the client sent it, which [`RequestHead::set_line`] took.
     fn raw_path(&self) -> &[u8] {
         let raw = self.raw_target();
         let path_and_query = match strip_scheme(raw) {
@@ -1471,14 +1304,10 @@ impl RequestHead {
         }
     }
 
-    /// Makes the path that steps compare the one an origin acts on ([`judge`]), from here to the
-    /// end of the request. The origin still gets the client's bytes, unless it could read
-    /// another path in them than those of [`RequestHead::readings`]. Comes before any step.
     pub fn judge_path(&mut self) -> Result<(), BadPath> {
         self.judged = true;
         let (paths, as_is) = readings(self.raw_path()).ok_or(BadPath)?;
         self.path = self.fields.copy(&paths[0]);
-        // Any other form is sent rebuilt, from the first path.
         match as_is && (paths.len() == 1 || self.raw_target().starts_with(b"/")) {
             true => self.read_as(&paths),
             false => self.target = Target::Rebuilt,
@@ -1486,7 +1315,6 @@ impl RequestHead {
         Ok(())
     }
 
-    /// Keeps the paths past the first, which is `self.path`.
     fn read_as(&mut self, paths: &[Vec<u8>]) {
         self.others.clear();
         for path in &paths[1..] {
@@ -1494,22 +1322,16 @@ impl RequestHead {
         }
     }
 
-    /// Whether origins read more than one path in the target.
     #[inline]
     pub fn is_ambiguous(&self) -> bool {
         !self.others.is_empty()
     }
 
-    /// Every path that an origin could read in the target of a judged request, the first being
-    /// [`RequestHead::path`].
     pub fn readings(&self) -> impl Iterator<Item = &[u8]> {
         let others = self.others.iter().map(|path| path.get(&self.fields.buf));
         std::iter::once(self.path().as_bytes()).chain(others)
     }
 
-    /// Writes the target of a judged request for a server that is to judge it too: one path is
-    /// written clean, so that it has one spelling; one that is read in several ways is the
-    /// client's.
     pub fn write_judged_target(&self, out: &mut Vec<u8>) {
         match self.is_ambiguous() {
             true => out.extend_from_slice(self.raw_target()),
@@ -1517,18 +1339,12 @@ impl RequestHead {
         }
     }
 
-    /// `rewrite`: `new_uri` is an expanded template, `path[?query]`. Its path is taken as
-    /// already decoded (it is built from decoded pieces such as `{path}` and `{re.1}`) and only
-    /// normalised; a `?` in it replaces the query, otherwise the query is kept. Marks the target
-    /// [`Target::Rebuilt`].
     #[cfg(test)]
     pub fn rewrite(&mut self, new_uri: &[u8]) -> Result<(), BadPath> {
         let (path, query) = split_query(new_uri);
         self.rewrite_parts(path, query)
     }
 
-    /// [`rewrite`](Self::rewrite) with the path and the query apart, for a rewrite whose
-    /// template says where its query starts: a `?` in `path` is a byte of the path.
     pub fn rewrite_parts(&mut self, path: &[u8], query: Option<&[u8]>) -> Result<(), BadPath> {
         let start = self.fields.buf.len();
         self.fields.buf.extend_from_slice(path);
@@ -1554,12 +1370,6 @@ impl RequestHead {
         Ok(())
     }
 
-    /// `stripPrefix`: cuts a literal prefix at a segment boundary from the clean path (what is
-    /// left starts with `/`, or is `/`). The raw target is cut too when its bytes start with the
-    /// same prefix at a boundary and what is left of them cleans to the path that is left, so
-    /// the forwarded target stays byte-identical past the prefix and names the path the routes
-    /// saw; otherwise the target is marked rebuilt. `false` (and no change) when the path does
-    /// not start with the prefix.
     pub fn strip_prefix(&mut self, prefix: &[u8]) -> bool {
         let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
         if prefix.is_empty() {
@@ -1572,8 +1382,6 @@ impl RequestHead {
         }
         if self.target == Target::Original {
             let raw = self.raw_target.get(&self.fields.buf);
-            // `/a/../a/x` cleans to `/a/x`, but its bytes past `/a` are `/../a/x`: an origin
-            // would read another path than `/x`, or none.
             let path = self.path.get(&self.fields.buf);
             let mut paths = Vec::new();
             let keep = match strip_prefix_ignore_case(raw, prefix) {
@@ -1598,7 +1406,6 @@ impl RequestHead {
         true
     }
 
-    /// Writes the request-target to send upstream: raw bytes if [`Target::Original`], else the
     /// percent-encoded clean path plus `?query`. A server-wide OPTIONS, `*` or an absolute-form
     /// target with an empty path and no query, goes on as `*` (RFC 9112 §3.2.4).
     pub fn write_upstream_target(&self, out: &mut Vec<u8>) {
@@ -1619,19 +1426,15 @@ impl RequestHead {
         self.write_clean_target(out);
     }
 
-    /// Writes the percent-encoded clean path plus `?query`.
     pub fn write_clean_target(&self, out: &mut Vec<u8>) {
         push_encoded(out, self.path().as_bytes(), b"-._~!$&'()*+,;=:@/");
         if let Some(q) = self.query() {
             out.push(b'?');
-            // A rewritten query may hold bytes a template expanded from decoded input; `%`
-            // stays, so escapes already in the query are not encoded twice.
             push_encoded(out, q, b"-._~!$&'()*+,;=:@/?%");
         }
     }
 }
 
-/// Appends `bytes`, percent-encoding every byte that is not ASCII alphanumeric or in `keep`.
 fn push_encoded(out: &mut Vec<u8>, bytes: &[u8], keep: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &b in bytes {
@@ -1652,8 +1455,6 @@ fn strip_scheme(target: &[u8]) -> Option<&[u8]> {
     target[colon..].strip_prefix(b"://")
 }
 
-/// The path and the query of a request-target, which has no fragment: `None` when it holds a
-/// raw `#`. The search for the `?` finds a `#` in the path at no further pass over it.
 fn split_target(target: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     match target.iter().position(|&b| b == b'?' || b == b'#') {
         None => Some((target, None)),
@@ -1672,7 +1473,6 @@ fn split_query(uri: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// A request-target or rewrite result that cannot be made into a [`CleanPath`]; answered 400.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BadPath;
 
@@ -1680,9 +1480,6 @@ pub(crate) struct BadPath;
 pub(crate) struct ResponseHead {
     pub status: Status,
     pub fields: Fields,
-    /// Tokens the negotiation layers (precompressed sidecars, encode) add to Vary after the
-    /// config's header ops ran. The only writer of the `Accept-Encoding` Vary token, so a
-    /// config `Vary` set can never drop it.
     pub vary_accept_encoding: bool,
 }
 
@@ -1701,9 +1498,6 @@ impl ResponseHead {
     }
 }
 
-/// Path prefixes compare ASCII case-insensitively, like the `path` matcher that selects them.
-/// Whether the raw path `raw` cleans to `clean`. Allocation-free once the thread's scratch
-/// buffer has grown to the longest path seen.
 fn cleans_to(raw: &[u8], clean: &[u8]) -> bool {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1734,7 +1528,6 @@ pub(crate) mod tests {
         ] {
             assert!(steers(name.as_bytes()), "{name}");
         }
-        // A client's address would keep a copy for each client.
         for name in [
             "",
             "host",
@@ -1800,7 +1593,6 @@ pub(crate) mod tests {
         assert_eq!(clean("/a%00b").as_deref(), Some("/a\0b"));
     }
 
-    /// A path `is_clean` passes is the path cleaning gives, so the head may keep the raw bytes.
     #[test]
     fn a_path_taken_as_clean_is_its_own_clean_path() {
         let paths = [
@@ -1912,8 +1704,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// RFC 9112 §3.2.4 and RFC 9113 §8.3.1: `*` names the server, for OPTIONS only. Every
-    /// version's request line goes through `set_line`.
     #[test]
     fn the_asterisk_is_a_target_for_options_only() {
         for version in [Version::Http11, Version::H2, Version::H3] {
@@ -2104,7 +1894,6 @@ pub(crate) mod tests {
             h.write_upstream_target(&mut out);
             assert_eq!(out, upstream.as_bytes(), "{raw}");
         }
-        // Bytes past the prefix that clean to the same path are kept as the client sent them.
         for (raw, upstream) in [
             ("/dir//a%2Bb?sig=x%2F", "//a%2Bb?sig=x%2F"),
             ("/dir/./x", "/./x"),
@@ -2145,7 +1934,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(clean(raw), None, "{raw}");
         }
-        // Escapes decode once: a double-encoded or overlong dot is a name, not a dot segment.
         assert_eq!(clean("/%252e%252e/x").as_deref(), Some("/%2e%2e/x"));
         let mut out = Vec::new();
         let span = clean_path(b"/%c0%ae%c0%ae/x", &mut out).unwrap();
@@ -2167,8 +1955,6 @@ pub(crate) mod tests {
         assert_eq!(clean(&(deep + "/..")), None);
     }
 
-    /// The path steps compare on a site that lets requests through by it, and the target sent
-    /// to the origin; `None` when the request is refused.
     fn judged(target: &[u8]) -> Option<(String, String)> {
         let mut head = RequestHead::new();
         head.set_line(b"GET", target, Version::Http11).ok()?;
@@ -2236,7 +2022,6 @@ pub(crate) mod tests {
             "/admin%00",
             "/admin%0a",
             "/admin%7f",
-            // What is no text is no match for the `.` of a regex.
             "/admin/%FF",
             "/admin/%c3",
             "/caf%C3%A9/%e9",
@@ -2272,21 +2057,14 @@ pub(crate) mod tests {
         assert_eq!(both(&head).0, "/admin;x");
     }
 
-    /// What an origin makes of a request-target.
     #[derive(Clone, Debug)]
     struct Origin {
-        /// Decodes the path before it splits it into segments, not each segment after.
         decodes_first: bool,
-        /// Resolves dot segments of the encoded path, before anything else.
         resolves_first: bool,
         merges_slashes: bool,
-        /// Cuts `;` and what follows off a segment.
         cuts_parameters: bool,
-        /// Reads `//host/path` as a URL.
         reads_a_host: bool,
-        /// Ends the path at a NUL, and trims other bytes that are no letters.
         trims: bool,
-        /// Ends the path at a decoded `?` or `#`, before it splits it.
         ends: bool,
     }
 
@@ -2374,7 +2152,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// Paths made of the pieces that origins read differently.
     pub(crate) fn odd_path() -> impl Strategy<Value = Vec<u8>> {
         let piece = proptest::sample::select(vec![
             &b"/"[..],
@@ -2412,8 +2189,6 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100_000))]
 
-        /// What an origin finds in a request is one of the paths that steps compare: no page is
-        /// guarded for it and open for them, and none is open for it and guarded for them.
         #[test]
         fn every_origin_reads_one_of_the_paths_that_steps_compare(
             path in odd_path(),
@@ -2437,7 +2212,6 @@ pub(crate) mod tests {
             }
             let mut sent = Vec::new();
             head.write_upstream_target(&mut sent);
-            // A slash that is no slash to it is `%2F` to the steps.
             let text = |name: Vec<u8>| {
                 name.split(|&b| b == b'/').collect::<Vec<_>>().join(&b"%2F"[..])
             };
@@ -2469,7 +2243,6 @@ pub(crate) mod tests {
                 "/a%2Fb;.php",
                 &["/a/b", "/a%2Fb", "/a/b;.php", "/a%2Fb;.php"],
             ),
-            // Sent as the one path it is compared as.
             ("//public%2Fadmin", &["/public/admin"]),
             ("http://h/public%2Fadmin", &["/public/admin"]),
         ];

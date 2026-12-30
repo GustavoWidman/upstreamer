@@ -1,33 +1,18 @@
-//! The TLS 1.3 key schedule's HKDF (RFC 5869) and HMAC (RFC 2104) on aws-lc's SHA-256 and
-//! SHA-384, with each key's padded blocks hashed once.
-//!
-//! rustls's aws-lc-rs provider runs HKDF through aws-lc-rs's `hkdf`, which keeps an extracted
-//! key as its input and salt and computes HKDF-Extract again on every expansion, and which
-//! hashes the key into HMAC's inner and outer pads again on every HMAC. A handshake expands
-//! some 30 labels from about a dozen secrets. Here a key is the two hash states its pads leave,
-//! computed once: an HMAC copies them and hashes only its message and the inner digest. The
-//! all-zero salt of the early secret is such a key, computed once per process. The output is
-//! the same bytes.
-
 use super::sha::{MAX_HASH_LEN, Md, Sha256, Sha384, wipe};
 use rustls::crypto::hmac::Tag;
 use rustls::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError};
 use std::sync::LazyLock;
 use zeroize::Zeroize;
 
-/// The longest hash block: SHA-384's.
 const MAX_BLOCK: usize = 128;
 
-/// HKDF with HMAC-SHA256, for the SHA-256 suites.
 pub(crate) static HKDF_SHA256: HmacHkdf<Sha256> = HmacHkdf {
     zero_salt: LazyLock::new(|| Key::new(&[0; Sha256::LEN])),
 };
-/// HKDF with HMAC-SHA384, for TLS_AES_256_GCM_SHA384.
 pub(crate) static HKDF_SHA384: HmacHkdf<Sha384> = HmacHkdf {
     zero_salt: LazyLock::new(|| Key::new(&[0; Sha384::LEN])),
 };
 
-/// An HMAC key: the hash states after the key's inner and outer padded blocks.
 pub(crate) struct Key<M: Md> {
     inner: M::Ctx,
     outer: M::Ctx,
@@ -58,7 +43,6 @@ impl<M: Md> Key<M> {
         Key { inner, outer }
     }
 
-    /// HMAC of the message `feed` hashes, into `out[..LEN]`.
     fn sign_with(&self, out: &mut [u8; MAX_HASH_LEN], feed: impl FnOnce(&mut M::Ctx)) {
         let mut ctx = self.inner;
         feed(&mut ctx);
@@ -122,7 +106,6 @@ impl<M: Md> Hkdf for HmacHkdf<M> {
     }
 }
 
-/// HKDF-Expand from one pseudorandom key.
 struct Expander<M: Md> {
     key: Key<M>,
 }
@@ -132,7 +115,6 @@ impl<M: Md> HkdfExpander for Expander<M> {
         if output.len() > 255 * M::LEN {
             return Err(OutputLengthError);
         }
-        // T(i) = HMAC(PRK, T(i-1) | info | i), T(0) empty; the two blocks take turns.
         let mut t = [[0u8; MAX_HASH_LEN]; 2];
         let mut t_len = 0;
         for (i, chunk) in output.chunks_mut(M::LEN).enumerate() {
@@ -170,7 +152,6 @@ impl<M: Md> HkdfExpander for Expander<M> {
 mod tests {
     use super::*;
 
-    /// The rustls provider's HKDF, which this one stands in for.
     fn reference(sha384: bool) -> &'static dyn Hkdf {
         use rustls::crypto::aws_lc_rs::cipher_suite::{
             TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,

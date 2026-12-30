@@ -1,5 +1,3 @@
-//! The key exchange groups of both sides, and which one the server takes.
-//!
 //! A handshake uses X25519MLKEM768 if the client has it, else the classical group the client
 //! lists first, for which it has sent a key share. rustls alone would take P-384 from any client
 //! that has it: most of those send a share of X25519 or P-256, so each would be asked for
@@ -22,8 +20,6 @@ pub(super) fn server() -> Vec<&'static dyn SupportedKxGroup> {
 }
 
 thread_local! {
-    /// Whether the client whose hello this thread is answering lists P-384 before the other
-    /// classical groups the server has.
     static P384_FIRST: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -38,7 +34,6 @@ pub(super) fn offered(groups: Option<&[NamedGroup]>) {
     P384_FIRST.set(first == Some(&secp384r1));
 }
 
-/// P-384 for the clients that prefer it. For any other the server does not have it.
 #[derive(Debug)]
 struct P384;
 

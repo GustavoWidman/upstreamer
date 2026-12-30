@@ -9,12 +9,9 @@ use tokio::task::LocalSet;
 
 mod any;
 
-/// How long a test waits for what is to happen at once. Connections are given far longer to
-/// time out.
 const PATIENCE: Duration = Duration::from_secs(20);
 const IDLE: Duration = Duration::from_secs(60);
 
-/// Runs `test` as a core runs its tasks.
 fn on_core<T>(test: impl Future<Output = T>) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -32,7 +29,6 @@ fn transport(idle: Duration) -> TransportConfig {
 }
 
 fn server_config(transport: TransportConfig) -> ServerConfig {
-    // No such files: the name gets a self-signed certificate.
     let certs = [CertSource {
         cert: "a.crt".into(),
         key: "a.key".into(),
@@ -52,7 +48,6 @@ fn socket() -> (OwnedFd, SocketAddr) {
     (socket.into(), addr)
 }
 
-/// The settings of a client that stays silent unless it has something to say.
 fn client_config() -> quinn::ClientConfig {
     let mut crypto = (*tls::client_config(false)).clone();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
@@ -68,7 +63,6 @@ fn client() -> quinn::Endpoint {
     client
 }
 
-/// A listener on one core with one connection, and the client of it.
 struct Pair {
     endpoint: Endpoint,
     conn: Connection,
@@ -90,8 +84,6 @@ async fn pair(transport: TransportConfig) -> Pair {
     }
 }
 
-/// The last handle on a connection closes it when it goes, whether it is the connection's own
-/// or a stream's, and the endpoint's socket goes with the endpoint.
 #[test]
 fn a_connection_closes_with_its_last_handle() {
     on_core(async {
@@ -122,7 +114,6 @@ fn a_connection_closes_with_its_last_handle() {
     });
 }
 
-/// A server that gives up on a handshake tells the client, rather than leave it to time out.
 #[test]
 fn a_handshake_given_up_closes_the_connection() {
     on_core(async {
@@ -144,7 +135,6 @@ fn a_handshake_given_up_closes_the_connection() {
     });
 }
 
-/// The tasks of a connection whose client vanished find out when the connection times out.
 #[test]
 fn a_connection_that_times_out_ends_its_tasks() {
     on_core(async {
@@ -160,8 +150,6 @@ fn a_connection_that_times_out_ends_its_tasks() {
     });
 }
 
-/// The tasks of a connection find out that its endpoint's driver is gone, which is how a
-/// runtime that shuts down leaves them, and the socket goes with the last of them.
 #[test]
 fn a_connection_ends_with_its_driver() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -181,7 +169,6 @@ fn a_connection_ends_with_its_driver() {
     assert_eq!(socket.strong_count(), 0);
 }
 
-/// A datagram another core passed on is handled when it comes, with nothing else going on.
 #[test]
 fn a_datagram_of_another_core_wakes_the_driver() {
     on_core(async {
@@ -203,7 +190,6 @@ fn a_datagram_of_another_core_wakes_the_driver() {
     });
 }
 
-/// Datagrams another core passes on without end leave the core's other tasks their turns.
 #[test]
 fn a_full_inbox_leaves_the_tasks_their_turns() {
     on_core(async {
@@ -229,8 +215,6 @@ fn a_full_inbox_leaves_the_tasks_their_turns() {
     });
 }
 
-/// The answer to a request goes out with the acknowledgement of it, in one datagram, when the
-/// request is long enough to be acknowledged at once.
 #[test]
 fn an_answer_goes_out_with_the_acknowledgement() {
     const REQUEST: usize = 4000;
@@ -266,7 +250,6 @@ fn an_answer_goes_out_with_the_acknowledgement() {
     });
 }
 
-/// Every datagram of a receive is handled, however many the kernel joined in its buffers.
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[test]
 fn no_datagram_of_a_long_receive_is_lost() {
@@ -277,7 +260,6 @@ fn no_datagram_of_a_long_receive_is_lost() {
         let other = Steer::new(1, addr);
         let config = server_config(transport(IDLE));
         let (_endpoint, driver) = Endpoint::with_driver(fd, config, Some(0)).unwrap();
-        // Short headers with a connection ID of the other core, and a number.
         let cid = quinn_proto::ConnectionIdGenerator::generate_cid(&mut CoreCids { core: 1 });
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let state = UdpSocketState::new((&sender).into()).unwrap();
@@ -333,7 +315,6 @@ fn a_stopped_stream_makes_room_for_another() {
     });
 }
 
-/// A stream the client reset is broken for good: no later read takes it for a whole one.
 #[test]
 fn a_reset_stream_stays_broken() {
     on_core(async {
@@ -348,8 +329,6 @@ fn a_reset_stream_stays_broken() {
     });
 }
 
-/// What a stream carries is delivered once the client acknowledged its end. A stream the server
-/// opened and goes on with, as HTTP/3 does with its control stream, holds nothing up.
 #[test]
 fn a_connection_knows_when_its_streams_are_delivered() {
     on_core(async {
@@ -373,7 +352,6 @@ fn a_connection_knows_when_its_streams_are_delivered() {
     });
 }
 
-/// A task that waits at a connection is held once, however often it is polled.
 #[test]
 fn a_waiting_task_is_held_once() {
     struct Task(AtomicUsize);
@@ -400,8 +378,6 @@ fn a_waiting_task_is_held_once() {
     });
 }
 
-/// A task that has yet to find its connection over does not keep the endpoint's socket, which
-/// a process that takes over waits for.
 #[test]
 fn a_task_of_a_dead_connection_leaves_the_socket() {
     on_core(async {
@@ -423,7 +399,6 @@ fn a_task_of_a_dead_connection_leaves_the_socket() {
     });
 }
 
-/// A connection attempt taken before the endpoint closed is refused after.
 #[test]
 fn a_closed_endpoint_accepts_nothing() {
     on_core(async {
@@ -439,8 +414,6 @@ fn a_closed_endpoint_accepts_nothing() {
     });
 }
 
-/// A connection attempt is accepted once every connection that was in the queue before it had
-/// its turn, and the attempt after it once those that came meanwhile had theirs.
 #[test]
 fn a_connection_attempt_waits_for_the_connections_before_it() {
     on_core(async {
@@ -478,7 +451,6 @@ fn a_connection_attempt_waits_for_the_connections_before_it() {
     });
 }
 
-/// A congestion controller that lets everything go.
 #[derive(Clone)]
 struct NoControl;
 impl Controller for NoControl {
@@ -503,8 +475,6 @@ impl ControllerFactory for NoControl {
     }
 }
 
-/// Connections with a long body to send take turns of [`SENDS_IN_A_ROW`] sends, where the system
-/// takes sends that long, and one with little to send has one.
 #[test]
 fn a_long_body_goes_out_a_few_sends_in_a_row() {
     on_core(async {
@@ -569,11 +539,8 @@ fn a_long_body_goes_out_a_few_sends_in_a_row() {
     });
 }
 
-/// A client that sends without end, and pays no heed to congestion, does not keep the driver
-/// from sending for another on a core with much else to run.
 #[test]
 fn a_client_that_never_pauses_leaves_the_others_their_turns() {
-    /// Sends back what comes on the client's streams.
     async fn echo(endpoint: Endpoint) {
         while let Some(incoming) = endpoint.accept().await {
             tokio::task::spawn_local(async move {
@@ -588,7 +555,6 @@ fn a_client_that_never_pauses_leaves_the_others_their_turns() {
             });
         }
     }
-    /// Writes a byte at a time to `addr`, on a thread of its own, until `over`.
     fn heedless(addr: SocketAddr, over: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         let mut config = client_config();
         let mut transport = transport(IDLE);
@@ -643,8 +609,6 @@ fn a_client_that_never_pauses_leaves_the_others_their_turns() {
     });
 }
 
-/// A send that found the socket full goes out once there is room, however much there is to
-/// read.
 #[test]
 fn a_blocked_send_goes_out_between_full_reads() {
     on_core(async {
@@ -677,7 +641,6 @@ fn a_blocked_send_goes_out_between_full_reads() {
     });
 }
 
-/// A send that found the socket full goes out once there is room, and the driver goes on.
 #[test]
 fn a_blocked_send_goes_out() {
     on_core(async {
@@ -707,8 +670,6 @@ fn a_blocked_send_goes_out() {
     });
 }
 
-/// A batch that comes back short leaves the socket unreadable without a receive to find that
-/// out, and a full batch leaves it readable, since more may wait.
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[tokio::test]
 async fn a_short_batch_gives_up_the_readiness() {
@@ -737,7 +698,6 @@ async fn a_short_batch_gives_up_the_readiness() {
     }
 }
 
-/// A send carries no more than one UDP payload, whatever the path and the offload take.
 #[test]
 fn a_send_fits_one_udp_payload() {
     assert_eq!(send_datagrams(1452, 64), 45);

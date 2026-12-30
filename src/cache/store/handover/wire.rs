@@ -1,20 +1,3 @@
-//! What goes over the socket.
-//!
-//! ```text
-//! magic: 16 bytes | format: u32 | objects: u64
-//! then messages, each a byte that says which, and:
-//!     object:  version: u64 | used: u8 | url: u32, key: u32, record: u32, body: u32
-//!              | meta | the record's bytes | the body's bytes
-//!     changed: length: u32 | the URL as a key has it
-//!     all:     nothing. Every URL is invalid.
-//!     sent:    nothing. No more objects follow.
-//!     end:     nothing. This process ends and has told everything.
-//! ```
-//!
-//! Numbers are little-endian; `url`, `key` and `record` are as in the index file
-//! (`disk::saved`), whose [`FORMAT`] this has. A process of another format still reads the first
-//! line and every message but `object`, which it is not sent: those stay as they are.
-
 use super::super::Meta;
 use super::super::index::{ARRIVED, Slot, Used};
 use super::FORMAT;
@@ -28,10 +11,8 @@ const ALL: u8 = b'a';
 const SENT: u8 = b's';
 const END: u8 = b'e';
 
-/// The longest URL that is told by name.
 pub(super) const MAX_URL: usize = 1024 * 1024;
 
-/// What an object is, before its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry<M> {
     pub version: u64,
@@ -45,7 +26,6 @@ pub(super) struct Entry<M> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Message<M> {
-    /// Its record and its body follow.
     Object(Entry<M>),
     Changed(Vec<u8>),
     All,
@@ -59,7 +39,6 @@ pub(super) fn begin(to: &mut impl Write, objects: usize) -> io::Result<()> {
     to.write_all(&(objects as u64).to_le_bytes())
 }
 
-/// Writes an object of a store in memory. `fixed` is room to work in.
 pub(super) fn object<M: Meta>(
     to: &mut impl Write,
     slot: &Slot<M>,
@@ -106,7 +85,6 @@ pub(super) fn end(to: &mut impl Write) -> io::Result<()> {
     to.write_all(&[END])
 }
 
-/// Reads the first line: how many objects there are, or `None` if they are of another format.
 pub(super) fn first(from: &mut impl Read) -> io::Result<Option<u64>> {
     if array(from)? != *MAGIC {
         return Err(damaged());
@@ -116,7 +94,6 @@ pub(super) fn first(from: &mut impl Read) -> io::Result<Option<u64>> {
     Ok((format == FORMAT).then_some(objects))
 }
 
-/// Reads the next message, of an object only what comes before its bytes.
 pub(super) fn next<M: Meta>(from: &mut impl Read) -> io::Result<Message<M>> {
     let [kind] = array(from)?;
     Ok(match kind {
@@ -163,8 +140,6 @@ fn entry<M: Meta>(from: &mut impl Read) -> io::Result<Entry<M>> {
     }
 }
 
-/// Reads `len` bytes in the place of what `into` has. It grows with what there is, whatever the
-/// length says.
 pub(super) fn bytes(from: &mut impl Read, len: usize, into: &mut Vec<u8>) -> io::Result<()> {
     into.clear();
     match from.take(len as u64).read_to_end(into)? == len {
@@ -173,7 +148,6 @@ pub(super) fn bytes(from: &mut impl Read, len: usize, into: &mut Vec<u8>) -> io:
     }
 }
 
-/// Reads `len` bytes piece by piece.
 pub(super) fn pieces(
     from: &mut impl BufRead,
     len: usize,

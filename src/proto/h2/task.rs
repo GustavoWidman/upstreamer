@@ -1,10 +1,3 @@
-//! A stream's work, polled in place in a heap block recycled per core.
-//!
-//! The work of a stream is a future of a few KiB that the connection task polls as soon as
-//! the request arrives, and again whenever it was woken. It has to stay where it was first
-//! polled, so it lives in a block of its own; the blocks come from a per-core free list, so
-//! a stream allocates nothing once the core has served its busiest moment.
-
 use crate::spare::Spare;
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
@@ -13,11 +6,8 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::task::{Context, Poll};
 
-/// Free blocks kept per core: every stream of a busy core's connections in flight at once.
 const KEEP: usize = 1024;
 
-/// Blocks of one layout: that of the first work run on the core. Work of another layout
-/// gets a block of its own that is not kept.
 struct Blocks {
     layout: Cell<Option<Layout>>,
     free: RefCell<Spare<NonNull<u8>>>,
@@ -81,12 +71,10 @@ impl Drop for Blocks {
     }
 }
 
-/// Frees the blocks of this thread no stream took since the last trim. Returns how many.
 pub(crate) fn trim() -> usize {
     BLOCKS.try_with(Blocks::trim).unwrap_or(0)
 }
 
-/// A future in a recycled block. Dropping it drops the future, finished or not.
 pub(super) struct Task<'a> {
     work: NonNull<dyn Future<Output = ()> + 'a>,
     layout: Layout,
@@ -120,7 +108,6 @@ impl Drop for Task<'_> {
         // SAFETY: `new` wrote the future and nothing else drops it.
         unsafe { self.work.as_ptr().drop_in_place() };
         let block = self.work.cast::<u8>();
-        // A core thread that is exiting has already freed its list.
         if BLOCKS
             .try_with(|blocks| blocks.put(block, self.layout))
             .is_err()

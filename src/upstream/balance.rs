@@ -1,11 +1,3 @@
-//! Choosing an origin for one attempt. Reads the pool's policy (plan), its members and tables
-//! (`Upstreams`), each candidate's `Health` (relaxed loads), and this core's counters
-//! (`proxy::pool::Pools`: requests in flight per origin); writes only this core's cursor and
-//! random state, both `Cell`s. No lock, no read-modify-write, no shared write.
-//!
-//! Costs per pick (n members, all healthy): round robin O(1); hash O(1) plus the key's hash;
-//! p2c O(1); least requests O(n), so p2c is the better choice above a few dozen members.
-
 use crate::exchange::Exchange;
 use crate::plan::{BalancePlan, OriginId, PoolPlan};
 use crate::proxy::pool::Pools;
@@ -14,18 +6,11 @@ use crate::upstream::{Members, Select, Upstreams};
 use smallvec::SmallVec;
 use std::cell::Cell;
 
-/// Origins earlier attempts of this request used. A retry prefers any other eligible origin;
-/// when none is left, it may reuse one (a pool of one retries its own origin on a fresh
-/// connection).
 pub(crate) type Tried = SmallVec<OriginId, 4>;
 
-/// Per-core state of one pool, indexed by `PoolId` of the core's current plan.
 #[derive(Default)]
 pub(crate) struct PoolLocal {
-    /// Position in the pool's sequence (or member list, for least requests). Starts at a
-    /// random position so cores do not walk in lockstep.
     pub cursor: Cell<u32>,
-    /// xorshift64* state for p2c; never 0.
     pub rng: Cell<u64>,
 }
 
@@ -49,13 +34,6 @@ impl PoolLocal {
     }
 }
 
-/// Which members a pass may pick. Passes run in order until one finds a member:
-/// 1. probe up, not ejected, not tried by this request;
-/// 2. probe up, not ejected (a retry reuses an origin when no other is left);
-/// 3. and 4. the same with ejections ignored. These run only when passive checks have
-///    ejected every member whose probe is up: an outage of every origin at once is more
-///    likely a shared cause (a deploy, the network) than every origin broken, and refusing
-///    all traffic would turn a blip into an outage.
 #[derive(Clone, Copy)]
 struct Pass {
     ejected_ok: bool,
@@ -81,7 +59,6 @@ const PASSES: [Pass; 4] = [
     },
 ];
 
-/// The view of one pick: who may be chosen.
 struct Candidates<'a> {
     members: &'a Members,
     upstreams: &'a Upstreams,
@@ -90,7 +67,6 @@ struct Candidates<'a> {
 }
 
 impl Candidates<'_> {
-    /// Whether member `i` (an index into `members.origins`) may be picked in `pass`.
     #[inline]
     fn ok(&self, i: u16, pass: Pass) -> bool {
         let id = self.members.origins[usize::from(i)];
@@ -102,19 +78,6 @@ impl Candidates<'_> {
     }
 }
 
-/// The origin for the next attempt, or `None` when no member may be picked: every member is
-/// failing its probe or drained, or the pool is empty (a source that never reported).
-///
-/// Eligible = weight > 0, probe not down, not passively ejected (see [`Pass`] for what
-/// happens when that leaves nothing). Policies:
-/// - RoundRobin: the next eligible entry of the weighted sequence from this core's cursor.
-/// - LeastRequests: the eligible member with the fewest requests in flight on this core per
-///   unit of weight (cross-multiplied, no division), ties to the first from the cursor.
-/// - P2c: two members drawn by weight; the eligible one with fewer in flight per weight wins.
-/// - Hash(key): the key's 64-bit hash (fixed seed: the same key picks the same origin on
-///   every core, across restarts, and on every replica with the same members) indexes the
-///   Maglev table; an ineligible or already-tried pick probes seven more slots derived from
-///   the hash, then falls back to round robin. A request without a key is round robin.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn pick(
@@ -149,7 +112,6 @@ pub(crate) fn pick(
     Some(members.origins[usize::from(index)])
 }
 
-/// Round robin over a weighted sequence, in [`PASSES`] order.
 #[inline]
 fn sequence(c: &Candidates<'_>, state: &PoolLocal, seq: &[u16]) -> Option<u16> {
     let n = seq.len();
@@ -177,7 +139,6 @@ fn sequence(c: &Candidates<'_>, state: &PoolLocal, seq: &[u16]) -> Option<u16> {
     None
 }
 
-/// Requests in flight per unit of weight: whether `a` is strictly less loaded than `b`.
 #[inline]
 fn lighter(a: (u32, u16), b: (u32, u16)) -> bool {
     u64::from(a.0) * u64::from(b.1) < u64::from(b.0) * u64::from(a.1)
@@ -193,8 +154,6 @@ fn p2c(c: &Candidates<'_>, local: &Pools, state: &PoolLocal, seq: &[u16]) -> Opt
     let draw = |bits: u64, n: u64| (((bits & 0xffff_ffff) * n) >> 32) as usize;
     let at = draw(r, n);
     let a = seq[at];
-    // The second draw is among the other positions, so a pair is two distinct entries; a
-    // heavy member can hold several, so look on for another member if it drew a itself.
     let len = seq.len();
     let from = at + 1 + draw(r >> 32, n - 1);
     let b = (0..len - 1)
@@ -247,9 +206,6 @@ fn least(c: &Candidates<'_>, local: &Pools, state: &PoolLocal) -> Option<u16> {
     None
 }
 
-/// Maglev lookup and its probes; only the first pass (healthy, untried), so a request whose
-/// key lands on a bad member falls back to round robin rather than to another key's origin
-/// chosen at random.
 #[inline]
 fn hashed(c: &Candidates<'_>, table: &[u16], hash: u64) -> Option<u16> {
     let size = table.len() as u64;
@@ -268,7 +224,6 @@ fn hashed(c: &Candidates<'_>, table: &[u16], hash: u64) -> Option<u16> {
     None
 }
 
-/// Entry points for `benches/balance.rs`; not part of the API.
 #[cfg(feature = "internals")]
 pub mod bench {
     use super::*;
@@ -277,7 +232,6 @@ pub mod bench {
     use crate::upstream::Registry;
     use std::sync::Arc;
 
-    /// One pool of `members` origins under one policy, with the state a core keeps for it.
     pub struct Fixture {
         plan: Plan,
         upstreams: Arc<Upstreams>,
@@ -287,7 +241,6 @@ pub mod bench {
         tried: Tried,
     }
 
-    /// `balance` is the config's value: `"roundRobin"`, `"p2c"`, `{"hash": "..."}`, ...
     pub fn fixture(balance: serde_json::Value, members: usize) -> Fixture {
         let to: Vec<String> = (0..members)
             .map(|i| format!("http://10.0.{}.{}:8080", i / 250, i % 250 + 1))
@@ -334,7 +287,6 @@ pub mod bench {
     }
 
     impl Fixture {
-        /// One pick, as `proxy::balanced` makes it for a first attempt.
         #[inline]
         pub fn pick(&mut self) -> u16 {
             let pool = match self.plan.sites[0].routes.steps[0].action {
@@ -449,7 +401,6 @@ mod tests {
         fn pick(&mut self) -> Option<OriginId> {
             self.pick_with(&Tried::new(), 0)
         }
-        /// Picks per origin over `n` picks.
         fn counts(&mut self, n: usize) -> Vec<usize> {
             let mut counts = vec![0; self.up.origins().len()];
             for _ in 0..n {

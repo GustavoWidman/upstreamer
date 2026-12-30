@@ -1,7 +1,3 @@
-//! The protocol engine and the field block codec driven without a socket, for the fuzz
-//! targets and the tests: [`Session`] does what the connection's driver does with the
-//! engine's steps, and [`Responder`] stands in for the work of the streams.
-
 use super::engine::{Begin, Engine, Event, OUT_HIGH, Opened, SHARE_MIN, Step};
 use super::frame::{self, Reason};
 use super::hpack::{Decoder, Encoder};
@@ -12,7 +8,6 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::task::Poll;
 
-/// What the frames of one read asked for.
 #[derive(Debug)]
 pub(super) enum Happened {
     Request {
@@ -41,8 +36,6 @@ impl Session {
         }
     }
 
-    /// Takes `bytes` as one read and handles the frames they complete, as far as the
-    /// outbox has room.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Happened>, Reason> {
         self.rx.extend_from_slice(bytes);
         let mut happened = Vec::new();
@@ -101,13 +94,11 @@ impl Session {
         }
     }
 
-    /// Takes the outbox's bytes, as a write that the transport accepts whole.
     #[cfg(test)]
     pub fn written(&mut self) -> Vec<u8> {
         self.written_up_to(usize::MAX)
     }
 
-    /// Takes at most `max` of the outbox's bytes, as a transport with little room does.
     pub fn written_up_to(&mut self, max: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
         while !self.engine.out.is_empty() && bytes.len() < max {
@@ -128,8 +119,6 @@ impl Session {
     }
 }
 
-/// Cuts written bytes into frames. Panics on bytes that are not whole frames within the
-/// frame size this server sends.
 #[cfg(test)]
 pub(super) fn frames(mut bytes: &[u8]) -> Vec<(frame::Head, Vec<u8>)> {
     let mut frames = Vec::new();
@@ -143,9 +132,6 @@ pub(super) fn frames(mut bytes: &[u8]) -> Vec<(frame::Head, Vec<u8>)> {
     frames
 }
 
-/// One stream's stand-in work: reads the request body to its end, then answers with a
-/// head and `body` bytes. Requests for the same path get the same head, as the requests
-/// for one file do.
 struct Work {
     reading: bool,
     head_sent: bool,
@@ -153,19 +139,14 @@ struct Work {
     status: Status,
 }
 
-/// The fields of a response head, as a client should decode them.
 type Head = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// The Date every stand-in response carries.
 const DATE: &[u8; 29] = b"Thu, 01 Jan 1970 00:00:00 GMT";
 
-/// Answers every request of a [`Session`], as the streams' work would.
 #[derive(Default)]
 pub(super) struct Responder {
     work: Vec<Option<Work>>,
     fields: Fields,
-    /// The heads sent and not yet checked against what was written, oldest first, each
-    /// with the state of the encoder's table once it was encoded.
     pub sent: std::collections::VecDeque<(Head, (usize, usize, usize))>,
 }
 
@@ -176,8 +157,6 @@ impl Responder {
             self.work.resize_with(index + 1, || None);
         }
         assert!(self.work[index].is_none(), "slot {slot} is in use");
-        // The path's length picks the body's size, so inputs reach every way a body is
-        // framed: none, inline, kept as is, larger than a window.
         let size = match head.path().as_bytes().len() {
             0 | 1 => 0,
             n @ 2..=4 => n * 300,
@@ -191,7 +170,6 @@ impl Responder {
         });
     }
 
-    /// Drops the work of every stream, as the driver does when the connection ends.
     pub fn stop(&mut self) {
         self.work.clear();
     }
@@ -201,7 +179,6 @@ impl Responder {
         assert!(work.is_some(), "slot {slot} was cancelled without work");
     }
 
-    /// Runs the work of every slot marked ready (all of them when `all`), until none is.
     pub fn run(&mut self, session: &mut Session, all: bool) {
         if all {
             for slot in 0..self.work.len() as u32 {
@@ -254,16 +231,6 @@ impl Responder {
     }
 }
 
-/// Fuzz entry: a client's bytes after a valid preface, cut into reads.
-///
-/// The first byte chooses how the client reads what the server writes (all of it after
-/// every read, a little of it, or nothing until the end); each read is one length byte
-/// and that many bytes. Whatever the bytes are, the engine must not panic, must keep its
-/// output within what a client that does not read can make it queue, must write only whole
-/// frames, and a client must decode from its field blocks exactly the heads that were
-/// sent, in the order they were sent, with its compression table in step with the server's
-/// after each. After every read the streams in progress are within the limit and the
-/// windows within their bounds (see [`Engine::check_windows`]).
 pub fn frames_input(data: &[u8]) {
     let Some((&options, mut data)) = data.split_first() else {
         return;
@@ -341,15 +308,11 @@ pub fn frames_input(data: &[u8]) {
         if !failed {
             session.engine.check_windows();
         }
-        // One read asks for at most its own size in replies, and streams stop at the high
-        // mark, each overshooting it by less than one chunk of their body.
         assert!(
             session.engine.out.len() <= 2 * OUT_HIGH + 256 * 32 + 64 * 1024,
             "{} bytes queued",
             session.engine.out.len()
         );
-        // What is written is let go of: the queue holds what is unwritten, and less than
-        // one high mark of what is not.
         assert!(
             session.engine.out.held() <= session.engine.out.len() + 2 * OUT_HIGH,
             "{} bytes held for {} queued",
@@ -367,8 +330,6 @@ pub fn frames_input(data: &[u8]) {
     assert!(responder.sent.is_empty(), "every head sent was written");
 }
 
-/// Fuzz entry: a field block. Whatever decodes is encoded again as a response would be,
-/// and a second decoder must read the same fields back.
 pub fn hpack_input(data: &[u8]) {
     thread_local! {
         static STATE: std::cell::RefCell<(Decoder, Encoder, Decoder)> =
@@ -382,10 +343,8 @@ pub fn hpack_input(data: &[u8]) {
             size += name.len() + value.len();
             fields.push((name.to_vec(), value.to_vec()));
         });
-        // A string is at most 8/5 of its coded bytes, a table entry at most the table.
         assert!(size <= data.len() * 8 / 5 + data.len() * super::hpack::TABLE_SIZE);
         if decoded.is_err() {
-            // The table is out of step with whatever sent the block: start over.
             *state = (Decoder::new(), Encoder::new(), Decoder::new());
             return;
         }
@@ -400,8 +359,6 @@ pub fn hpack_input(data: &[u8]) {
             back.push((name.to_vec(), value.to_vec()))
         })
         .expect("an encoded block decodes");
-        // The encoder cuts the whitespace around a value and leaves out what no field
-        // may hold.
         for (_, value) in &mut fields {
             *value = value.trim_ascii().to_vec();
         }
@@ -410,8 +367,6 @@ pub fn hpack_input(data: &[u8]) {
     });
 }
 
-/// The fields of a connection's first field block (one whose padding and priority are
-/// off), as a client decodes them.
 #[cfg(test)]
 pub(crate) fn decode(block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut fields = Vec::new();
@@ -423,12 +378,6 @@ pub(crate) fn decode(block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     fields
 }
 
-/// Checks what a server wrote on a connection against what the client sent after its
-/// preface (`reads`). The server writes whole frames no larger than the default frame
-/// size; a field block decodes; HEADERS and DATA go only on streams the client opened, and
-/// never push; and DATA stays within the windows the client granted: per stream, the
-/// largest initial window it could have had plus the stream's WINDOW_UPDATEs, and on the
-/// connection 65,535 bytes plus the connection's (RFC 9113 6.9).
 #[cfg(feature = "internals")]
 pub(crate) fn check_conversation(reads: &[&[u8]], out: &[u8]) {
     let sent = reads.concat();

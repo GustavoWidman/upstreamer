@@ -1,40 +1,3 @@
-//! The HTTP/2 connection state machine (RFC 9113) without IO: the client's bytes go in one
-//! frame at a time, the frames to write come out in an [`Outbox`], and what a frame asks of
-//! the connection's driver comes back as an [`Event`].
-//!
-//! The driver owns the work of each stream and runs it; the engine owns everything the
-//! protocol defines: stream states, both directions of flow control, SETTINGS, field blocks
-//! and the limits below. A stream lives in a slot from its HEADERS until the driver has let
-//! go of its work, so a slot index always names the stream the work was started for.
-//!
-//! A stream whose answer is complete stays known for a while ([`LINGER`] streams, oldest
-//! out first): the client's frames for it were sent before it saw the answer, and are
-//! judged as on any open stream, so an invalid one is still an error and a short rest of a
-//! request body is taken and dropped instead of being refused.
-//!
-//! # Limits
-//!
-//! A client can make this side work or buffer only within these bounds:
-//!
-//! - Streams in progress: `max_streams`. A stream the client resets is cancelled before the
-//!   next frame is read, so a reset frees nothing that is still running (CVE-2023-44487).
-//! - Frames that cost more than they carry are paid from one budget ([`BUDGET_BURST`],
-//!   refilled at [`BUDGET_PER_SECOND`]): a reset of a stream still being answered, PING and
-//!   SETTINGS (each needs a reply), CONTINUATION, PRIORITY, DATA without data on a stream
-//!   in progress, unknown frames, and every stream error. A connection that overdraws it
-//!   ends with ENHANCE_YOUR_CALM. Frames that are dropped without a reply (on a stream that
-//!   lingers or was reset from this side) cost what parsing their header costs, and are
-//!   not charged.
-//! - A field block: [`MAX_HEADER_LIST`] bytes on the wire across HEADERS and CONTINUATION
-//!   (connection error past it), and the same decoded, counted as RFC 9113 6.5.2 does (431
-//!   past it; the block is still decoded, because the compression state depends on it, but
-//!   nothing more of it is stored).
-//! - Request bodies buffered: the stream window per stream, the connection window in total.
-//! - Output queued: a stream stops adding DATA at [`OUT_HIGH`], and the driver stops reading
-//!   frames while that much is unwritten, so replies to a client that does not read are
-//!   bounded by what one read can ask for.
-//! - A stream that cannot send for lack of window is reset by [`Engine::reset_stalled`].
-
 use super::frame::{self, Head, Reason};
 use super::hpack::{Decoder, Encoder};
 use super::wake::Ready;
@@ -47,65 +10,34 @@ use std::io::IoSlice;
 use std::sync::Arc;
 use std::task::Poll;
 
-/// SETTINGS_INITIAL_WINDOW_SIZE: a 1 MiB request body arrives without a WINDOW_UPDATE wait.
 pub(super) const STREAM_WINDOW: u32 = 1 << 20;
-/// The connection window, shared by every stream's request body.
 pub(super) const CONNECTION_WINDOW: u32 = 4 << 20;
-/// SETTINGS_MAX_HEADER_LIST_SIZE: decoded names and values plus 32 bytes per field. Also the
-/// most a field block may take on the wire.
 pub(super) const MAX_HEADER_LIST: usize = 64 * 1024;
-/// Unwritten output at which streams wait before adding DATA.
 pub(super) const OUT_HIGH: usize = 64 * 1024;
-/// Streams a connection may have in progress whatever the config says: the size of the
-/// driver's ready set.
 pub(super) const MAX_SLOTS: u32 = 4096;
-/// Frames the budget covers at once, and per second after that.
 pub(super) const BUDGET_BURST: u32 = 1000;
 pub(super) const BUDGET_PER_SECOND: u32 = 33;
 
-/// Both windows before the peer says otherwise (RFC 9113 6.9.2).
 const DEFAULT_WINDOW: i64 = 65_535;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
-/// DATA payloads up to this size are copied next to their frame header; larger ones are
-/// written from where they are.
 const INLINE_DATA: usize = 2048;
-/// The smallest request DATA payload queued as a slice of the read buffer instead of a
-/// copy: a slice keeps its whole buffer (16 KiB) allocated until it is read.
 pub(super) const SHARE_MIN: usize = 8192;
-/// Answered streams kept as they were, so the client's last frames for them are judged
-/// like any other.
 const LINGER: usize = 8;
-/// How much of a request body is taken and dropped after its answer was complete; a longer
-/// one is stopped with RST_STREAM(NO_ERROR) (RFC 9113 8.1).
 const MAX_DRAIN: usize = 64 * 1024;
-/// Closed streams remembered after that, to tell a frame that was on its way from a
-/// protocol error.
 const RECENT: usize = 16;
-/// Capacity the buffers of field block decoding keep between blocks.
 const SCRATCH_KEEP: usize = 4096;
-/// The PING written just ahead of the GOAWAY that announces a shutdown; its ACK comes back
-/// a round trip after that GOAWAY left.
 const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 
-/// The frames to write, in order. Small pieces are gathered in one buffer; large DATA
-/// payloads are kept as they are and written between the buffer's parts. What is written
-/// is let go of as writing goes on, so a client that reads slowly holds no more than what
-/// is still queued.
 #[derive(Default)]
 pub(super) struct Outbox {
     buf: Vec<u8>,
-    /// How much of `buf` is written.
     buf_done: usize,
-    /// Payloads that go out after the first `.0` bytes of `buf`, in order.
     cuts: VecDeque<(usize, Bytes)>,
     cut_bytes: usize,
-    /// How much of the first cut is written. While it is not 0, `buf` is written up to
-    /// that cut.
     cut_done: usize,
 }
 
 impl Outbox {
-    /// Bytes not written yet.
     pub fn len(&self) -> usize {
         self.buf.len() - self.buf_done + self.cut_bytes - self.cut_done
     }
@@ -125,8 +57,6 @@ impl Outbox {
         }
     }
 
-    /// The unwritten bytes as slices for one vectored write (the first of them, when there
-    /// are more than `slices` holds inline).
     pub fn slices<'a>(&'a self, slices: &mut SmallVec<IoSlice<'a>, 16>) {
         let mut push = |piece: &'a [u8]| {
             if !piece.is_empty() && slices.len() < SmallVec::<IoSlice<'a>, 16>::inline_size() {
@@ -143,7 +73,6 @@ impl Outbox {
         push(&self.buf[at..]);
     }
 
-    /// Notes `n` more bytes as written, and lets go of what is written in full.
     pub fn advance(&mut self, mut n: usize) {
         while n > 0 {
             let Some((cut, payload)) = self.cuts.front() else {
@@ -172,7 +101,6 @@ impl Outbox {
             self.buf.clear();
             self.buf_done = 0;
         } else if self.buf_done >= OUT_HIGH {
-            // At least as many bytes were written as are moved.
             self.buf.drain(..self.buf_done);
             for (cut, _) in &mut self.cuts {
                 *cut -= self.buf_done;
@@ -181,13 +109,11 @@ impl Outbox {
         }
     }
 
-    /// Bytes the queue keeps in memory, written or not.
     #[cfg(any(test, feature = "internals"))]
     pub fn held(&self) -> usize {
         self.buf.len() + self.cut_bytes
     }
 
-    /// Gives back the memory of a burst once the queue is empty.
     fn shrink(&mut self) {
         if self.is_empty() && self.buf.capacity() > OUT_HIGH / 4 {
             self.buf = Vec::new();
@@ -198,7 +124,6 @@ impl Outbox {
 
 struct Budget {
     tokens: u32,
-    /// The second `tokens` was last refilled in.
     at: i64,
 }
 
@@ -216,23 +141,17 @@ impl Budget {
     }
 }
 
-/// The field block of the last response head that was encoded entirely from the table,
-/// with what it was encoded from. A connection that answers the same way again (the same
-/// file, the same origin's response) sends the block as it is.
 #[derive(Default)]
 struct LastHead {
     status: u16,
     length: Option<u64>,
     date: Option<[u8; 29]>,
-    /// The head's fields: their bytes and the table over them.
     bytes: Vec<u8>,
     fields: Vec<Field>,
     block: Vec<u8>,
-    /// The encoder's change count the block is good for.
     changes: u64,
 }
 
-/// Heads with more field bytes than this are encoded each time.
 const LAST_HEAD_MAX: usize = 2048;
 
 impl LastHead {
@@ -278,87 +197,59 @@ impl LastHead {
 }
 
 struct Stream {
-    /// 0 while the slot is free or its stream has closed.
     id: u32,
     send_window: i64,
     recv_window: i64,
-    /// Body bytes the work took (and padding) not yet given back with WINDOW_UPDATE.
     recv_unacked: u32,
-    /// Request body pieces the work has not taken: whole payloads, then `recv_small`.
     recv: VecDeque<Bytes>,
-    /// The small payloads that arrived after the last piece of `recv`, joined.
     recv_small: Vec<u8>,
-    /// What is left of the declared content-length.
     remaining: Option<u64>,
-    /// The client ended the stream.
     recv_end: bool,
-    /// END_STREAM is queued.
     send_end: bool,
-    /// In the queue for the connection's send capacity.
     queued: bool,
-    /// The second since which its DATA has waited for window.
     stalled_at: Option<i64>,
-    /// Its work is over and its answer complete: it lingers.
     answered: bool,
-    /// Request body bytes dropped since.
     drained: usize,
 }
 
-/// How a request starts.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Begin {
-    /// Answer with this status without routing the request.
     pub preset: Option<Status>,
-    /// The declared content-length.
     pub length: Option<u64>,
-    /// The request has no body.
     pub end_stream: bool,
 }
 
-/// What a frame asks of the driver.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
     None,
-    /// The stream in `slot` is over: drop its work, then [`Engine::release`] the slot.
-    Cancel {
-        slot: u32,
-    },
+    Cancel { slot: u32 },
 }
 
-/// What a field block was.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Opened {
-    /// A request: run it as the work of `slot`, with the head the block was decoded into.
     Request { slot: u32, begin: Begin },
-    /// Trailers, or a request that was refused.
     Not(Event),
 }
 
-/// A HEADERS frame (with its CONTINUATION frames) whose field block is complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Block {
     stream: u32,
     end_stream: bool,
-    /// The frame's priority fields name the stream itself (RFC 9113 5.3.1).
     self_dependent: bool,
 }
 
-/// The result of looking at the front of the receive buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    /// No whole frame yet.
     More,
-    /// A frame of `len` bytes was handled.
-    Done { len: usize, event: Event },
-    /// A frame of `len` bytes completes a field block: pass it to [`Engine::open`], with
-    /// the range `fragment` of the buffer when the block is that one frame.
+    Done {
+        len: usize,
+        event: Event,
+    },
     Block {
         len: usize,
         block: Block,
         fragment: Option<(usize, usize)>,
     },
-    /// A DATA frame of `len` bytes whose data, `start..end` of the buffer, goes to
-    /// [`Engine::deliver`].
     Data {
         len: usize,
         slot: u32,
@@ -370,13 +261,8 @@ pub(super) enum Step {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shutdown {
     No,
-    /// Nothing is said yet: the GOAWAY waits for the streams in progress to finish, and
-    /// streams are still accepted.
     Holding,
-    /// The shutdown PING and a GOAWAY with the largest stream id are out; streams are still
-    /// accepted until the PING's ACK.
     Announced,
-    /// GOAWAY with the last stream id is out; later streams are ignored.
     Final,
 }
 
@@ -385,56 +271,40 @@ pub(super) struct Engine {
     ready: Arc<Ready>,
     max_streams: u32,
     max_fields: u32,
-    /// Octets of the client's preface not seen yet.
     preface: bool,
-    /// The client's first SETTINGS arrived.
     settings_seen: bool,
 
     streams: Vec<Stream>,
     free: Vec<u32>,
-    /// `(id, slot)` of the streams in progress and of those that linger, ascending by id.
     open: Vec<(u32, u32)>,
-    /// Streams in progress.
     active: usize,
-    /// Slots of the answered streams that linger, oldest first.
     lingering: VecDeque<u32>,
-    /// The highest stream id the client has used.
     last_id: u32,
-    /// Streams closed lately, and whether frames still arriving on them are expected
-    /// (this side reset them) or an error (the client ended or reset them).
     recent: [(u32, bool); RECENT],
     recent_next: usize,
 
     decoder: Decoder,
     encoder: Encoder,
     last_head: LastHead,
-    /// The field block in progress across CONTINUATION frames.
     continued: Option<Block>,
     block: Vec<u8>,
-    /// Pseudo-header values, then joined cookies, of the block being decoded.
     stage: Vec<u8>,
     cookies: Vec<u8>,
 
     send_window: i64,
-    /// The client's SETTINGS_INITIAL_WINDOW_SIZE.
     peer_window: i64,
     recv_window: i64,
     recv_unacked: u32,
-    /// Slots waiting for connection window or room in the outbox, first come first served.
     waiting: VecDeque<u32>,
     stalled: u32,
 
     shutdown: Shutdown,
-    /// The client sent GOAWAY.
     peer_left: bool,
     budget: Budget,
-    /// Unix seconds, set by the driver from the core's clock.
     now: i64,
 }
 
 impl Engine {
-    /// A connection that has sent nothing but this side's preface: SETTINGS and the
-    /// connection window.
     pub fn new(ready: Arc<Ready>, max_streams: u32, max_fields: u16, now: i64) -> Engine {
         let max_streams = max_streams.min(MAX_SLOTS);
         let mut out = Outbox::default();
@@ -490,15 +360,11 @@ impl Engine {
         self.now = now;
     }
 
-    /// The state of the response encoder's table (see `hpack`), for checking that a client
-    /// that decoded every block so far is in step with it.
     #[cfg(any(test, feature = "internals"))]
     pub fn encoder_table(&self) -> (usize, usize, usize) {
         self.encoder.table_state()
     }
 
-    /// Panics unless the windows are within what RFC 9113 allows and what this side
-    /// advertised, and the request body bytes held for streams are within their windows.
     #[cfg(any(test, feature = "internals"))]
     pub fn check_windows(&self) {
         let window = 0..=MAX_WINDOW;
@@ -519,40 +385,30 @@ impl Engine {
         assert!(held <= CONNECTION_WINDOW as usize, "{held} bytes held");
     }
 
-    /// How many slots a connection that admits `max_streams` streams uses at most: its
-    /// streams in progress, those that linger, and one being let go of.
     pub fn slots(max_streams: u32) -> u32 {
         max_streams.min(MAX_SLOTS) + LINGER as u32 + 1
     }
 
-    /// Streams in progress.
     pub fn streams(&self) -> usize {
         self.active
     }
 
-    /// Whether the client's preface and first SETTINGS are still to come.
     pub fn starting(&self) -> bool {
         !self.settings_seen
     }
 
-    /// Whether a field block is waiting for its CONTINUATION frames.
     pub fn in_block(&self) -> bool {
         self.continued.is_some()
     }
 
-    /// Whether the connection has nothing left to do: a side said it is leaving and no
-    /// stream is in progress.
     pub fn finished(&self) -> bool {
         (self.shutdown == Shutdown::Final || self.peer_left) && self.active == 0
     }
 
-    /// Whether the driver should stop reading frames until output has been written.
     pub fn congested(&self) -> bool {
         self.out.len() >= OUT_HIGH
     }
 
-    /// Looks at the front of the receive buffer `rx`. The caller drops the bytes of the
-    /// frame a step names once it has followed the step.
     pub fn step(&mut self, rx: &[u8]) -> Result<Step, Reason> {
         if self.preface {
             let have = rx.len().min(frame::PREFACE.len());
@@ -571,7 +427,6 @@ impl Engine {
         let Some(head) = Head::parse(rx) else {
             return Ok(Step::More);
         };
-        // Checked on the header alone: an oversized frame is never buffered.
         if head.len > frame::MAX_FRAME {
             return Err(Reason::FrameSize);
         }
@@ -597,9 +452,7 @@ impl Engine {
             frame::PING => self.ping(head, payload)?,
             frame::GOAWAY => self.goaway(head, payload)?,
             frame::WINDOW_UPDATE => self.window_update(head, payload)?,
-            // A client cannot push (RFC 9113 8.4).
             frame::PUSH_PROMISE => return Err(Reason::Protocol),
-            // Unknown types are ignored (RFC 9113 4.1).
             _ => {
                 self.budget.spend(self.now)?;
                 Event::None
@@ -613,19 +466,14 @@ impl Engine {
         Some(self.open[at].1)
     }
 
-    /// Whether `id` names a stream the client has not opened yet (RFC 9113 5.1.1). Streams a
-    /// server would open (even ids) are never opened here.
     fn idle(&self, id: u32) -> bool {
         id.is_multiple_of(2) || id > self.last_id
     }
 
-    /// Whether `id` is a stream the client opened after the last one the final GOAWAY
-    /// named: its frames are ignored (RFC 9113 6.8), and `last_id` stays what was named.
     fn after_goaway(&self, id: u32) -> bool {
         self.shutdown == Shutdown::Final && id % 2 == 1 && id > self.last_id
     }
 
-    /// For a closed stream remembered: whether frames on it are still expected.
     fn recent(&self, id: u32) -> Option<bool> {
         self.recent
             .iter()
@@ -638,9 +486,6 @@ impl Engine {
         self.recent_next = (self.recent_next + 1) % RECENT;
     }
 
-    /// Ends the stream in `slot`: its unread body goes back to the connection window. The
-    /// slot of a stream in progress stays taken until [`Engine::release`]; that of a
-    /// lingering one is free. Returns whether the stream was in progress.
     fn close(&mut self, slot: u32, frames_expected: bool) -> bool {
         let stream = &mut self.streams[slot as usize];
         let id = std::mem::take(&mut stream.id);
@@ -669,15 +514,11 @@ impl Engine {
         }
         self.remember(id, frames_expected);
         self.credit(unread);
-        // If this stream had been given the connection's capacity and not used it yet,
-        // the next one in line gets it.
         self.grant();
         self.release_hold();
         in_progress
     }
 
-    /// Lets go of a lingering stream. One whose request never ended is told to stop
-    /// sending it (RFC 9113 8.1); what was on its way is then expected.
     fn forget(&mut self, slot: u32) {
         let stream = &self.streams[slot as usize];
         let open = !stream.recv_end;
@@ -687,7 +528,6 @@ impl Engine {
         self.close(slot, open);
     }
 
-    /// Gives `n` received bytes back to the connection window, in updates of half a window.
     fn credit(&mut self, n: usize) {
         self.recv_unacked += n as u32;
         if self.recv_unacked >= CONNECTION_WINDOW / 2 {
@@ -697,8 +537,6 @@ impl Engine {
         }
     }
 
-    /// A stream error (RFC 9113 5.4.2): RST_STREAM, and the stream's work is cancelled if it
-    /// has any.
     fn stream_error(&mut self, id: u32, reason: Reason) -> Result<Event, Reason> {
         self.budget.spend(self.now)?;
         frame::put_rst_stream(&mut self.out.buf, id, reason);
@@ -740,7 +578,6 @@ impl Engine {
         let data = end - start;
         let end_stream = head.has(frame::END_STREAM);
         let stream = &mut self.streams[slot as usize];
-        // A lingering stream's data is dropped as it comes, so its window never fills.
         if !stream.answered {
             stream.recv_window -= head.len as i64;
         }
@@ -749,7 +586,6 @@ impl Engine {
         } else if stream.recv_window < 0 {
             Some(Reason::FlowControl)
         } else {
-            // The data has to add up to the declared content-length (RFC 9113 8.1.1).
             match &mut stream.remaining {
                 Some(left) if data as u64 > *left => Some(Reason::Protocol),
                 Some(left) => {
@@ -791,9 +627,6 @@ impl Engine {
         })
     }
 
-    /// Queues the data of a [`Step::Data`] for the stream's work, as a piece of its own.
-    /// `data` keeps the buffer it was read into alive, so this is for payloads that fill a
-    /// good part of one ([`SHARE_MIN`]); the others go to [`Engine::deliver_copy`].
     pub fn deliver(&mut self, slot: u32, data: Bytes) {
         let stream = &mut self.streams[slot as usize];
         if !stream.recv_small.is_empty() {
@@ -804,8 +637,6 @@ impl Engine {
         self.ready.mark(slot);
     }
 
-    /// Queues the data of a [`Step::Data`] by copying it behind what is queued, so a body
-    /// sent in many small frames takes the memory of its bytes, not of its frames.
     pub fn deliver_copy(&mut self, slot: u32, data: &[u8]) {
         self.streams[slot as usize]
             .recv_small
@@ -853,8 +684,6 @@ impl Engine {
         let Some(block) = self.continued else {
             return Err(Reason::Protocol);
         };
-        // However the block is cut into frames, it costs the client one token per frame
-        // and stays within the size a field block may have.
         self.budget.spend(self.now)?;
         if self.block.len() + payload.len() > MAX_HEADER_LIST {
             return Err(Reason::EnhanceYourCalm);
@@ -875,19 +704,14 @@ impl Engine {
         })
     }
 
-    /// Decodes a complete field block. For a new stream, the request's head is built in
-    /// `request`. `fragment` is the block when it arrived in one frame.
     pub fn open(
         &mut self,
         block: Block,
         fragment: Option<&[u8]>,
         request: &mut RequestHead,
     ) -> Result<Opened, Reason> {
-        // A block that needed CONTINUATION is rare and large: its buffer is not kept.
         let held = std::mem::take(&mut self.block);
         let opened = self.open_block(block, fragment.unwrap_or(&held), request);
-        // Nor are the buffers a large block grew, so a connection's memory follows what
-        // its requests usually need.
         self.decoder.trim(SCRATCH_KEEP);
         for scratch in [&mut self.stage, &mut self.cookies] {
             if scratch.capacity() > SCRATCH_KEEP {
@@ -916,8 +740,6 @@ impl Engine {
             return self.discard(bytes).map(|()| Opened::Not(Event::None));
         }
         if id <= self.last_id {
-            // A closed stream (RFC 9113 5.1): fine when the frame crossed this side's reset,
-            // an error when the client had ended the stream itself.
             return match self.recent(id) {
                 Some(true) => self.discard(bytes).map(|()| Opened::Not(Event::None)),
                 Some(false) => Err(Reason::StreamClosed),
@@ -959,7 +781,6 @@ impl Engine {
             Verdict::Respond(status) => (Some(status), None),
             Verdict::Run { length } => (None, length),
         };
-        // HPACK values were checked as they were decoded (`clean`).
         request.fields.mark_parsed();
         if block.end_stream && length.is_some_and(|length| length != 0) {
             return self.stream_error(id, Reason::Protocol).map(Opened::Not);
@@ -1009,12 +830,7 @@ impl Engine {
             .map_err(|_| Reason::Compression)
     }
 
-    /// A field block on a stream in progress: the request's trailers, which end it. Their
-    /// fields are checked and dropped, as an HTTP/1.1 origin is sent none.
     fn trailers(&mut self, slot: u32, block: Block, bytes: &[u8]) -> Result<Event, Reason> {
-        // Trailers hold no pseudo-header (RFC 9113 8.1), and fields as valid as a head's
-        // (8.2.1, 8.2.2), within the size a field block may decode to. Past a fault nothing
-        // more is looked at.
         let mut malformed = false;
         let mut size = 0;
         self.decoder
@@ -1081,7 +897,6 @@ impl Engine {
         let Some(slot) = self.slot_of(head.stream) else {
             return Ok(Event::None);
         };
-        // A reset of a stream that still had an answer coming throws work away.
         if !self.streams[slot as usize].send_end {
             self.budget.spend(self.now)?;
         }
@@ -1129,13 +944,9 @@ impl Engine {
                 {
                     return Err(Reason::Protocol);
                 }
-                // RFC 9218 2.1: priority signals are ignored, whichever of the two the client
-                // sends.
                 frame::SETTINGS_NO_RFC7540_PRIORITIES if value > 1 => {
                     return Err(Reason::Protocol);
                 }
-                // Frames sent never exceed the smallest SETTINGS_MAX_FRAME_SIZE, nothing is
-                // pushed, and no stream is opened from this side.
                 _ => {}
             }
         }
@@ -1146,10 +957,6 @@ impl Engine {
         Ok(Event::None)
     }
 
-    /// A new SETTINGS_INITIAL_WINDOW_SIZE, `value`, moves the window of every stream in
-    /// progress by the difference (RFC 9113 6.9.2). The values of a frame apply in order, so
-    /// it is a flow-control error if any of them takes a window past the maximum, as the
-    /// `largest` of them does if any does.
     fn set_peer_window(&mut self, value: i64, largest: i64) -> Result<(), Reason> {
         let delta = value - self.peer_window;
         let widest = largest - self.peer_window;
@@ -1212,7 +1019,6 @@ impl Engine {
         let Some(slot) = self.slot_of(head.stream) else {
             return match self.idle(head.stream) && !self.after_goaway(head.stream) {
                 true => Err(Reason::Protocol),
-                // A closed stream's window no longer matters.
                 false => Ok(Event::None),
             };
         };
@@ -1231,13 +1037,10 @@ impl Engine {
         Ok(Event::None)
     }
 
-    /// Whether DATA can be queued as far as the connection is concerned.
     fn has_capacity(&self) -> bool {
         self.send_window > 0 && self.out.len() < OUT_HIGH
     }
 
-    /// Wakes the stream that has waited longest for the connection's capacity. It wakes the
-    /// next one when it leaves some.
     fn grant(&mut self) {
         if self.has_capacity()
             && let Some(slot) = self.waiting.pop_front()
@@ -1247,17 +1050,11 @@ impl Engine {
         }
     }
 
-    /// Called by the driver when output was written, which may have made room for DATA: the
-    /// stream waiting for it is marked ready.
     pub fn written(&mut self) {
         self.grant();
         self.out.shrink();
     }
 
-    /// Queues the response head of the stream in `slot`: status, the head's end-to-end
-    /// fields, then `length` as content-length and `date` (an IMF-fixdate, 29 bytes), each
-    /// when given. A head's own Content-Length is never sent (the body's length is
-    /// `length`), nor is its Date when `date` replaces it.
     pub fn send_head(
         &mut self,
         slot: u32,
@@ -1303,8 +1100,6 @@ impl Engine {
         if let Some(date) = date {
             self.encoder.field(out, b"date", date);
         }
-        // A block that changed nothing was encoded from the table alone (but for fields
-        // no table holds): the same head gets the same block until the table changes.
         if self.encoder.changes() == changes && fields.buf.len() <= LAST_HEAD_MAX {
             let block = &out[start + frame::HEADER_LEN..];
             self.last_head
@@ -1313,9 +1108,6 @@ impl Engine {
         frame::finish_headers(out, start, stream.id, end_stream);
     }
 
-    /// Queues an interim response for the stream in `slot`: a HEADERS frame without
-    /// END_STREAM, ahead of the final head (RFC 9113 section 8.1). False when the stream is
-    /// gone.
     pub fn send_interim(&mut self, slot: u32, status: Status, fields: &Fields) -> bool {
         let id = self.streams[slot as usize].id;
         if id == 0 {
@@ -1331,16 +1123,12 @@ impl Engine {
         true
     }
 
-    /// Queues as much of `data` as the windows and the outbox take, as DATA frames of the
-    /// stream in `slot`, the last one ending the stream when `end_stream`. True once all of
-    /// it is queued; until then the stream's slot is marked ready when there is room again.
     pub fn send_data(&mut self, slot: u32, data: &mut Bytes, end_stream: bool) -> bool {
         let stream = &mut self.streams[slot as usize];
         if stream.id == 0 {
             data.clear();
             return true;
         }
-        // Woken by its own window rather than by its turn: it queues again if it must.
         if std::mem::take(&mut stream.queued) {
             self.waiting.retain(|&waiting| waiting != slot);
         }
@@ -1378,7 +1166,6 @@ impl Engine {
                 stream.stalled_at = Some(self.now);
                 self.stalled += 1;
             }
-            // A stream out of its own window is woken by its WINDOW_UPDATE.
             if stream.send_window > 0 && !std::mem::replace(&mut stream.queued, true) {
                 self.waiting.push_back(slot);
             }
@@ -1387,10 +1174,6 @@ impl Engine {
         done
     }
 
-    /// The next piece of the request body of the stream in `slot`, `None` at its end.
-    /// Pending marks nothing: the slot is marked ready when DATA or the end arrives. What
-    /// is handed out goes back to the client's windows, in updates of half a window, so the
-    /// windows bound what is buffered for a request.
     pub fn read(&mut self, slot: u32) -> Poll<Option<Bytes>> {
         let stream = &mut self.streams[slot as usize];
         let piece = match stream.recv.pop_front() {
@@ -1415,7 +1198,6 @@ impl Engine {
         Poll::Ready(Some(piece))
     }
 
-    /// Resets the stream in `slot` from its own work, which then ends.
     pub fn reset(&mut self, slot: u32, reason: Reason) {
         let id = self.streams[slot as usize].id;
         if id != 0 {
@@ -1424,12 +1206,9 @@ impl Engine {
         }
     }
 
-    /// Called when the work of `slot` has ended. A stream whose answer is complete lingers;
-    /// one the work left without an answer is reset.
     pub fn finish(&mut self, slot: u32) {
         let stream = &mut self.streams[slot as usize];
         if stream.id == 0 {
-            // The work reset the stream itself.
             return self.free.push(slot);
         }
         if !stream.send_end {
@@ -1445,7 +1224,6 @@ impl Engine {
                 .drain(..)
                 .map(|piece| piece.len())
                 .sum::<usize>();
-        // What the work left unread counts as dropped, like what arrives from here on.
         stream.drained = unread;
         self.active -= 1;
         self.credit(unread);
@@ -1461,13 +1239,11 @@ impl Engine {
         self.release_hold();
     }
 
-    /// Frees the slot of a cancelled stream, once its work is dropped.
     pub fn release(&mut self, slot: u32) {
         debug_assert_eq!(self.streams[slot as usize].id, 0);
         self.free.push(slot);
     }
 
-    /// The second since which the longest-stalled stream has waited for window.
     pub fn stalled_since(&self) -> Option<i64> {
         if self.stalled == 0 {
             return None;
@@ -1478,9 +1254,6 @@ impl Engine {
             .min()
     }
 
-    /// Resets the streams whose DATA has waited for window since `before` or longer: a
-    /// client that grants no window must not hold a stream's upstream forever. The driver
-    /// drops the work of each slot added to `cancelled` and releases the slot.
     pub fn reset_stalled(&mut self, before: i64, cancelled: &mut Vec<u32>) {
         if self.stalled == 0 {
             return;
@@ -1502,10 +1275,6 @@ impl Engine {
     /// progress, and then names the last stream served: clients built on Python's `h2`
     /// fail every stream a GOAWAY leaves open, reject any frame but another GOAWAY after
     /// one, and retry a request only when the GOAWAY's last stream id is below its stream.
-    /// A stream the client opens as that GOAWAY is on its way is above its last stream id,
-    /// which tells the client the request was not processed and is safe to retry (8.7).
-    /// Streams are accepted while the GOAWAY waits; when the driver has waited long enough,
-    /// [`Engine::shutdown_waited`] announces the shutdown instead.
     pub fn start_shutdown(&mut self) {
         if self.shutdown == Shutdown::No {
             self.shutdown = Shutdown::Holding;
@@ -1513,16 +1282,12 @@ impl Engine {
         }
     }
 
-    /// Sends the GOAWAY a shutdown holds back once no stream is in progress.
     fn release_hold(&mut self) {
         if self.shutdown == Shutdown::Holding && self.active == 0 {
             self.finish_shutdown();
         }
     }
 
-    /// Moves a shutdown on when the driver's wait for its current step is over; returns
-    /// whether another wait follows.
-    ///
     /// Streams still in progress after the hold get the shutdown announced as 6.8 has it: a
     /// GOAWAY that still admits every stream, so the client opens no more, with the PING
     /// just ahead of it in the same write. The PING's ACK comes back a round trip after the
@@ -1547,8 +1312,6 @@ impl Engine {
         }
     }
 
-    /// Sends the GOAWAY that names the last stream served. Streams opened after it are
-    /// ignored; the client retries them elsewhere.
     pub fn finish_shutdown(&mut self) {
         if self.shutdown != Shutdown::Final {
             frame::put_goaway(&mut self.out.buf, self.last_id, Reason::NoError);
@@ -1556,15 +1319,12 @@ impl Engine {
         }
     }
 
-    /// Ends the connection for a connection error (RFC 9113 5.4.1).
     pub fn fail(&mut self, reason: Reason) {
         frame::put_goaway(&mut self.out.buf, self.last_id, reason);
         self.shutdown = Shutdown::Final;
     }
 }
 
-/// Encodes a response head's fields but those for one hop, Content-Length, which the stream's
-/// framing replaces, and with `date` the head's own Date, which the caller sends instead.
 fn put_fields(encoder: &mut Encoder, out: &mut Vec<u8>, fields: &Fields, date: bool) {
     for (name, value, tag) in fields.live() {
         match tag {

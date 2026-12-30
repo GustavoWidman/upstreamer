@@ -1,5 +1,3 @@
-//! Lowering of `[cache]` and `proxy.cache`.
-
 use super::{Compiler, Ctx, Where, fmt_duration};
 use crate::cache::{policy, store::Store};
 use crate::config::cache::{CacheSettings, CacheSpec, StoreSettings, Ttl};
@@ -13,20 +11,15 @@ use crate::plan::{
 use std::sync::Arc;
 
 const DEFAULT_SIZE: usize = 256 << 20;
-/// Memory for the keys and heads of a store on disk.
 const DEFAULT_MEMORY: usize = 64 << 20;
 const MIN_SIZE: usize = Store::<policy::Freshness>::MIN_BUDGET;
-/// A smaller slice costs a request more than it saves.
 const MIN_SLICE: u64 = 64 << 10;
-/// The statuses that `ttl` covers when it names none.
 const COMMON: [u16; 3] = [200, 301, 302];
 
-/// `[cache]`, compiled before the sites because cached steps read it.
 pub(super) struct Settings {
     size: usize,
     disk: Option<DiskSpec>,
     max_object: usize,
-    /// Some step is cached, so the plan has a store.
     used: bool,
 }
 
@@ -42,8 +35,6 @@ impl Default for Settings {
 }
 
 impl Compiler<'_> {
-    /// Errors: a `size` or `memory` the store cannot work with, a `maxObject` above an eighth of
-    /// `size`, a `path` that depends on where the process starts, and a `memory` without one.
     pub(super) fn cache_settings(&mut self, settings: &StoreSettings, at: &Where) {
         let size = settings.size.map_or(DEFAULT_SIZE, bytes);
         if size < MIN_SIZE {
@@ -88,7 +79,6 @@ impl Compiler<'_> {
         })
     }
 
-    /// The store of the plan, when some step is cached. Warns about a `[cache]` that none uses.
     pub(super) fn cache_store(&mut self, configured: bool) -> Option<StoreSpec> {
         if !self.cache.used && configured {
             let at = Where {
@@ -103,12 +93,6 @@ impl Compiler<'_> {
         })
     }
 
-    /// A proxy step's terminal; `at` is its `proxy` value. A step with `cache` turns the site's
-    /// other proxy steps into ones that invalidate (see [`invalidating`]).
-    ///
-    /// Errors: `cache` in an error route; a `ttl` for a status that is never stored; a duration
-    /// that is no whole number of seconds; a `maxObject` above an eighth of the store; a `slice`
-    /// below 64 KiB, above `maxObject` or above a sixteenth of the store; a `by` that does not parse.
     pub(super) fn cached(
         &mut self,
         spec: &ProxySpec,
@@ -230,7 +214,6 @@ impl Compiler<'_> {
     }
 
     fn slice(&mut self, slice: u64, max_object: usize, at: &Where) {
-        // The copies under way share an eighth of the cache.
         let largest = self.cache.size / 16;
         if slice < MIN_SLICE {
             self.error(at, "a slice is at least 64 KiB");
@@ -252,15 +235,6 @@ fn bytes(size: Size) -> usize {
     usize::try_from(size.0).unwrap_or(usize::MAX)
 }
 
-/// A digest of all that the config says about the request the step sends and about how long its
-/// responses are kept, by value: steps that differ in these have other digests, and a step
-/// keeps its own over a reload. A stored response has the times of the step that stored it, so
-/// `kept` (the `ttl`, `staleWhileRevalidate` and `staleIfError`) is in it. `by` is because a
-/// key has no count of the expansions it holds, and `slice` because a file is stored in slices of
-/// one size.
-///
-/// A cache on disk brings keys of an earlier process, so the digest depends on nothing but the
-/// config. Where the text it is made of changes, those responses are lost, but not wrong.
 fn identity(
     full: &crate::config::ProxyFull,
     proxy: &ProxyPlan,
@@ -289,7 +263,6 @@ fn identity(
     out
 }
 
-/// Whether the placeholder is the client's address, or its connection's.
 fn is_address(ph: &Placeholder) -> bool {
     matches!(
         ph,
@@ -300,13 +273,10 @@ fn is_address(ph: &Placeholder) -> bool {
     )
 }
 
-/// Whether the value is the client's address and constant text, with no other placeholder.
 pub(super) fn only_address(value: &Template) -> bool {
     value.placeholders().next().is_some() && value.placeholders().all(is_address)
 }
 
-/// Whether the value may have the client's address in it: from a placeholder, from a field that
-/// names the client by convention, or from one of `written`.
 fn addressed(value: &Template, written: &[HeaderName]) -> bool {
     value.placeholders().any(|ph| match ph {
         Placeholder::Header(name) => {
@@ -319,7 +289,6 @@ fn addressed(value: &Template, written: &[HeaderName]) -> bool {
 }
 
 impl super::Site {
-    /// Notes what the `requestHeaders` of a step do to the requests of cached steps after it.
     pub(super) fn request_ops(&mut self, ops: &[HeaderOp]) {
         for op in ops {
             let Some(value) = &op.value else { continue };
@@ -331,15 +300,6 @@ impl super::Site {
     }
 }
 
-/// What the step writes into its requests that changes from one to the next, in two parts: the
-/// header ops whose expansions are part of the key, by index, and the names of the fields that
-/// may tell the client's address, those of `before` among them, which the `requestHeaders`
-/// steps before it write.
-///
-/// An op is not in the key when it is constant, since the digest of the step has it, nor when
-/// all it copies is the client's address, which would keep a copy for each client. A field
-/// counts as the address there only if this step itself surely wrote it: what another step
-/// writes under a `when` is the client's own where that does not hold.
 fn varying(proxy: &ProxyPlan, before: &[HeaderName]) -> (Box<[usize]>, Vec<HeaderName>) {
     let forwarding = &proxy.forwarding;
     let client = CLIENT_FIELDS
@@ -349,7 +309,6 @@ fn varying(proxy: &ProxyPlan, before: &[HeaderName]) -> (Box<[usize]>, Vec<Heade
         .map(|(_, name)| *name);
     let forwarded_for = forwarding.forwarded_for.then_some("x-forwarded-for");
     let names = client.chain(forwarded_for).filter_map(HeaderName::new);
-    // The first `sure` of them are this step's.
     let mut written: Vec<_> = names.collect();
     let mut sure = written.len();
     written.extend(before.iter().cloned());
@@ -556,7 +515,6 @@ mod tests {
         }
     }
 
-    /// The next process finds what this one stored under it.
     #[test]
     fn the_identity_of_a_step_is_the_same_in_every_process() {
         let step = cached(proxy(json!({ "ttl": "1m", "by": ["{header.X-A}"] }))).step;
@@ -567,7 +525,6 @@ mod tests {
         );
     }
 
-    /// A stored response has the times of the step that stored it.
     #[test]
     fn a_step_is_identified_by_how_long_it_keeps_responses() {
         let identity = |settings: Value| cached(proxy(settings)).step;
@@ -645,7 +602,6 @@ mod tests {
             let copy = copy(&format!("{{header.{name}}}"));
             assert_eq!(of(json!({}), copy.clone()), (tells, !keyed), "{name}");
         }
-        // The client's own where the step does not write it.
         let mut off = copy("{header.X-Real-IP}");
         off["clientAddressHeaders"] = json!(false);
         assert_eq!(of(json!({}), off), (tells, keyed));

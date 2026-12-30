@@ -1,9 +1,3 @@
-//! A request stream (RFC 9114 section 4.1): the request the client sends on it, as a HEADERS
-//! frame, DATA frames and maybe a HEADERS frame of trailers, and the response written back.
-//!
-//! The two directions are apart: a response may be sent, or the stream reset, while the
-//! request is still arriving.
-
 use super::conn::Shared;
 use super::frame::{self, Frame, Frames, Stop, Take, encode_varint, put_varint};
 use super::quic::{Code, Gone, Quic, Receiving, Sending};
@@ -15,7 +9,6 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
-/// A request stream the client opened.
 pub(super) struct Request<Q: Quic> {
     pub recv: Incoming<Q>,
     pub send: Outgoing<Q>,
@@ -40,29 +33,21 @@ impl<Q: Quic> Request<Q> {
     }
 }
 
-/// How far the request on a stream has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Before the HEADERS frame that is its head.
     Head,
-    /// Past its head: DATA frames, then maybe a HEADERS frame of trailers.
     Body,
-    /// Past its trailers: nothing more but the end of the stream.
     Trailers,
 }
 
 impl Phase {
-    /// What to do with a frame of type `ty` here (RFC 9114 sections 4.1 and 7.2), judged
-    /// before its length. `max_section` is the longest field section taken.
     fn judge(self, ty: u64, max_section: usize) -> Result<Take, Code> {
         match (self, ty) {
             (Phase::Head | Phase::Body, frame::HEADERS) => Ok(Take::Whole { max: max_section }),
             (Phase::Body, frame::DATA) => Ok(Take::Pieces),
-            // A frame out of the order a request has.
             (Phase::Head | Phase::Trailers, frame::DATA) | (Phase::Trailers, frame::HEADERS) => {
                 Err(Code::FrameUnexpected)
             }
-            // Frames of the control stream, and a PUSH_PROMISE no client sends.
             (
                 _,
                 frame::CANCEL_PUSH
@@ -77,17 +62,13 @@ impl Phase {
     }
 }
 
-/// Space the decoding of a field section works in, kept from one request to the next.
 #[derive(Default)]
 struct Scratch {
-    /// Strings out of the Huffman code.
     strings: Vec<u8>,
     stage: Vec<u8>,
     cookies: Vec<u8>,
 }
 
-/// What a thread keeps of each scratch buffer once a section is decoded: one grown for a
-/// large head is cut back to this.
 const SCRATCH_KEEP: usize = 4096;
 
 thread_local! {
@@ -109,40 +90,28 @@ fn with_scratch<T>(work: impl FnOnce(&mut Scratch) -> T) -> T {
     })
 }
 
-/// How a request stream comes to no head to judge.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NoHead {
-    /// The stream ended, or the client reset it, before its head was whole.
     Incomplete,
-    /// A connection error, which the connection is closed for.
     Closed,
 }
 
-/// What ends the reading of a request before its end.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Broken {
-    /// The client reset the stream, or the connection is over.
     Gone,
-    /// The request is malformed (RFC 9114 section 4.1.2): a stream error.
     Malformed,
-    /// A connection error, which the connection is closed for.
     Closed,
 }
 
-/// The receiving side of a request stream.
 pub(crate) struct Incoming<Q: Quic> {
     frames: Frames<Q::RecvStream>,
     phase: Phase,
-    /// The longest field section taken, set with the limits the head is read under.
     max_section: usize,
-    /// The request turned out malformed after its head.
     malformed: bool,
     shared: Rc<Shared<Q>>,
 }
 
 impl<Q: Quic> Incoming<Q> {
-    /// Reads the request's head into `request` and judges it. A head larger than
-    /// `limits.size` is answered 431, from the length of its frame alone when that says so.
     pub async fn head(
         &mut self,
         request: &mut RequestHead,
@@ -158,7 +127,6 @@ impl<Q: Quic> Incoming<Q> {
             Ok(None) | Err(Stop::Gone) => return Err(NoHead::Incomplete),
             Err(Stop::Truncated) => return Err(fail(&self.shared, Code::FrameError)),
             Err(Stop::Refused(code)) => return Err(fail(&self.shared, code)),
-            // No frame is taken in pieces before the head.
             Ok(Some(Frame::Piece(_))) => return Err(fail(&self.shared, Code::InternalError)),
         };
         let decoded = with_scratch(|scratch| {
@@ -178,7 +146,6 @@ impl<Q: Quic> Incoming<Q> {
         match decoded {
             Ok(verdict) => {
                 if matches!(verdict, Verdict::Run { .. }) {
-                    // The builder refuses a value with CR, LF or NUL.
                     request.fields.mark_parsed();
                 }
                 Ok(verdict)
@@ -187,8 +154,6 @@ impl<Q: Quic> Incoming<Q> {
         }
     }
 
-    /// The next bytes of the request's body; `None` at the end of the request, which is the
-    /// end of its stream. Trailers are checked and dropped: an HTTP/1.1 origin is sent none.
     pub async fn data(&mut self) -> Result<Option<Bytes>, Broken> {
         loop {
             let (phase, max) = (self.phase, self.max_section);
@@ -205,10 +170,8 @@ impl<Q: Quic> Incoming<Q> {
                     }
                 }
                 Ok(None) => return Ok(None),
-                // Trailers larger than any field section taken.
                 Err(Stop::TooLong(_)) => return Err(self.malformed()),
                 Err(Stop::Gone) => return Err(Broken::Gone),
-                // RFC 9114 section 7.1: a stream that ends inside a frame.
                 Err(Stop::Truncated) => {
                     self.shared.fail(Code::FrameError);
                     return Err(Broken::Closed);
@@ -221,8 +184,6 @@ impl<Q: Quic> Incoming<Q> {
         }
     }
 
-    /// Waits for the first bytes of the request's body or the end of the request, so that a
-    /// request without a body is known as one: `None`. `declared` is its Content-Length.
     pub async fn body(&mut self, declared: Option<u64>) -> Result<Option<Body<'_, Q>>, Broken> {
         match self.data().await? {
             None if declared.unwrap_or(0) == 0 => Ok(None),
@@ -242,27 +203,20 @@ impl<Q: Quic> Incoming<Q> {
         Broken::Malformed
     }
 
-    /// Whether the request turned out malformed while its body was read.
     pub fn is_malformed(&self) -> bool {
         self.malformed
     }
 
-    /// Asks the client to send no more of the request. Dropping the stream does so with
-    /// H3_NO_ERROR.
     pub fn stop(&mut self, code: Code) {
         self.frames.recv().stop(code);
     }
 }
 
-/// Closes the connection for `code`.
 fn fail<Q: Quic>(shared: &Shared<Q>, code: Code) -> NoHead {
     shared.fail(code);
     NoHead::Closed
 }
 
-/// Whether a trailer section is one a request may end with: fields as valid as a head's,
-/// none of them a pseudo-header field, within the size of a field section (RFC 9114
-/// sections 4.1.2, 4.2 and 4.3).
 fn trailers(section: &[u8], max: usize, strings: &mut Vec<u8>) -> Result<bool, Undecodable> {
     let mut size = 0;
     let mut valid = true;
@@ -277,22 +231,15 @@ fn trailers(section: &[u8], max: usize, strings: &mut Vec<u8>) -> Result<bool, U
     Ok(valid)
 }
 
-/// The body of a request, lent to whoever forwards it.
 pub(crate) struct Body<'a, Q: Quic> {
     recv: &'a mut Incoming<Q>,
-    /// Read before the body was lent, to tell a body from none.
     first: Option<Bytes>,
-    /// The request's Content-Length. RFC 9114 section 4.1.2 makes a body of another length
-    /// malformed, so the data is checked against it: an origin that was promised `n` bytes
-    /// never gets more or fewer.
     pub declared: Option<u64>,
     received: u64,
-    /// The request ended, or its reading did: there is nothing to tell the client to stop.
     ended: bool,
 }
 
 impl<Q: Quic> Body<'_, Q> {
-    /// The next piece of the body; `None` at its end.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         let chunk = match self.first.take() {
             Some(first) => Some(first),
@@ -340,8 +287,6 @@ impl<Q: Quic> Body<'_, Q> {
 }
 
 impl<Q: Quic> Drop for Body<'_, Q> {
-    /// A response sent before the whole body was read tells the client to stop sending
-    /// (RFC 9114 section 4.1).
     fn drop(&mut self) {
         if !self.ended {
             self.recv.stop(Code::NoError);
@@ -349,14 +294,10 @@ impl<Q: Quic> Drop for Body<'_, Q> {
     }
 }
 
-/// Why a part of a response was not sent.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unsent {
-    /// The client stopped the stream, or the connection is over.
     Gone,
-    /// The head is larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE.
     HeadTooLarge,
-    /// The body is not of the length its head declared.
     Length,
 }
 
@@ -381,10 +322,7 @@ impl std::fmt::Display for Unsent {
 /// full, the next frame goes to the first block quinn has let go of every frame of, so frames
 /// allocate nothing while fewer than a few blocks' worth wait for acknowledgement.
 fn sent(parts: &[&[u8]]) -> Bytes {
-    /// A block's size: a head and the start of a body several times over, and a few
-    /// responses' worth of memory that one unacknowledged frame can hold on to.
     const BLOCK: usize = 4 << 10;
-    /// Blocks a thread cycles through.
     const BLOCKS: usize = 4;
     thread_local! {
         static BLOCKS_IN_USE: RefCell<(usize, [BytesMut; BLOCKS])> =
@@ -412,18 +350,12 @@ fn sent(parts: &[&[u8]]) -> Bytes {
     })
 }
 
-/// How the body of a response is cut into DATA frames (RFC 9114 section 7.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Data {
-    /// A frame per chunk, for a body whose length is not known ahead.
     PerChunk,
-    /// One frame for the whole body, its header sent with the head: this many bytes of its
-    /// payload are yet to be written.
     Declared(u64),
 }
 
-/// The sending side of a request stream: the response. Dropped before
-/// [`finish`](Outgoing::finish), it resets the stream.
 pub(crate) struct Outgoing<Q: Quic> {
     send: Sending<Q::SendStream>,
     data: Data,
@@ -431,13 +363,10 @@ pub(crate) struct Outgoing<Q: Quic> {
 }
 
 impl<Q: Quic> Outgoing<Q> {
-    /// Resolves once the client wants no response any more, or the connection is over. For the
-    /// task that sends the response.
     pub fn given_up(&self) -> impl Future<Output = ()> + use<Q> {
         self.send.given_up()
     }
 
-    /// Sends an interim response head: a HEADERS frame ahead of the final response's.
     pub async fn interim(
         &mut self,
         status: Status,
@@ -447,10 +376,6 @@ impl<Q: Quic> Outgoing<Q> {
         Ok(self.send.write(frame).await?)
     }
 
-    /// Sends the head of the final response. `body` is the length of the body that follows,
-    /// when it is known: its bytes then go out as the payload of one DATA frame, whose
-    /// header is sent here with the head. Include any buffered body bytes in the write
-    /// and return the part that still needs credit.
     pub async fn head(
         &mut self,
         status: Status,
@@ -469,7 +394,6 @@ impl<Q: Quic> Outgoing<Q> {
         Ok(rest)
     }
 
-    /// A HEADERS frame, followed by the header of a DATA frame of `data` bytes.
     fn headers(
         &self,
         status: Status,
@@ -480,7 +404,6 @@ impl<Q: Quic> Outgoing<Q> {
         thread_local! {
             static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
-        /// Room for a frame's type and the longest form of its length.
         const HEADER: usize = 9;
         FRAME.with_borrow_mut(|out| {
             out.clear();
@@ -489,7 +412,6 @@ impl<Q: Quic> Outgoing<Q> {
             if size > self.shared.max_field_section() {
                 return Err(Unsent::HeadTooLarge);
             }
-            // The header goes right before the section, now that its length is known.
             let (len, bytes) = encode_varint((out.len() - HEADER) as u64);
             let start = HEADER - bytes - 1;
             out[start] = frame::HEADERS as u8;
@@ -502,7 +424,6 @@ impl<Q: Quic> Outgoing<Q> {
         })
     }
 
-    /// Sends the next bytes of the response's body.
     pub async fn data(&mut self, chunk: Bytes) -> Result<(), Unsent> {
         if chunk.is_empty() {
             return Ok(());
@@ -522,7 +443,6 @@ impl<Q: Quic> Outgoing<Q> {
         Ok(self.send.write(chunk).await?)
     }
 
-    /// Ends the response.
     pub fn finish(&mut self) -> Result<(), Unsent> {
         if matches!(self.data, Data::Declared(left) if left > 0) {
             return Err(Unsent::Length);
@@ -530,7 +450,6 @@ impl<Q: Quic> Outgoing<Q> {
         Ok(self.send.finish()?)
     }
 
-    /// Abandons the response with `code`, unless it is finished.
     pub fn reset(&mut self, code: Code) {
         self.send.reset(code);
     }
@@ -540,8 +459,6 @@ impl<Q: Quic> Outgoing<Q> {
 mod tests {
     use super::*;
 
-    /// Frames keep their bytes however many are held and released in between, and once
-    /// every frame of the blocks is released, the next ones come from those blocks again.
     #[test]
     fn frames_keep_their_bytes_while_their_blocks_are_reused() {
         let frame = |i: usize| -> Vec<u8> { vec![i as u8; 700 + i % 300] };
@@ -549,7 +466,6 @@ mod tests {
         for i in 0..400 {
             let bytes = frame(i);
             held.push((i, sent(&[&bytes[..10], &bytes[10..]])));
-            // Release all but the newest few, out of order now and then.
             if i % 7 == 0 {
                 held.retain(|(at, _)| at + 3 > i || at % 2 == 1);
             }
@@ -570,8 +486,6 @@ mod tests {
         );
     }
 
-    /// RFC 9114 section 4.1: HEADERS, then DATA, then maybe HEADERS, and frames of unknown
-    /// types anywhere. Sections 7.2.3 to 7.2.8: what a request stream never carries.
     #[test]
     fn a_request_stream_takes_its_frames_in_the_order_of_a_request() {
         let whole = Ok(Take::Whole { max: 100 });
@@ -603,7 +517,6 @@ mod tests {
         }
     }
 
-    /// The field section of `fields`, each a literal name and value.
     fn section(fields: &[(&str, &str)]) -> Vec<u8> {
         let mut section = vec![0, 0];
         for (name, value) in fields {
@@ -621,7 +534,6 @@ mod tests {
         assert_eq!(valid(&[], 0), Ok(true));
         let checksum = [("x-checksum", "0123456789abcdef"), ("x-trailer", "padded ")];
         assert_eq!(valid(&checksum, 1024), Ok(true));
-        // 10 + 16 + 32 and 9 + 7 + 32.
         assert_eq!(valid(&checksum, 106), Ok(true));
         assert_eq!(valid(&checksum, 105), Ok(false), "larger than a section");
         for (fields, why) in [

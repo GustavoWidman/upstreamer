@@ -1,31 +1,20 @@
-//! The account key and the JSON Web Signatures every ACME request carries (RFC 8555 section
-//! 6.2): ES256 over P-256, flattened JSON serialization, the key as a JWK in the request that
-//! creates the account and the account URL (`kid`) in every later one.
-
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::json;
 
-/// The ACME account's private key, with its public JWK and thumbprint computed once.
 pub(super) struct AccountKey {
     pair: EcdsaKeyPair,
-    /// The public key as RFC 7638 canonical JSON: members in lexicographic order, no spaces.
     jwk: String,
-    /// base64url(SHA-256(jwk)), the account's half of every key authorization.
     thumbprint: String,
 }
 
-/// How a request names its signer.
 pub(super) enum Signer<'a> {
-    /// The public key itself: only `newAccount`, before there is an account URL.
     Jwk,
-    /// The account URL the CA returned.
     Kid(&'a str),
 }
 
 impl AccountKey {
-    /// A new P-256 key, and its PKCS#8 encoding for the state directory.
     pub fn generate() -> Result<(AccountKey, Vec<u8>), String> {
         let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
             .map_err(|_| "generating the account key failed".to_owned())?;
@@ -52,7 +41,6 @@ impl AccountKey {
         }
     }
 
-    /// The JWS of `payload` (a JSON text, or empty for POST-as-GET) for a request to `url`.
     pub fn sign(&self, signer: Signer<'_>, nonce: &str, url: &str, payload: &str) -> Vec<u8> {
         let mut header = json!({ "alg": "ES256", "nonce": nonce, "url": url });
         match signer {
@@ -74,13 +62,11 @@ impl AccountKey {
             .into_bytes()
     }
 
-    /// `token.thumbprint` (RFC 8555 section 8.1).
     pub fn key_authorization(&self, token: &str) -> String {
         format!("{token}.{}", self.thumbprint)
     }
 }
 
-/// The JWK of an uncompressed P-256 point (`04 || x || y`), canonical per RFC 7638 section 3.
 fn jwk(point: &[u8]) -> String {
     let (x, y) = point[1..].split_at(32);
     format!(
@@ -93,12 +79,10 @@ fn jwk(point: &[u8]) -> String {
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// base64url without padding (RFC 7515 section 2).
 pub(super) fn base64url(bytes: &[u8]) -> String {
     base64(bytes, URL_SAFE, false)
 }
 
-/// Standard base64 with padding (RFC 4648 section 4), as PEM bodies use.
 pub(super) fn base64_padded(bytes: &[u8]) -> String {
     base64(bytes, STANDARD, true)
 }
@@ -124,8 +108,6 @@ fn base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     out
 }
 
-/// Whether `token` is a challenge token as RFC 8555 section 8.3 allows: base64url characters
-/// only, at least 128 bits of entropy (22 characters).
 pub(super) fn is_token(token: &str) -> bool {
     token.len() >= 22
         && token.len() <= 256
@@ -218,8 +200,6 @@ mod tests {
         assert_eq!(jws["payload"], "", "POST-as-GET has an empty payload");
     }
 
-    /// A fixed P-256 key whose public point and RFC 7638 thumbprint were computed
-    /// independently of this module (affine arithmetic on the curve, canonical JSON, SHA-256).
     #[test]
     fn the_key_authorization_is_the_token_and_the_jwk_thumbprint() {
         let x = "4v5JKFEhpBiUXqQDx7lbAYRpKnm_F_eyS8DBiICewLw";

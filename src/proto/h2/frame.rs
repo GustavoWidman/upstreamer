@@ -1,14 +1,6 @@
-//! HTTP/2 frame layout (RFC 9113 sections 4 and 6): the 9-byte header, the payload pieces a
-//! server reads, and the frames it writes.
-
-/// Octets of a frame header.
 pub(super) const HEADER_LEN: usize = 9;
-/// The largest payload accepted and sent: the protocol's initial SETTINGS_MAX_FRAME_SIZE,
-/// which this server never raises and every peer accepts.
 pub(super) const MAX_FRAME: usize = 16_384;
-/// What a client sends first (RFC 9113 3.4).
 pub(super) const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-/// The largest stream identifier.
 pub(super) const MAX_STREAM_ID: u32 = (1 << 31) - 1;
 
 pub(super) const DATA: u8 = 0;
@@ -34,10 +26,8 @@ pub(super) const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3;
 pub(super) const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
 pub(super) const SETTINGS_MAX_FRAME_SIZE: u16 = 5;
 pub(super) const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 6;
-/// RFC 9218 2.1: this endpoint ignores RFC 7540 stream priorities.
 pub(super) const SETTINGS_NO_RFC7540_PRIORITIES: u16 = 9;
 
-/// Error codes (RFC 9113 section 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(super) enum Reason {
@@ -55,7 +45,6 @@ pub(super) enum Reason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Head {
-    /// Octets of payload after the header.
     pub len: usize,
     pub kind: u8,
     pub flags: u8,
@@ -63,7 +52,6 @@ pub(super) struct Head {
 }
 
 impl Head {
-    /// The header at the front of `bytes`, once all 9 octets are there.
     pub fn parse(bytes: &[u8]) -> Option<Head> {
         let b: &[u8; HEADER_LEN] = bytes.first_chunk()?;
         Some(Head {
@@ -99,9 +87,6 @@ pub(super) fn put_head(out: &mut Vec<u8>, len: usize, kind: u8, flags: u8, strea
     out.extend_from_slice(&head_bytes(len, kind, flags, stream));
 }
 
-/// The range of a DATA or HEADERS payload left once its padding is taken off (RFC 9113 6.1):
-/// with PADDED, the first octet counts the padding at the end. Padding that does not fit the
-/// payload is a connection error.
 pub(super) fn unpad(head: Head, payload: &[u8]) -> Result<(usize, usize), Reason> {
     if !head.has(PADDED) {
         return Ok((0, payload.len()));
@@ -150,8 +135,6 @@ pub(super) fn put_goaway(out: &mut Vec<u8>, last_stream: u32, reason: Reason) {
     out.extend_from_slice(&(reason as u32).to_be_bytes());
 }
 
-/// Turns the field block at `out[start + HEADER_LEN..]`, written after 9 reserved octets,
-/// into a HEADERS frame, followed by CONTINUATION frames when the block exceeds one frame.
 pub(super) fn finish_headers(out: &mut Vec<u8>, start: usize, stream: u32, end_stream: bool) {
     let block = out.len() - start - HEADER_LEN;
     let flags = if end_stream { END_STREAM } else { 0 };
@@ -221,7 +204,6 @@ mod tests {
         assert_eq!(unpad(plain, &[9, 9]), Ok((0, 2)));
     }
 
-    /// RFC 9113 6.5, 6.7, 6.4, 6.9, 6.8: the wire bytes of the frames a server writes.
     #[test]
     fn control_frames_match_their_layouts() {
         let mut out = Vec::new();

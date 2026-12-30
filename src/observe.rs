@@ -1,10 +1,3 @@
-//! What happens to a request once it is over: its access log line and its metrics. The one
-//! place that decides, per request, which of them runs. `access.rs` keeps the line format and
-//! the per-core writer; `metrics` keeps the counters.
-//!
-//! A site that neither logs nor runs under a plan that collects metrics has no `Observe`, and
-//! `pipeline::handle` never calls in here.
-
 use crate::access;
 use crate::exchange::{ASpan, Exchange, RefusedBy};
 use crate::msg::Status;
@@ -15,25 +8,14 @@ use crate::runtime::handover::tunnel::{Account, Log, Metrics, Origin};
 use crate::runtime::{Core, CoreSnapshot, monotonic_nanos};
 use std::time::Duration;
 
-/// What the pipeline noted about a request, until the driver finishes it. `Copy` and as small
-/// as the access log's record was (32 bytes on Linux): the pipeline future holds it across the
-/// proxy's await, and future size costs memmoves per stream. What metrics note about the
-/// upstream attempt lives in the exchange instead ([`Upstream`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Started {
-    /// [`monotonic_nanos`] when the request started.
     at: u64,
-    /// The request's fields, formatted into the arena while still as received; empty unless
-    /// `log`.
     request: ASpan,
     log: Option<LogId>,
     metrics: bool,
 }
 
-/// When a proxied request's first upstream attempt started and when its answer came back, in
-/// microseconds after the request started (saturating at about 71 minutes; 0: not proxied, or
-/// no answer), and what the answer was. Kept in `Exchange::upstream`, written only while
-/// metrics are collected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Upstream {
     pub started_at: u32,
@@ -41,8 +23,6 @@ pub(crate) struct Upstream {
     pub answer: Answer,
 }
 
-/// A status, or the cause of a failed last attempt, in two bytes: 0 for no answer, a
-/// `metrics::Cause` (1 to 5), or a status code (100 and up).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Answer(u16);
 
@@ -55,7 +35,6 @@ impl Answer {
     }
 }
 
-/// One clock read; for a logging site, the request's fields into the arena.
 pub(crate) fn start(observe: &Observe, ex: &mut Exchange) -> Started {
     let at = monotonic_nanos();
     let request = match observe.log {
@@ -74,14 +53,12 @@ pub(crate) fn start(observe: &Observe, ex: &mut Exchange) -> Started {
 }
 
 impl Started {
-    /// Once auth steps ran: the line gets what they found out.
     pub fn checked(&mut self, ex: &mut Exchange) {
         if self.log.is_some() {
             self.request = access::auth_fields(ex, self.request);
         }
     }
 
-    /// Before `proxy::forward`: a clock read when metrics are collected.
     #[inline]
     pub fn upstream_started(&self, ex: &mut Exchange) {
         if self.metrics {
@@ -100,8 +77,6 @@ impl Started {
         }
     }
 
-    /// After it, with what it returned and wrote into `resp`: a clock read when metrics are
-    /// collected.
     #[inline]
     pub fn upstream_ended(
         &self,
@@ -119,14 +94,10 @@ impl Started {
     }
 }
 
-/// Microseconds since `at`, saturating at about 71 minutes.
 fn micros_since(at: u64) -> u32 {
     (monotonic_nanos().saturating_sub(at) / 1_000).min(u64::from(u32::MAX)) as u32
 }
 
-/// Called by the driver once the response or tunnel is over, with what it sent and the
-/// snapshot the request ran under. The origin comes from `ex.origin`, the route from
-/// `ex.route`, a limit rejection from `ex.refused`.
 pub(crate) fn finish(
     core: &Core,
     snap: &CoreSnapshot,
@@ -157,9 +128,6 @@ pub(crate) fn finish(
     }
 }
 
-/// What a proxied request is accounted with at its end, for a process that ends it without
-/// this one's plan: [`finish`]'s arguments as names and numbers. `started` is what the
-/// pipeline returned for the request. `None` for a request that reached no origin.
 pub(crate) fn account<'a>(
     started: Option<&Started>,
     snap: &'a CoreSnapshot,
@@ -205,9 +173,6 @@ pub(crate) fn account<'a>(
     })
 }
 
-/// [`finish`] for a request another process started, from what [`account`] made of it there:
-/// the line goes to the file of that path and the request counts in the series of those
-/// labels, where the plan this core serves has them.
 pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
     let Some(status) = Status::new(account.status) else {
         return;
@@ -229,7 +194,6 @@ pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
                 bytes: account.sent,
                 duration: took,
                 upstream: Some((account.origin.host, account.origin.port)),
-                // The cache has no part in a tunnel.
                 cache: None,
             };
             core.access
@@ -260,9 +224,6 @@ pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
     }
 }
 
-/// The metrics half of [`finish`]: the request's series, its rejection by a `limit` step,
-/// how a cached step answered it, and its upstream series when it was proxied (`ex.upstream`).
-/// Three to eight `Cell` adds.
 #[inline]
 fn record_metrics(snap: &CoreSnapshot, ex: &Exchange, status: Status, took: Duration) {
     let Some(counters) = &snap.metrics else {

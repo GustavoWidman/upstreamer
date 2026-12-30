@@ -1,17 +1,9 @@
-//! Per-policy member tables, built off the request path.
-
 use super::maglev;
 use crate::plan::BalancePlan;
 use crate::upstream::Select;
 
-/// The longest weighted sequence. Larger weight sums are scaled down to fit (every member
-/// with a weight keeps at least one entry).
 const MAX_SEQUENCE: u64 = 4096;
 
-/// The table a pool's policy reads, from its members' identity hashes and weights: the
-/// weighted sequence (round robin, p2c's weighted draw), Maglev plus the sequence (hash), or
-/// nothing (least requests reads the weights as they are). Deterministic: equal inputs give
-/// equal tables, on every replica.
 pub(super) fn select(balance: &BalancePlan, member_keys: &[u64], weights: &[u16]) -> Select {
     match balance {
         BalancePlan::RoundRobin | BalancePlan::P2c => Select::Sequence(sequence(weights)),
@@ -23,10 +15,6 @@ pub(super) fn select(balance: &BalancePlan, member_keys: &[u64], weights: &[u16]
     }
 }
 
-/// Smooth weighted round robin (nginx's), unrolled over one period: each member appears
-/// `weight` times, spread out rather than in runs, so a cursor walking it alternates members
-/// even at uneven weights. Weights are divided by their common divisor first, then scaled
-/// down when the period would pass [`MAX_SEQUENCE`] entries. Weight-0 members never appear.
 pub(super) fn sequence(weights: &[u16]) -> Box<[u16]> {
     let divisor = weights
         .iter()

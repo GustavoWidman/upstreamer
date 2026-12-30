@@ -1,44 +1,9 @@
-//! The control thread: startup, reload, shutdown, systemd notification.
-//!
-//! systemd: `Type=notify-reload`. Startup sends `READY=1` after every core bound its
-//! listeners. A reload sends `RELOADING=1` + `MONOTONIC_USEC`, rebuilds, publishes, waits until
-//! every core installed the generation, then sends `READY=1`. SIGTERM and SIGINT drain.
-//!
 //! A reload is asked for by SIGHUP, or by a client of the reload socket ([`reload`]), who is
 //! told what came of it: `upstreamer reload`, which the unit runs as `ExecReload=`, so that
 //! `systemctl reload`, the NixOS switch and an ACME renewal's `reloadServices` fail when the
 //! reload does. The answer is written after the `READY=1` that ends the reload: systemd reads
 //! its notifications before it sees the client exit, and so knows the reload is over, and
 //! sends no signal of its own, when the client's exit status tells it how the reload went.
-//!
-//! The reload socket also takes a purge of the response cache ([`purge`]), which is done between
-//! two reloads, by this thread. One that arrives while a handover runs is the next process's to do,
-//! and what one before it removed is not in the cache that process is left.
-//!
-//! Reload is idempotent and never makes things worse: an unparsable or invalid config keeps
-//! the running generation (logged, `STATUS=` set, the asking client told); certificate
-//! problems keep the previous certificate per name. Running reload twice with the same inputs
-//! publishes an equivalent generation.
-//!
-//! A reload that finds another program file at the path this process was started from hands
-//! over to it instead ([`handover`]): a process of the new file takes the listening sockets,
-//! and `MAINPID=` with `READY=1` moves the service's main process to it and ends the reload.
-//! This process then drains like a stopping one, without a word to systemd, whose main process
-//! it no longer is. A handover that fails is a failed reload: the running generation stays.
-//!
-//! Whichever it is, a reload is reported done (`READY=1`, the answer to the client) only once
-//! no core serves a new connection the old way: every core installed the generation, or, in
-//! a handover, every core stopped accepting ([`promote`]).
-//!
-//! Where systemd keeps a file descriptor store for the unit (`FileDescriptorStoreMax=`), the
-//! listening sockets are kept in it ([`Stored`]): after a restart or a crash the next process
-//! is given them back and serves what queued on them meanwhile, where it would otherwise bind
-//! new sockets after a gap in which connections were refused.
-//!
-//! The control thread also keeps what outlives generations ([`Live`]): the upstream registry
-//! (health cells, last discovered endpoints), the discovery feed, the metrics hub and the ACME
-//! client. A generation is published one way, [`publish`], whatever caused it: a reload, a
-//! ticket rotation, a discovery change or a certificate issued in process.
 
 use super::handover::{self, Start};
 use super::reload as asked;
@@ -62,16 +27,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
-/// How often session ticket keys rotate. The previous key still decrypts for one more period
-/// and a ticket's lifetime is one period, so every ticket expires before its key is dropped.
 const TICKET_ROTATION: Duration = Duration::from_secs(12 * 3600);
 const TICKET_LIFETIME_SECS: u32 = TICKET_ROTATION.as_secs() as u32;
 
-/// How long the end of a process waits for a response cache on disk, after the drain. systemd gives a
-/// stop five seconds beyond that (`TimeoutStopSec` in the NixOS module).
 const SAVE: Duration = Duration::from_secs(3);
 
-/// Produces the plan for a generation number: read, parse and compile the config.
 pub(crate) type LoadPlan<'a> =
     dyn FnMut(u64) -> Result<(Plan, Vec<Diagnostic>), Vec<Diagnostic>> + 'a;
 
@@ -81,7 +41,6 @@ pub(crate) fn run(opts: RunOptions) -> Result<(), StartError> {
     crate::descriptors::make_room();
     let path = opts.config;
     let mut start = Start::from_env().map_err(|e| StartError::Runtime(std::io::Error::other(e)))?;
-    // A process that takes over listens on the socket of the one before it.
     if start.reload.is_none() {
         start.reload = opts.reload_socket.map(asked::Source::Bind);
     }
@@ -93,16 +52,12 @@ pub(crate) fn run(opts: RunOptions) -> Result<(), StartError> {
     )
 }
 
-/// What the control thread keeps across generations.
 pub(crate) struct Live {
     pub registry: Registry,
     pub discovery: Feed,
     pub hub: Arc<Hub>,
     pub acme: acme::Manager,
-    /// Ticket keys from the process this one took over from, for the first generation that
-    /// serves TLS.
     tickets: Option<Arc<TicketKeys>>,
-    /// The response cache that the process this one took over from leaves, and what it still says.
     cache: cache::Left,
 }
 
@@ -118,16 +73,12 @@ impl Live {
         }
     }
 
-    /// After a generation with a new plan is published: follow its discovery sources and
-    /// issue its certificates.
     fn adopted(&mut self, generation: &Generation) {
         self.discovery.set_sources(&generation.plan);
         self.acme.set_plan(&generation.plan);
     }
 }
 
-/// Starts the cores, then serves signals until SIGTERM or SIGINT, or until it has handed over
-/// to another process. Blocks the calling thread.
 pub(crate) fn serve(
     load: &mut LoadPlan<'_>,
     workers: Option<u16>,
@@ -153,7 +104,6 @@ pub(crate) fn serve(
         let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Runtime)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Runtime)?;
 
-        // Nobody is accepted before this process serves: a client waits in the socket's queue.
         let mut reload_socket = reload_socket
             .map(|source| {
                 let at = match &source {
@@ -171,7 +121,6 @@ pub(crate) fn serve(
         let (plan, warnings) = load(generation).map_err(StartError::Config)?;
         let cpus = assign_cpus(workers.or(plan.workers));
         let mut live = Live::new(cpus.len());
-        // An inherited key rotates when it would have where it came from.
         let mut rotated = Instant::now();
         if let Some((keys, age)) = tickets {
             live.tickets = Some(Arc::new(keys));
@@ -190,8 +139,6 @@ pub(crate) fn serve(
         let workers = super::spawn_workers_with(&cpus, current.clone(), sockets, hold)?;
         live.discovery.set_sources(&current.plan);
         if predecessor.is_some() {
-            // The process this one takes over from serves its sources' last endpoints; this
-            // one takes over once it has its own.
             let Live {
                 registry,
                 discovery,
@@ -226,8 +173,6 @@ pub(crate) fn serve(
                 super::stop(workers, Instant::now());
                 return Err(StartError::Runtime(e));
             }
-            // The predecessor sends its tunnels from here on: one of its cores per channel,
-            // dealt over the cores of this process.
             for (channel, w) in predecessor
                 .take_tunnels()
                 .into_iter()
@@ -238,8 +183,6 @@ pub(crate) fn serve(
             log_bind_failures(&release(&workers, Hold::Quic).await);
         }
         let promoted = Instant::now();
-        // Certificates are ordered by the main process alone: the validation requests of an
-        // order reach whichever process accepts them.
         live.acme.set_plan(&current.plan);
         crate::discover::publish(&live.registry, &live.hub);
         info!(
@@ -265,8 +208,6 @@ pub(crate) fn serve(
             TICKET_ROTATION,
         );
         let handed_over = loop {
-            // Who asked for the reload, when it was a client of the reload socket. Its other
-            // requests are done with here.
             let asker = tokio::select! {
                 _ = hangup.recv() => None,
                 (what, asker) = next_asker(&mut reload_socket) => match what {
@@ -365,7 +306,6 @@ pub(crate) fn serve(
                     );
                     let offered = tokio::select! {
                         offered = offer => Some(offered),
-                        // The offer is dropped, and its process killed with it.
                         _ = terminate.recv() => None,
                         _ = interrupt.recv() => None,
                     };
@@ -410,8 +350,6 @@ pub(crate) fn serve(
                 asker.answer(&outcome).await;
             }
         };
-        // A process that handed over accepts nobody: who waits in the socket's queue is the
-        // successor's to answer.
         drop(reload_socket);
         let grace = current.plan.server.shutdown;
         match handed_over {
@@ -422,13 +360,11 @@ pub(crate) fn serve(
                 }
             }
             Some((pid, promoted, token)) => {
-                // Discovery and certificate orders are the successor's from here on.
                 drop(live);
                 info!(
                     "handed over to process {pid}; draining, at most {} ms",
                     grace.as_millis()
                 );
-                // Two processes do not hold a cache each.
                 let Promoted {
                     released,
                     tunnels,
@@ -454,8 +390,6 @@ pub(crate) fn serve(
     served
 }
 
-/// A discovery source reported: publishes the plan with the source's endpoints when they
-/// changed.
 async fn discovered(
     found: crate::discover::Found,
     current: &mut Arc<Generation>,
@@ -463,8 +397,6 @@ async fn discovered(
     registry: &mut Registry,
 ) {
     if let Some(upstreams) = registry.discovered(&current.plan, found) {
-        // The same plan `Arc`: cores keep their regex caches and file catalog and re-index
-        // their origin slots by identity.
         let metrics = current.metrics.as_ref().map(|(_, hub)| {
             (
                 metrics::Layout::build(&current.plan, &upstreams),
@@ -481,11 +413,8 @@ async fn discovered(
     }
 }
 
-/// How long a process that takes over from another waits for its discovery sources.
 const DISCOVERY_PATIENCE: Duration = Duration::from_secs(10);
 
-/// Applies discovery reports until every source of the plan has synced. An error names a
-/// source that has not after `patience`.
 async fn first_reports(
     mut next: impl AsyncFnMut() -> crate::discover::Found,
     current: &mut Arc<Generation>,
@@ -509,8 +438,6 @@ async fn first_reports(
     }
 }
 
-/// Resolves once the process this one took over from reads the UDP sockets no more. Pending
-/// forever without such a process.
 async fn released(predecessor: &mut Option<handover::Predecessor>) {
     match predecessor {
         Some(predecessor) => predecessor.released().await,
@@ -518,8 +445,6 @@ async fn released(predecessor: &mut Option<handover::Predecessor>) {
     }
 }
 
-/// The next client of the reload socket, and what it asks for. Pending forever without such a
-/// socket.
 async fn next_asker(socket: &mut Option<asked::Listener>) -> (asked::Asked, asked::Asker) {
     match socket {
         Some(socket) => socket.next().await,
@@ -527,7 +452,6 @@ async fn next_asker(socket: &mut Option<asked::Listener>) -> (asked::Asked, aske
     }
 }
 
-/// Removes stored responses. `Ok` says how many, `Err` why there are none to remove.
 fn purge(current: &Generation, what: Purge) -> Result<String, String> {
     let Some(cache) = &current.cache else {
         return Err(match current.plan.cache {
@@ -537,7 +461,6 @@ fn purge(current: &Generation, what: Purge) -> Result<String, String> {
     };
     let arriving = cache.store.is_arriving();
     let status = match cache.store.purge(what.picks()) {
-        // It cannot be known how many of those there are.
         Some(count) if arriving => {
             format!("purged {count} and what the process before still sends of them")
         }
@@ -549,8 +472,6 @@ fn purge(current: &Generation, what: Purge) -> Result<String, String> {
     Ok(status)
 }
 
-/// Why a reload changed nothing, as the status line, the log and the client that asked say
-/// it.
 fn kept(current: &Generation, reason: &str) -> String {
     format!(
         "still serving generation {}: {reason}",
@@ -558,8 +479,6 @@ fn kept(current: &Generation, reason: &str) -> String {
     )
 }
 
-/// Starts the program at `launch` with every core's listening sockets and the reload socket,
-/// and waits until it is ready to serve them.
 async fn hand_over(
     launch: &handover::Launch,
     workers: &[Worker],
@@ -592,31 +511,12 @@ async fn hand_over(
     .await
 }
 
-/// What this process has to do with a successor that has taken over.
 struct Promoted {
-    /// This process's end of the handover pipe.
     released: Arc<OwnedFd>,
-    /// The channels the successor takes tunnels on.
     tunnels: Vec<OwnedFd>,
-    /// Whether it hears of a response cache in memory.
     cache: bool,
 }
 
-/// Makes `successor`, which is ready, the main process. An error says why it did not take over.
-///
-/// Every core stops accepting and keeping HTTP/1.1 connections open first, and says so. Only
-/// then is the service manager told that the reload is over, and the successor that it is the
-/// main process: the byte it waits for. So no connection that arrives after the reload is
-/// reported done is taken by this process, and a request on a connection kept from before is
-/// answered with `Connection: close`, however long the drain takes to reach the cores; a
-/// connection that arrives before the successor accepts waits in its socket's queue, which
-/// never closes, since both processes hold the socket.
-///
-/// A successor that died meanwhile is no main process (systemd refuses a process that is
-/// gone, and treats one that goes as the service failing): the cores accept again, the queued
-/// connections first, keep connections open again, and this process goes on serving.
-///
-/// It is told what changes in a response cache in memory from before it may serve.
 async fn promote(
     mut successor: handover::Successor,
     cache: Option<&Arc<Cache>>,
@@ -647,8 +547,6 @@ async fn promote(
     }
 }
 
-/// Makes every core stop taking new connections, each keeping its sockets, and waits until
-/// each has.
 async fn pause(workers: &[Worker]) {
     let mut pending = Vec::with_capacity(workers.len());
     for w in workers {
@@ -662,8 +560,6 @@ async fn pause(workers: &[Worker]) {
     }
 }
 
-/// Makes every core take new connections again after [`pause`]. Returns the listeners that
-/// could not, once per address.
 async fn resume(workers: &[Worker]) -> Vec<BindFailure> {
     let mut pending = Vec::with_capacity(workers.len());
     for w in workers {
@@ -675,19 +571,6 @@ async fn resume(workers: &[Worker]) -> Vec<BindFailure> {
     collect(pending).await
 }
 
-/// The end of a process that handed over: every core drains, without a word to systemd, whose
-/// main process this no longer is. Idle keep-alive connections stay open for half the grace,
-/// since nothing waits for this process to exit and a request that arrives on one is then
-/// answered instead of meeting a closed connection.
-///
-/// `released` is this process's end of the handover pipe: the successor reads the UDP sockets
-/// once every copy is closed. Each core drops its copy when it reads none any more. A process
-/// that hands over while its own predecessor still reads them keeps one until that let go.
-///
-/// `tunnels` are the channels to the successor, one per core, when it takes tunnels: each core
-/// sends the tunnels that can move on its own (`handover::moving`), and what is left of the
-/// drain is for the connections that stay. Once they have been told, `leave` gives the response
-/// cache up, which takes a moment that no connection waits for.
 async fn retire(
     workers: Vec<Worker>,
     grace: Duration,
@@ -712,7 +595,6 @@ async fn retire(
     super::join(workers);
 }
 
-/// A descriptor of every listening socket, each core's in core order.
 async fn sockets(workers: &[Worker]) -> Vec<Inherited> {
     let mut pending = Vec::with_capacity(workers.len());
     for w in workers {
@@ -728,18 +610,12 @@ async fn sockets(workers: &[Worker]) -> Vec<Inherited> {
     sockets
 }
 
-/// The listening sockets in the service manager's file descriptor store, by name: one name
-/// per address, shared by the sockets of every core.
 struct Stored {
-    /// Whether the service manager keeps a store for this service (`$FDSTORE`).
     enabled: bool,
-    /// The names that may be in the store, each with how many sockets it may hold.
     names: Vec<(String, usize)>,
 }
 
 impl Stored {
-    /// `inherited` are the sockets this process was given: the store held them, or the process
-    /// this one takes over from did, which stored them too.
     fn from_env(inherited: &[Inherited]) -> Stored {
         Stored {
             enabled: std::env::var_os("FDSTORE").is_some(),
@@ -756,7 +632,6 @@ impl Stored {
         format!("{kind}_{}", socket.addr).replace(':', "_")
     }
 
-    /// The names of `sockets`, sorted, each with the number of its sockets.
     fn count(sockets: &[Inherited]) -> Vec<(String, usize)> {
         let mut names: Vec<(String, usize)> = Vec::new();
         for name in sockets.iter().map(Stored::name) {
@@ -804,8 +679,6 @@ impl Stored {
     }
 }
 
-/// Narrows every core's hold and waits until each serves what it no longer covers. Returns the
-/// listeners that could not be bound, once per address.
 async fn release(workers: &[Worker], hold: Hold) -> Vec<BindFailure> {
     let mut pending = Vec::with_capacity(workers.len());
     for w in workers {
@@ -817,9 +690,6 @@ async fn release(workers: &[Worker], hold: Hold) -> Vec<BindFailure> {
     collect(pending).await
 }
 
-/// Reloads the config. `Ok` is the status line of the generation that serves now, with what
-/// it serves without (a listener that cannot be bound, an access log that cannot be opened);
-/// `Err` says why the running generation was kept.
 async fn reload(
     load: &mut LoadPlan<'_>,
     current: &mut Arc<Generation>,
@@ -846,8 +716,6 @@ async fn reload(
             if same_cache && memory(&next) != memory(current) {
                 warning!("a changed `cache.memory` applies at the next restart");
             }
-            // Every core has the next generation, so no request starts with the old store. The
-            // cores' views of it live until they are told.
             if let Some(old) = &current.cache
                 && !same_cache
             {
@@ -896,15 +764,11 @@ async fn reload(
     outcome
 }
 
-/// What a generation was built with although part of it failed: certificates kept from the
-/// previous generation or made up, and access logs that could not be opened.
 pub(crate) struct Problems {
     pub certs: Vec<CertProblem>,
     pub logs: Vec<OpenFailure>,
 }
 
-/// Builds the next generation from disk, opening every access log file anew. `Err` keeps the
-/// current one and changes nothing in `live`.
 pub(crate) fn rebuild(
     load: &mut LoadPlan<'_>,
     current: Option<&Generation>,
@@ -916,10 +780,6 @@ pub(crate) fn rebuild(
     Ok((next, warnings, problems))
 }
 
-/// The generation of a compiled plan: certificates (the previous one kept per name on a
-/// problem), the upstream table (health carried by identity), limit tables carried by spec,
-/// the response cache carried by its own, metrics when the plan collects them, and the plan's
-/// access log files opened anew. The first plan that checks passwords starts the threads for it.
 fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Generation, Problems) {
     let previous = current.and_then(|g| g.tls.as_ref());
     let acme = live.acme.challenges(&plan);
@@ -973,8 +833,6 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     )
 }
 
-/// The current generation with its certificates read again (the ACME client wrote new ones).
-/// `None` when it serves no TLS.
 fn reload_certificates(current: &Generation) -> Option<Generation> {
     let tls = current.tls.as_ref()?;
     let (mut certs, problems) = tls::load(&current.plan.certs, Some(&tls.certs));
@@ -995,7 +853,6 @@ fn reload_certificates(current: &Generation) -> Option<Generation> {
     })
 }
 
-/// `serving generation N`, and what is wrong with the discovery sources.
 fn status_line(current: &Generation, live: &Live) -> String {
     let mut status = format!("serving generation {}", current.plan.generation);
     crate::discover::status(&live.registry, &mut status);
@@ -1030,16 +887,12 @@ fn log_bind_failures(failures: &[BindFailure]) {
     }
 }
 
-/// The CPUs to start one core on each: the affinity mask, or `workers` of them (wrapping
-/// around when there are more workers than CPUs).
 fn assign_cpus(workers: Option<u16>) -> Vec<usize> {
     let allowed = super::allowed_cpus();
     let n = workers.map_or(allowed.len(), usize::from).max(1);
     allowed.iter().copied().cycle().take(n).collect()
 }
 
-/// Sends the generation to every core and waits until each installed it. Returns the
-/// listeners that could not be bound, once per address.
 pub(crate) async fn publish(workers: &[Worker], generation: Arc<Generation>) -> Vec<BindFailure> {
     let mut pending = Vec::with_capacity(workers.len());
     for w in workers {
@@ -1051,7 +904,6 @@ pub(crate) async fn publish(workers: &[Worker], generation: Arc<Generation>) -> 
     collect(pending).await
 }
 
-/// Every core's bind failures, once per address.
 async fn collect(
     pending: Vec<tokio::sync::oneshot::Receiver<Vec<BindFailure>>>,
 ) -> Vec<BindFailure> {
@@ -1066,14 +918,12 @@ async fn collect(
     failures
 }
 
-/// SIGTERM: `STOPPING=1`, drain every core with the shutdown deadline, join threads.
 pub(crate) fn shutdown(workers: Vec<Worker>, grace: Duration, notifier: &Notifier) {
     notifier.notify("STOPPING=1");
     info!("draining, at most {} ms", grace.as_millis());
     super::stop(workers, Instant::now() + grace);
 }
 
-/// `$NOTIFY_SOCKET`, read once at startup.
 pub(crate) struct Notifier {
     target: Option<(UnixDatagram, NotifyAddr)>,
 }
@@ -1085,7 +935,6 @@ enum NotifyAddr {
 }
 
 impl Notifier {
-    /// The socket systemd named in `NOTIFY_SOCKET`; without it, notifications are dropped.
     pub fn from_env() -> Notifier {
         let Some(value) = std::env::var_os("NOTIFY_SOCKET") else {
             return Notifier { target: None };
@@ -1115,7 +964,6 @@ impl Notifier {
             && std::env::var("SYSTEMD_EXEC_PID")
                 .is_ok_and(|pid| pid == std::process::id().to_string())
     }
-    /// Notifications to a datagram socket bound at `path`.
     #[cfg(test)]
     pub fn to_path(path: PathBuf) -> Notifier {
         Notifier::to(NotifyAddr::Path(path))
@@ -1131,7 +979,6 @@ impl Notifier {
             }
         }
     }
-    /// Sends one notification (newline-separated `KEY=value` assignments).
     pub fn notify(&self, state: &str) {
         let Some((sock, addr)) = &self.target else {
             return;
@@ -1149,8 +996,6 @@ impl Notifier {
     /// The most descriptors one notification carries: under the kernel's limit per message.
     pub const MAX_FDS: usize = 128;
 
-    /// Sends one notification with descriptors attached (`SCM_RIGHTS`), at most
-    /// [`Notifier::MAX_FDS`] of them. The receiver gets descriptors of its own.
     pub fn notify_with_fds(&self, state: &str, fds: &[RawFd]) {
         let Some((sock, addr)) = &self.target else {
             return;
@@ -1182,7 +1027,6 @@ impl Notifier {
     }
 }
 
-/// The control message that passes `fds` over a Unix socket.
 pub(super) fn rights(fds: &[RawFd]) -> Vec<u8> {
     let bytes = size_of_val(fds);
     // SAFETY: CMSG_SPACE and CMSG_LEN compute sizes from a length. The buffer is CMSG_SPACE
@@ -1256,7 +1100,6 @@ mod tests {
         Notifier { target: None }.notify("READY=1");
     }
 
-    /// Receives one datagram with the descriptors attached to it.
     fn recv_with_fds(sock: &UnixDatagram) -> (String, Vec<std::os::fd::OwnedFd>) {
         use std::os::fd::FromRawFd;
         let mut text = [0u8; 4096];
@@ -1333,8 +1176,6 @@ mod tests {
         let (_dir, path, sock) = listen_notify();
         let notifier = Notifier::to_path(path);
         use crate::plan::ListenerKind::Http;
-        // What the process before left in the store: three sockets for `a` (it had three
-        // cores), two for `b`, and one for an address no listener has now.
         let (first_a, first_b, only) = (
             Inherited::fresh(Http),
             Inherited::fresh(Http),
@@ -1368,7 +1209,6 @@ mod tests {
         known.sort();
         assert_eq!(stored.names, known);
 
-        // A message with its sockets' addresses, in the order sent.
         let next = || {
             let (text, fds) = recv_with_fds(&sock);
             let addrs: Vec<_> = fds
@@ -1614,7 +1454,6 @@ mod tests {
         use super::*;
         use crate::runtime::handover::stand_in::{READ, shell};
 
-        /// Whether `pid` still runs (a process that exited and awaits its parent does not).
         fn runs(pid: libc::pid_t) -> bool {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
@@ -1635,7 +1474,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// Whether a notification waits to be read.
         fn notified(sock: &UnixDatagram) -> bool {
             let mut readable = libc::pollfd {
                 fd: sock.as_raw_fd(),
@@ -1658,7 +1496,6 @@ mod tests {
                 cat "/proc/self/fd/$control" > /dev/null"#,
                 promoted = promoted.display()
             );
-            // Two cores played by this test: each says it paused when the test lets it.
             let (first, mut to_first) = tokio::sync::mpsc::unbounded_channel();
             let (second, mut to_second) = tokio::sync::mpsc::unbounded_channel();
             let workers = [first, second].map(|tx| Worker {
@@ -1762,8 +1599,6 @@ mod tests {
         assert_eq!(many[allowed.len()], allowed[0]);
     }
 
-    /// The only test that raises process signals; the others in this binary never install
-    /// handlers for them, so nothing else reacts.
     #[test]
     fn lifecycle_under_signals() {
         const RELOADS: u64 = 100;
@@ -1771,8 +1606,6 @@ mod tests {
         let (dir, path, notifications) = listen_notify();
         let reload_socket = dir.path().join("reload");
         let (a, b) = (free_addr(), free_addr());
-        // Generations up to RELOADS listen on a and b; later ones on b alone. Generations
-        // RELOADS + 2 and RELOADS + 4 fail to compile.
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let control = std::thread::spawn({
             let (attempts, reload_socket) = (attempts.clone(), reload_socket.clone());

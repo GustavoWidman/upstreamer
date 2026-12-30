@@ -1,27 +1,3 @@
-//! Tunnels that move from a predecessor to its successor.
-//!
-//! A tunnel moves when all of it is its two sockets and a [`Tunnel`] message: the client's
-//! side is cleartext or TLS this process holds the keys of, the origin's side is cleartext,
-//! and neither side has closed. Any other tunnel stays in the predecessor and ends with it.
-//!
-//! A core that drains towards a successor has a [`Channel`] to one of its cores. Each of its
-//! tunnels takes a turn on it: it relays until the turn comes and both directions wait on
-//! their sockets, sends itself, and waits for the answer. Accepted, the predecessor closes its
-//! descriptors without a word on either socket: neither a `close_notify` nor a FIN, so the
-//! client and the origin see nothing. Refused, or on a channel that broke, the tunnel goes on
-//! in the predecessor from the buffers it was sent from and is not sent again.
-//!
-//! One process reads a tunnel's sockets at any time. The predecessor reads neither from the
-//! moment it sends the tunnel until it has an answer or the channel is gone, and never again
-//! after `accepted`. The successor answers `accepted` before its first read and reads only
-//! if that byte was written. A channel carries one tunnel at a time, so an answer the
-//! successor wrote is the next thing the predecessor reads: the successor does not go on
-//! with a tunnel the predecessor resumes. A successor that dies after it accepted takes the
-//! tunnel with it.
-//!
-//! The message holds the keys of the client's TLS session. It lives in a buffer that zeroes
-//! itself on both sides, and nothing here logs any part of it.
-
 use super::channel::{Answer, Channel, FDS, Offer};
 use super::tunnel::{Account, Idle, Log, Metrics, Origin, Tunnel};
 use crate::log::warning;
@@ -43,29 +19,21 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
-/// A core's channel to the successor, once it drains towards one that takes tunnels.
 #[derive(Default)]
 pub(crate) struct Outbound {
-    /// `None` inside once the channel broke. An `Arc` for the guard a turn is, which outlives
-    /// the borrow of this cell; it never leaves the core's thread.
     channel: RefCell<Option<Arc<Mutex<Option<Channel>>>>>,
     opened: Notify,
 }
 
-/// The channel for the length of one tunnel's turn.
 type Turn = OwnedMutexGuard<Option<Channel>>;
 
 impl Outbound {
-    /// From here on every tunnel of the core takes a turn on `channel`.
     pub fn open(&self, channel: Channel) {
         self.channel
             .replace(Some(Arc::new(Mutex::new(Some(channel)))));
         self.opened.notify_waiters();
     }
 
-    /// Resolves once the core has a channel and no other tunnel is on it. Until there is a
-    /// channel a poll costs a borrow: the first one leaves the task's waker with the
-    /// notification, which is all a later one could do.
     async fn turn(&self) -> Turn {
         let opened = self.opened.notified();
         tokio::pin!(opened);
@@ -85,12 +53,6 @@ impl Outbound {
     }
 }
 
-/// Relays a tunnel until it is over or has moved to the successor. True when it moved: its
-/// sockets are the successor's, so the caller closes its descriptors and does nothing else
-/// with them, and accounts nothing: the successor does at the tunnel's end.
-///
-/// `account` is asked once, when the tunnel is about to be sent, for what the request is
-/// accounted with given the bytes delivered to the client so far. `None` keeps the tunnel.
 pub(crate) async fn run<'a>(
     core: &Core,
     mut ends: Ends<'_>,
@@ -116,9 +78,6 @@ pub(crate) async fn run<'a>(
     false
 }
 
-/// Sends a paused tunnel to the successor. False when it stays: it cannot move, the
-/// successor refused it, or the channel broke, which closes the channel for the tunnels
-/// after this one.
 async fn give(
     core: &Core,
     turn: &mut Turn,
@@ -139,8 +98,6 @@ async fn give(
     let Some((client, tls)) = ends.client.export(ends.to_origin) else {
         return false;
     };
-    // The session's keys are in the message too from here on. The stream keeps its own until
-    // it is dropped: after an accept, or when the tunnel ends here after a refusal.
     let message = Tunnel {
         tls,
         to_origin: &ends.to_origin[..],
@@ -166,7 +123,6 @@ async fn give(
     }
 }
 
-/// Takes a tunnel's sockets out of the core's queue. What it had of them goes to the buffers.
 #[cfg(target_os = "epitaph")]
 fn leave_queue(ends: &mut Ends<'_>) -> io::Result<()> {
     if let UpstreamIo::Plain(origin) = &mut *ends.origin {
@@ -176,8 +132,6 @@ fn leave_queue(ends: &mut Ends<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// A successor core's side of a channel: takes the tunnels the predecessor sends on it until
-/// the predecessor closes it.
 pub(crate) async fn receive(core: Rc<Core>, channel: OwnedFd) {
     let mut channel = match Channel::new(channel) {
         Ok(channel) => channel,
@@ -200,8 +154,6 @@ pub(crate) async fn receive(core: Rc<Core>, channel: OwnedFd) {
         };
         match Adopted::new(&core, offer) {
             Ok(adopted) => {
-                // Before the first read. Unwritten, the predecessor still has the tunnel:
-                // dropping this one closes descriptors and touches neither socket.
                 if channel.answer(Answer::Accepted).await.is_err() {
                     return;
                 }
@@ -217,7 +169,6 @@ pub(crate) async fn receive(core: Rc<Core>, channel: OwnedFd) {
     }
 }
 
-/// A tunnel a successor took, on its sockets, not yet read from.
 struct Adopted {
     client: Transport,
     origin: Transport,
@@ -228,8 +179,6 @@ struct Adopted {
 }
 
 impl Adopted {
-    /// Checks everything an offer claims before anything is done with its sockets. The
-    /// reason it is refused names no byte of the message.
     fn new(core: &Core, offer: Offer) -> Result<Adopted, String> {
         if core.draining.get() {
             return Err("this process is stopping".to_owned());
@@ -283,8 +232,6 @@ impl Adopted {
         })
     }
 
-    /// The rest of the tunnel's life, as its connection's task: it counts as a connection of
-    /// its listener and as a request in flight on its origin, and may move again.
     async fn run(self, core: Rc<Core>) {
         let Adopted {
             mut client,
@@ -297,7 +244,6 @@ impl Adopted {
         let _open = core.track(account.listener);
         let _in_flight = account.pooled.then(|| account.busy(&core)).flatten();
         let mut origin = UpstreamIo::Plain(origin);
-        // What was left of the idle timeout in the predecessor, not a new one.
         let mut watch = Deadline::default();
         watch.set(idle.map(|idle| idle.left));
         let mut sent = account.sent;
@@ -321,7 +267,6 @@ impl Adopted {
     }
 }
 
-/// An [`Account`] that outlives its message.
 struct Owned {
     started: u64,
     status: u16,
@@ -369,7 +314,6 @@ impl Owned {
         }
     }
 
-    /// The account with `sent` bytes delivered to the client.
     fn view(&self, sent: u64) -> Account<'_> {
         Account {
             started: self.started,
@@ -394,7 +338,6 @@ impl Owned {
         }
     }
 
-    /// Counts the tunnel in flight on its origin, where this core serves that origin.
     fn busy(&self, core: &Core) -> Option<crate::proxy::pool::Busy> {
         let snap = core.snapshot();
         let origin = snap.upstreams.origins().iter().position(|origin| {
@@ -407,8 +350,6 @@ impl Owned {
     }
 }
 
-/// Checks that `fd` is a connected TCP socket, what a tunnel's descriptor must be before this
-/// process reads from it or writes to it, and makes sure it does not block.
 fn connected(fd: BorrowedFd<'_>) -> io::Result<()> {
     let no = |what| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
     let sock = socket2::SockRef::from(&fd);
@@ -422,7 +363,6 @@ fn connected(fd: BorrowedFd<'_>) -> io::Result<()> {
     if sock.protocol()? != Some(socket2::Protocol::TCP) {
         return no("not a TCP socket");
     }
-    // A socket that listens, or never connected, has no peer.
     sock.peer_addr()?;
     sock.set_nonblocking(true)
 }
@@ -436,7 +376,6 @@ mod tests {
     use tokio::net::TcpStream;
     use zeroize::Zeroizing;
 
-    /// Runs `test` on a core's kind of runtime: one thread, local tasks.
     fn on_a_core(test: impl Future<Output = ()>) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -445,12 +384,10 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, test);
     }
 
-    /// A core that serves one cleartext listener on `addr`.
     fn core(addr: SocketAddr) -> Rc<Core> {
         testing::core(&testing::generation(1, &[addr]))
     }
 
-    /// A connected TCP pair: a proxy's end and the peer's.
     async fn tcp() -> (OwnedFd, TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap());
@@ -491,8 +428,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A tunnel in `from` that ends once nothing moved for `idle`, between a client and an
-    /// origin that are returned with what [`run`] says once the tunnel is over or has moved.
     async fn tunnel_in(
         from: &Rc<Core>,
         listener: SocketAddr,
@@ -554,8 +489,6 @@ mod tests {
         });
     }
 
-    /// A quiet tunnel is not given a new idle timeout by a move: the successor runs out what
-    /// was left of it.
     #[test]
     fn a_moved_tunnel_keeps_what_was_left_of_its_idle_timeout() {
         on_a_core(async {
@@ -583,7 +516,6 @@ mod tests {
     fn a_tunnel_that_is_refused_goes_on_where_it_was() {
         on_a_core(async {
             let listener = testing::free_addr();
-            // The other core serves another listener: it refuses the tunnel.
             let (old, new) = (core(listener), core(testing::free_addr()));
             let (ours, theirs) = Channel::pair().unwrap();
             tokio::task::spawn_local(receive(new.clone(), theirs));
@@ -616,8 +548,6 @@ mod tests {
         });
     }
 
-    /// A tunnel waits for its turn inside what pauses it. One that starts to end no longer
-    /// moves, and must not keep a place in front of the tunnels that do.
     #[test]
     fn a_tunnel_that_starts_to_end_drops_what_would_pause_it() {
         struct Held(Rc<std::cell::Cell<bool>>);
@@ -626,7 +556,6 @@ mod tests {
                 self.0.set(true);
             }
         }
-        // More than the sockets between a core and a client that reads nothing take.
         const BACKLOG: usize = 32 << 20;
         on_a_core(async {
             let (client, mut near) = tcp().await;
@@ -674,7 +603,6 @@ mod tests {
         });
     }
 
-    /// Why `new` refuses the tunnel of `message` with `fds`.
     fn refusal(new: &Core, message: Zeroizing<Vec<u8>>, fds: Vec<OwnedFd>) -> String {
         match Adopted::new(new, Offer { message, fds }) {
             Ok(_) => panic!("the tunnel was taken"),
@@ -690,7 +618,6 @@ mod tests {
             let pair = async || {
                 let (client, _near) = tcp().await;
                 let (origin, _far) = tcp().await;
-                // The peers are dropped: a socket whose peer closed is still a connected one.
                 vec![client, origin]
             };
             let good = || message(account(listener));

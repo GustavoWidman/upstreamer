@@ -1,11 +1,3 @@
-//! HTTP/3 frames (RFC 9114 section 7) off a stream of bytes.
-//!
-//! A frame is a type, a length and that many bytes of payload. The length is the peer's word,
-//! up to 2^62, so nothing is done for it: the stream's rules judge the frame by its type
-//! first, and a payload is then held whole within a bound, handed on in the pieces it arrives
-//! in, or let go by unread. A frame that declares more than its bound is refused before a
-//! byte of its payload is read.
-
 use super::quic::{Gone, Receiving, RecvStream};
 use bytes::{Buf, Bytes};
 
@@ -24,8 +16,6 @@ pub(super) fn reserved(ty: u64) -> bool {
     matches!(ty, 0x02 | 0x06 | 0x08 | 0x09)
 }
 
-/// A variable-length integer (RFC 9000 section 16) off the front of `bytes`, and its length;
-/// `None` when `bytes` ends inside it.
 pub(super) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
     let first = *bytes.first()?;
     let len = 1usize << (first >> 6);
@@ -36,8 +26,6 @@ pub(super) fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-/// `value` as a variable-length integer in its shortest form: the bytes, and how many of
-/// them it takes. Values are below 2^62.
 pub(super) fn encode_varint(value: u64) -> ([u8; 8], usize) {
     let (bytes, len) = match value {
         0..0x40 => (value << 56, 1),
@@ -48,85 +36,53 @@ pub(super) fn encode_varint(value: u64) -> ([u8; 8], usize) {
     (bytes.to_be_bytes(), len)
 }
 
-/// Appends `value` as a variable-length integer in its shortest form.
 pub(super) fn put_varint(out: &mut Vec<u8>, value: u64) {
     let (bytes, len) = encode_varint(value);
     out.extend_from_slice(&bytes[..len]);
 }
 
-/// What a stream does with a frame, decided from its type before its length is looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Take {
-    /// Its payload is needed whole, and is no longer than `max`.
     Whole { max: usize },
-    /// Its payload is handed on as it arrives.
     Pieces,
-    /// A type this side does not know: its payload goes by unread (RFC 9114 section 9).
     Skip,
 }
 
-/// Why no further frame comes off a stream.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Stop<E> {
-    /// The stream's rules refuse a frame of this type here.
     Refused(E),
-    /// A frame of this type declares more than the stream holds of one.
     TooLong(u64),
-    /// The stream ended inside a frame.
     Truncated,
-    /// The peer reset the stream, or the connection is over.
     Gone,
 }
 
-/// Where a [`Reader`] stands in its stream.
 enum At {
-    /// Between frames, or inside the type of one.
     Type,
-    /// Inside the length of a frame of type `ty`, which its stream takes as `take`.
     Length { ty: u64, take: Take },
-    /// Inside a payload of `len` bytes that is kept whole.
     Hold { ty: u64, len: usize },
-    /// Inside a payload handed on in pieces, `left` bytes from its end.
     Pieces { left: u64 },
-    /// Inside a payload that is let go by, `left` bytes from its end.
     Skip { left: u64 },
 }
 
-/// Where the payload of the frame a [`Reader`] last returned whole lies.
 enum Payload {
     None,
-    /// In the bytes last fed, between these offsets: the frame arrived in one read.
     Fed(usize, usize),
-    /// In `held`: the frame arrived over several reads.
     Held,
 }
 
-/// What a [`Reader`] made of the bytes it has.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    /// A frame of this type, whole: [`Reader::payload`] has its payload until the next step.
     Whole(u64),
-    /// The next bytes of a payload taken in pieces, never none.
     Piece(Bytes),
-    /// Everything fed is read: the next frame, or the rest of this one, is yet to come.
     More,
 }
 
-/// Cuts a stream's bytes into frames, whatever reads they arrive in.
-///
-/// A payload kept whole is read where it lies when one read brought all of it. One that
-/// came in pieces is copied into a buffer that grows with what arrived, not with what the
-/// frame declares, so the bytes a peer sent are what it costs, and the packets they came in
-/// are free to go.
 pub(super) struct Reader {
     at: At,
-    /// The bytes last fed, and how many of them are read.
     fed: Bytes,
     read: usize,
-    /// A frame's type or length, when a read ended inside it.
     integer: [u8; 8],
     integer_len: usize,
-    /// The payload of a frame kept whole that came over several reads.
     held: Vec<u8>,
     payload: Payload,
 }
@@ -144,8 +100,6 @@ impl Reader {
         }
     }
 
-    /// Gives the reader the stream's next bytes, once [`step`](Reader::step) said it has
-    /// read the ones before.
     pub fn feed(&mut self, bytes: Bytes) {
         debug_assert_eq!(
             self.read,
@@ -157,12 +111,10 @@ impl Reader {
         self.read = 0;
     }
 
-    /// Whether the stream may end here: between two frames.
     pub fn between_frames(&self) -> bool {
         matches!(self.at, At::Type) && self.integer_len == 0 && self.read == self.fed.len()
     }
 
-    /// The payload of the frame the last step returned whole.
     pub fn payload(&self) -> &[u8] {
         match self.payload {
             Payload::None => &[],
@@ -171,8 +123,6 @@ impl Reader {
         }
     }
 
-    /// Reads on. `judge` is asked once per frame, with its type, as soon as the type is in:
-    /// a frame refused for it is refused whether or not its length follows.
     pub fn step<E>(
         &mut self,
         mut judge: impl FnMut(u64) -> Result<Take, E>,
@@ -215,7 +165,6 @@ impl Reader {
                 At::Hold { ty, len } => {
                     let take = unread.min(len - self.held.len());
                     if self.held.capacity() - self.held.len() < take {
-                        // Doubles, up to the frame's length and no further.
                         let room = (self.held.len() + take).max(self.held.len() * 2).min(len);
                         self.held.reserve_exact(room - self.held.len());
                     }
@@ -233,8 +182,6 @@ impl Reader {
                 At::Pieces { .. } | At::Skip { .. } if unread == 0 => return Ok(self.more()),
                 At::Pieces { left } => {
                     let take = usize::try_from(left).map_or(unread, |left| left.min(unread));
-                    // The rest of the read goes on as it is; only a read that holds more
-                    // than this payload is split.
                     let mut piece = std::mem::take(&mut self.fed);
                     piece.advance(self.read);
                     self.read = 0;
@@ -257,8 +204,6 @@ impl Reader {
         }
     }
 
-    /// Everything fed is read. The bytes go, and with them the packet they came in, while
-    /// the rest of the stream is awaited.
     fn more(&mut self) -> Step {
         debug_assert_eq!(self.read, self.fed.len(), "more awaited with bytes unread");
         self.fed = Bytes::new();
@@ -266,7 +211,6 @@ impl Reader {
         Step::More
     }
 
-    /// The next variable-length integer, once all of it has arrived.
     fn integer(&mut self) -> Option<u64> {
         let unread = &self.fed[self.read..];
         if self.integer_len == 0
@@ -275,7 +219,6 @@ impl Reader {
             self.read += size;
             return Some(value);
         }
-        // An integer takes eight bytes at most: `integer` holds any.
         for &byte in unread {
             self.integer[self.integer_len] = byte;
             self.integer_len += 1;
@@ -289,31 +232,24 @@ impl Reader {
     }
 }
 
-/// A frame off a stream.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Frame<'a> {
-    /// A frame taken whole.
     Whole { ty: u64, payload: &'a [u8] },
-    /// The next bytes of a payload taken in pieces.
     Piece(Bytes),
 }
 
-/// The frames of a stream as it is received.
 pub(super) struct Frames<R: RecvStream> {
     recv: Receiving<R>,
     reader: Reader,
 }
 
 impl<R: RecvStream> Frames<R> {
-    /// The frames of `recv`, whose next bytes are `first` and then what it reads.
     pub fn new(recv: Receiving<R>, first: Bytes) -> Frames<R> {
         let mut reader = Reader::new();
         reader.feed(first);
         Frames { recv, reader }
     }
 
-    /// The next frame that is not skipped, `None` at the end of the stream. `judge` says
-    /// what to do with a frame of a type.
     pub async fn next<E>(
         &mut self,
         mut judge: impl FnMut(u64) -> Result<Take, E>,
@@ -336,7 +272,6 @@ impl<R: RecvStream> Frames<R> {
         }
     }
 
-    /// The stream underneath, to stop it.
     pub fn recv(&mut self) -> &mut Receiving<R> {
         &mut self.recv
     }
@@ -354,8 +289,6 @@ mod tests {
         out
     }
 
-    /// The test stream's rules: HEADERS whole within 64 bytes, DATA in pieces, SETTINGS
-    /// refused, anything else skipped.
     fn judge(ty: u64) -> Result<Take, &'static str> {
         match ty {
             HEADERS => Ok(Take::Whole { max: 64 }),
@@ -365,12 +298,8 @@ mod tests {
         }
     }
 
-    /// A frame's type and the payload read of it.
     type Read = (u64, Vec<u8>);
 
-    /// What a reader makes of a stream that arrives in `reads`, and whether it ends between
-    /// two frames: the frames taken whole, and between them the bytes taken in pieces, joined
-    /// into one entry. Where one DATA frame ends and the next begins is not told apart.
     fn read(reads: &[&[u8]]) -> Result<(Vec<Read>, bool), Stop<&'static str>> {
         let mut reader = Reader::new();
         let mut frames: Vec<Read> = Vec::new();
@@ -424,12 +353,9 @@ mod tests {
                 assert_eq!(varint(&bytes[..cut]), None, "{value} cut at {cut}");
             }
         }
-        // RFC 9000 section 16: 37 in two bytes, a form longer than it needs.
         assert_eq!(varint(&[0x40, 0x25, 0xff]), Some((37, 2)));
     }
 
-    /// A stream of every kind of frame comes out the same however its bytes are cut into
-    /// reads: one read, a byte per read, and every split in two.
     #[test]
     fn frames_come_out_the_same_whatever_reads_they_arrive_in() {
         let stream = [
@@ -437,7 +363,6 @@ mod tests {
             frame(HEADERS, b"a field section"),
             frame(DATA, b"hello "),
             frame(DATA, b""),
-            // A type and a length in the longest form of each.
             [
                 &[0xc0, 0, 0, 0, 0, 0, 0, 0x21][..],
                 &[0xc0, 0, 0, 0, 0, 0, 0, 3],
@@ -469,8 +394,6 @@ mod tests {
         }
     }
 
-    /// RFC 9114 section 7.1: a stream that ends inside a frame is an error, so the reader
-    /// says whether it stands between two. It does at no cut inside a frame.
     #[test]
     fn a_stream_cut_inside_a_frame_is_not_between_frames() {
         for whole in [
@@ -487,8 +410,6 @@ mod tests {
         assert!(read(&[]).unwrap().1, "a stream of no frame");
     }
 
-    /// A frame is refused for its type before its length is looked at, and for its length
-    /// before a byte of its payload is read.
     #[test]
     fn a_frame_is_refused_by_its_type_and_then_by_its_length() {
         let mut long = Vec::new();
@@ -503,17 +424,13 @@ mod tests {
         put_varint(&mut refused, SETTINGS);
         put_varint(&mut refused, (1 << 62) - 1);
         assert_eq!(read(&[&refused]), Err(Stop::Refused("SETTINGS")));
-        // The type alone is enough: a peer that sends no length after it is refused all the
-        // same, and does not hold the stream open waiting for one.
         assert_eq!(read(&[&refused[..1]]), Err(Stop::Refused("SETTINGS")));
-        // In a longer form, over two reads, the type is judged once its last byte is in.
         let wide = [0x40, SETTINGS as u8];
         assert_eq!(read(&[&wide[..1]]), Ok((Vec::new(), false)));
         assert_eq!(
             read(&[&wide[..1], &wide[1..]]),
             Err(Stop::Refused("SETTINGS"))
         );
-        // The frames before it are read all the same.
         let after = [frame(HEADERS, b"ok"), refused].concat();
         let mut reader = Reader::new();
         reader.feed(Bytes::from(after));
@@ -522,8 +439,6 @@ mod tests {
         assert_eq!(reader.step(judge), Err(Stop::Refused("SETTINGS")));
     }
 
-    /// A frame of 2^62 - 1 bytes that is skipped or taken in pieces costs nothing but the
-    /// count of what is left of it.
     #[test]
     fn a_payload_of_any_length_is_skipped_or_passed_on_without_being_held() {
         for ty in [0x21, DATA] {
@@ -549,8 +464,6 @@ mod tests {
         }
     }
 
-    /// Once the reader has read all it was fed, it keeps none of it: a frame that arrives
-    /// over several reads keeps none of the packets it came in while the rest is awaited.
     #[test]
     fn what_is_read_is_let_go_while_the_rest_is_awaited() {
         use std::sync::Arc;
@@ -595,8 +508,6 @@ mod tests {
         }
     }
 
-    /// A payload kept whole that arrives a byte at a time is held in space that follows
-    /// what arrived, at most twice it, and never more than the frame declares.
     #[test]
     fn a_payload_in_pieces_is_held_in_space_that_grows_with_what_arrived() {
         const LEN: usize = 1000;
@@ -620,13 +531,10 @@ mod tests {
         reader.feed(Bytes::from_static(&[1]));
         assert_eq!(reader.step(rules), Ok(Step::Whole(HEADERS)));
         assert_eq!(reader.payload(), [1; LEN]);
-        // The space goes with the frame.
         assert_eq!(reader.step(rules), Ok(Step::More));
         assert_eq!(reader.held.capacity(), 0);
     }
 
-    /// A read that holds a whole DATA payload and nothing after it is passed on as it is,
-    /// not as a part of itself.
     #[test]
     fn a_read_that_ends_with_its_payload_is_passed_on_whole() {
         let mut reader = Reader::new();

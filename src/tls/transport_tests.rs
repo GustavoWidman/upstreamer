@@ -1,6 +1,3 @@
-//! The server-side TLS transport over loopback sockets: `accept` and `Transport::Tls` against a
-//! rustls client (and openssl and curl when they are installed).
-
 use super::*;
 use crate::net::Socket;
 use rustls::crypto::aws_lc_rs::cipher_suite as suites;
@@ -49,7 +46,6 @@ impl Client {
     fn new(alpn: &[&[u8]]) -> Client {
         Client::with(alpn, None)
     }
-    /// Only `suite` on offer (and so only its protocol version).
     fn with(alpn: &[&[u8]], suite: Option<SupportedCipherSuite>) -> Client {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         if let Some(suite) = suite {
@@ -87,8 +83,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Runs `client` on its own thread against one accepted connection that `server` handles on
-/// this thread's runtime.
 fn run<C: Send + 'static, R>(
     client: impl FnOnce(SocketAddr) -> C + Send + 'static,
     server: impl AsyncFnOnce(Socket) -> R,
@@ -111,7 +105,6 @@ async fn accepted(sock: Socket, config: Arc<rustls::ServerConfig>) -> (Transport
         .expect("handshake")
 }
 
-/// Reads until `want` bytes arrived or the stream ended.
 async fn read_exactly(io: &mut Transport, want: usize) -> Vec<u8> {
     let mut buf = BytesMut::new();
     while buf.len() < want {
@@ -122,7 +115,6 @@ async fn read_exactly(io: &mut Transport, want: usize) -> Vec<u8> {
     buf.to_vec()
 }
 
-/// Bytes with no period that lines up with record or chunk sizes.
 fn pattern(len: usize) -> Vec<u8> {
     let mut x: u32 = 0x9e37_79b9;
     (0..len)
@@ -233,7 +225,6 @@ fn alpn_result_is_reported() {
 
 const MIB: usize = 1 << 20;
 
-/// 1 MiB up in 7777-byte client writes, then 1 MiB down in uneven server slices.
 fn echo_mib(suite: Option<SupportedCipherSuite>) {
     let config = server(&store());
     let payload = pattern(MIB);
@@ -298,7 +289,6 @@ fn mib_echo_tls12_chacha() {
     echo_mib(Some(suites::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256));
 }
 
-/// The ciphertext bytes that reach the client after the handshake.
 struct Counting {
     tcp: TcpStream,
     read: Arc<AtomicUsize>,
@@ -323,7 +313,6 @@ impl Write for Counting {
 
 #[test]
 fn a_vectored_write_becomes_full_records() {
-    // TLS 1.3 record: 5-byte header + plaintext + 1 content-type byte + 16-byte tag.
     const OVERHEAD: usize = 22;
     let config = server(&store());
     let head = pattern(300);
@@ -377,7 +366,6 @@ fn a_vectored_write_becomes_full_records() {
 #[test]
 fn poll_writes_between_flushes_share_full_records() {
     use tokio::io::AsyncWriteExt;
-    // TLS 1.3 record: 5-byte header + plaintext + 1 content-type byte + 16-byte tag.
     const OVERHEAD: usize = 22;
     let config = server(&store());
     let frames = [pattern(300), pattern(301), pattern(302), pattern(20_000)];
@@ -421,7 +409,6 @@ fn poll_writes_between_flushes_share_full_records() {
     );
 }
 
-/// Seals `data` with the client's keys into one record without sending it.
 fn sealed_record(tls: &mut StreamOwned<ClientConnection, TcpStream>, data: &[u8]) -> Vec<u8> {
     tls.conn.writer().write_all(data).unwrap();
     let mut wire = Vec::new();
@@ -440,8 +427,6 @@ fn a_record_split_across_reads_is_delivered_whole() {
             let one = sealed_record(&mut tls, b"first request");
             let two = sealed_record(&mut tls, b"second");
             let three = sealed_record(&mut tls, b"third, split");
-            // Inside the header, inside the body, then the rest with two more records, the
-            // last one cut short.
             for piece in [&one[..3], &one[3..20]] {
                 tls.sock.write_all(piece).unwrap();
                 std::thread::sleep(Duration::from_millis(50));
@@ -492,15 +477,12 @@ fn records_read_into_a_large_buffer_open_where_they_land() {
         move |addr| {
             let mut tls = Client::new(&[]).connect(addr, "a.test");
             let mut wire = sealed_record(&mut tls, &first);
-            // A KeyUpdate between the two writes: the records after it open with new keys.
             tls.conn.refresh_traffic_keys().unwrap();
             wire.extend(sealed_record(&mut tls, &second));
             tls.conn.send_close_notify();
             while tls.conn.wants_write() {
                 tls.conn.write_tls(&mut wire).unwrap();
             }
-            // Cut inside a header, then inside a body, then everything else, close_notify
-            // included, in one piece.
             for piece in [&wire[..16_408], &wire[16_408..30_000], &wire[30_000..]] {
                 tls.sock.write_all(piece).unwrap();
                 std::thread::sleep(Duration::from_millis(50));
@@ -556,8 +538,6 @@ fn readable_does_not_wait_for_a_record_already_buffered() {
     assert_eq!(&second, b"b");
 }
 
-/// A stream that rests between records goes on with every suite: the records after each rest
-/// open and seal under rebuilt keys, the last of them the close_notify.
 #[test]
 fn a_stream_goes_on_after_resting_between_records() {
     for suite in [
@@ -626,8 +606,6 @@ fn a_last_write_carries_close_notify() {
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let mut rest = Vec::new();
-            // The server half-closes only once this is answered: the end of the stream is the
-            // close_notify that came with the bytes.
             let n = tls.read_to_end(&mut rest).map_err(|e| e.kind());
             read_tx.send((n, rest)).unwrap();
         },
@@ -740,8 +718,6 @@ fn client_close_notify_ends_the_stream() {
 
 /// One exchange, so the client has read the session ticket: a socket closed with unread bytes
 /// sends RST, not FIN.
-/// A stream exported with opened bytes not taken, a whole and a partial record received, and
-/// a record not flushed, then continued by an imported stream on a duplicate of its socket.
 fn continue_exported(suite: SupportedCipherSuite) {
     use crate::net::TlsStream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -789,7 +765,6 @@ fn continue_exported(suite: SupportedCipherSuite) {
             assert_eq!(&opened[..], b" record");
             assert!(!state.tx.is_empty(), "the record that was being filled");
             let moved = TlsStream::import(Socket::from_fd(fd).unwrap(), &state).unwrap();
-            // Dropped, not closed: no close_notify and no FIN reach the client.
             drop(tls);
             let mut io = Transport::Tls(Box::new(moved));
             io.flush().await.unwrap();
@@ -897,7 +872,6 @@ fn abrupt_close_inside_a_record_is_an_error() {
     assert_eq!(read, Err(io::ErrorKind::UnexpectedEof));
 }
 
-/// What the client reads after its last write: the server's alert, as rustls reports it.
 fn alert_received(tls: &mut StreamOwned<ClientConnection, TcpStream>) -> Option<rustls::Error> {
     let err = tls.read_to_end(&mut Vec::new()).err()?;
     err.into_inner()?
@@ -978,7 +952,6 @@ fn a_flood_of_records_without_data_ends_the_stream() {
 fn a_client_hello_split_across_records_and_reads_completes() {
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watched = done.clone();
-    // A handshake loop that spins never yields, so no timeout inside the runtime can end it.
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(20));
         if !watched.load(Ordering::Relaxed) {
@@ -1103,7 +1076,6 @@ fn ticket_issued_on_one_core_resumes_on_another() {
                 move |addr| {
                     let mut tls = client.connect(addr, "a.test");
                     tls.write_all(b"x").unwrap();
-                    // TLS 1.3 tickets arrive after the handshake: read up to the close.
                     let mut rest = Vec::new();
                     tls.read_to_end(&mut rest).unwrap();
                     tls.conn.handshake_kind()
@@ -1128,8 +1100,6 @@ fn ticket_issued_on_one_core_resumes_on_another() {
     }
 }
 
-/// TLS 1.3: the ticket waits for the first response (sealed by either writer) instead of a
-/// segment of its own, and still resumes the next connection.
 #[test]
 fn session_ticket_leaves_with_the_first_response() {
     use tokio::io::AsyncWriteExt;
@@ -1192,8 +1162,6 @@ fn session_ticket_leaves_with_the_first_response() {
 
 #[test]
 fn client_key_update_rotates_both_directions() {
-    // TLS 1.3 records of 5 plaintext bytes, a 5-byte KeyUpdate or 5 bytes of data: header 5 +
-    // 5 + content type 1 + tag 16.
     const RECORD: usize = 27;
     let config = server(&store());
     let ((), rounds) = run(
@@ -1242,17 +1210,12 @@ fn client_key_update_rotates_both_directions() {
     );
 }
 
-/// Handshakes that interleave on one thread share the slot rustls logs their traffic secrets
-/// to. Each connection must end up with its own: only then does it follow its client's key
-/// update.
 #[test]
 fn handshakes_that_interleave_on_a_thread_each_keep_their_own_traffic_secrets() {
     const CLIENTS: usize = 12;
     let config = server(&store());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    // Every client connects before any says hello, so the server holds all the handshakes at
-    // once, and suites of both hashes take turns.
     let start = Arc::new(std::sync::Barrier::new(CLIENTS));
     let clients: Vec<_> = (0..CLIENTS)
         .map(|i| {
@@ -1323,8 +1286,6 @@ fn echoed_requests_allocate_nothing_after_warm_up() {
     const MEASURED: usize = 200;
     const REQUEST: &[u8] = b"GET /some/path HTTP/1.1\r\nHost: a.test\r\nUser-Agent: test\r\n\r\n";
     let config = server(&store());
-    // Entered before the client connects: a disruptive section can hold it off for seconds,
-    // and a server that waits for it mid-exchange leaves the client past its read timeout.
     let _counted = crate::runtime::testing::counted_section();
     let (allocations, ()) = run(
         |addr| {
@@ -1359,8 +1320,6 @@ fn echoed_requests_allocate_nothing_after_warm_up() {
     assert_eq!(allocations, 0, "allocations for {MEASURED} echoed requests");
 }
 
-/// Serves one TLS connection with a fixed HTTP/1.1 response to whatever request head arrives;
-/// returns the negotiated protocol.
 fn serve_http(addr_tx: std::sync::mpsc::Sender<SocketAddr>) -> std::thread::JoinHandle<Proto> {
     let config = server(&store());
     std::thread::spawn(move || {

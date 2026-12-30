@@ -1,21 +1,13 @@
-//! Request heads of HTTP/2 and HTTP/3. Both carry a request as pseudo-header fields followed
-//! by fields with lowercase names (RFC 9113 section 8, RFC 9114 section 4), so one builder
-//! judges the fields of either as they are decoded and writes them into a [`RequestHead`].
-
 use crate::msg::{Known, RequestHead, Status, Version, is_authority};
 
-/// The protocol a head arrived over. The two differ in what a field section may decode to,
-/// and in what they make of a few faults.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wire {
     H2,
     H3,
 }
 
-/// What a listener and its protocol let a request head hold.
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
-    /// Fields, the pseudo-header fields aside.
     pub fields: u32,
     /// Names and values plus 32 bytes per field (RFC 9113 section 6.5.2, RFC 9114 section
     /// 4.2.2).
@@ -53,7 +45,6 @@ static NAME_BYTE: [bool; 256] = {
     table
 };
 
-/// Whether `name` is a field name a request may carry: a token without uppercase letters.
 pub(super) fn token(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().all(|&b| NAME_BYTE[usize::from(b)])
 }
@@ -71,9 +62,6 @@ pub(super) fn clean(wire: Wire, value: &[u8]) -> bool {
         })
 }
 
-/// What [`HeadBuilder`] makes of an HTTP/2 field from its bytes alone: whether the name is a
-/// lowercase token, its tag, and whether the value is one HTTP/2 allows. An HPACK table entry
-/// keeps it, so a field sent by index is not judged again on every request that names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Judged {
     tag: Known,
@@ -110,7 +98,6 @@ impl Judged {
     }
 }
 
-/// [`connection_specific`] for a field by its tag.
 fn connection_specific_tag(tag: Known, value: &[u8]) -> bool {
     match tag {
         Known::Connection
@@ -135,12 +122,11 @@ pub(super) fn connection_specific(name: &[u8], value: &[u8]) -> bool {
     }
 }
 
-/// What a request's field section amounts to.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// A request for the pipeline, with its declared content-length.
-    Run { length: Option<u64> },
-    /// A request answered with this status without being routed.
+    Run {
+        length: Option<u64>,
+    },
     Respond(Status),
     /// Malformed (RFC 9113 8.1.1, RFC 9114 4.1.2): a stream error.
     Malformed,
@@ -153,10 +139,8 @@ enum Fate {
     Malformed,
 }
 
-/// Builds a request head from the fields of a section, in the order they are decoded.
 pub(super) struct HeadBuilder<'a> {
     request: &'a mut RequestHead,
-    /// Pseudo-header values and the first Host, until the block ends.
     stage: &'a mut Vec<u8>,
     /// Cookie fields joined with `; ` into one, as HTTP/1.1 carries them (RFC 9113 8.2.3).
     cookies: &'a mut Vec<u8>,
@@ -165,7 +149,6 @@ pub(super) struct HeadBuilder<'a> {
     authority: Option<(usize, usize)>,
     host: Option<(usize, usize)>,
     scheme: bool,
-    /// The request line is set: every pseudo-header has been seen.
     line: bool,
     regular: bool,
     count: u32,
@@ -177,7 +160,6 @@ pub(super) struct HeadBuilder<'a> {
 }
 
 impl<'a> HeadBuilder<'a> {
-    /// A builder that fills `request`. `stage` and `cookies` are scratch space, cleared here.
     pub fn new(
         request: &'a mut RequestHead,
         stage: &'a mut Vec<u8>,
@@ -229,12 +211,10 @@ impl<'a> HeadBuilder<'a> {
         }
     }
 
-    /// Takes the next field of the section.
     pub fn field(&mut self, name: &[u8], value: &[u8]) {
         self.take(name, value, None);
     }
 
-    /// Takes the next field of an HTTP/2 section, with what [`Judged::of`] made of it.
     pub fn judged_field(&mut self, name: &[u8], value: &[u8], judged: Judged) {
         debug_assert!(self.wire == Wire::H2, "judged as HTTP/2 allows");
         self.take(name, value, Some(judged));
@@ -266,7 +246,6 @@ impl<'a> HeadBuilder<'a> {
             self.fate = Fate::Malformed;
             return;
         }
-        // The name is a lowercase token, so its tag is the one the head would give it.
         let tag = judged.map_or_else(|| Known::from_lowercase(name), |j| j.tag);
         if connection_specific_tag(tag, value) {
             self.fate = Fate::Malformed;
@@ -307,7 +286,6 @@ impl<'a> HeadBuilder<'a> {
             self.set_line();
         }
         if self.fate == Fate::Accept {
-            // `clean` refused CR, LF and NUL in the value.
             self.request.fields.push_lowercase(name, tag, value, true);
         }
     }
@@ -335,7 +313,6 @@ impl<'a> HeadBuilder<'a> {
         }
     }
 
-    /// Sets the request line once the pseudo-headers are complete.
     fn set_line(&mut self) {
         self.line = true;
         if self.fate != Fate::Accept {
@@ -381,8 +358,6 @@ impl<'a> HeadBuilder<'a> {
         }
     }
 
-    /// The verdict on the section, once its last field is in. A request to run has its head
-    /// in `request`.
     pub fn finish(mut self) -> Verdict {
         if !self.line {
             self.set_line();
@@ -399,9 +374,6 @@ impl<'a> HeadBuilder<'a> {
         }
     }
 
-    /// Sets the routing host: `:authority`, else Host. A request with neither, or whose Host
-    /// names another authority, is refused; without a Host field one is added, so an
-    /// HTTP/1.1 origin gets it.
     fn name_authority(&mut self) {
         if !self.cookies.is_empty() {
             self.request
@@ -452,7 +424,6 @@ mod tests {
         size: 1024,
     };
 
-    /// The verdict on a head of `fields`, and the head they filled.
     fn built(wire: Wire, fields: &[(&str, &str)]) -> (Verdict, RequestHead) {
         let mut request = RequestHead::new();
         let (mut stage, mut cookies) = (Vec::new(), Vec::new());
@@ -471,7 +442,6 @@ mod tests {
     const BAD_REQUEST: Verdict = Verdict::Respond(Status::BAD_REQUEST);
     const TOO_LARGE: Verdict = Verdict::Respond(Status::HEADER_FIELDS_TOO_LARGE);
 
-    /// A GET of `/` over https, with `rest` after its pseudo-header fields.
     fn get<'a>(authority: Option<&'a str>, rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
         let mut fields = vec![(":method", "GET"), (":scheme", "https"), (":path", "/")];
         fields.extend(authority.map(|authority| (":authority", authority)));
@@ -547,8 +517,6 @@ mod tests {
             assert_eq!(verdict(Wire::H2, fields), BAD_REQUEST, "{why}");
             assert_eq!(verdict(Wire::H3, fields), Verdict::Malformed, "{why}");
         }
-        // An empty :authority counts as none on HTTP/2 and is forbidden on HTTP/3, as is an
-        // empty Host.
         let empty = get(Some(""), &[("host", "a.example")]);
         assert_eq!(verdict(Wire::H2, &empty), RUN);
         assert_eq!(verdict(Wire::H3, &empty), Verdict::Malformed);
@@ -558,8 +526,6 @@ mod tests {
         assert_eq!(verdict(Wire::H3, &empty_host), Verdict::Malformed);
     }
 
-    /// What neither protocol routes: an authority that names more than a host and a port, whose
-    /// site would be picked by a part of it, and a path that climbs out of the root.
     #[test]
     fn an_authority_or_a_path_that_cannot_be_routed_is_answered_400() {
         for wire in [Wire::H2, Wire::H3] {
@@ -697,7 +663,6 @@ mod tests {
             for (fields, why) in cases {
                 assert_eq!(verdict(wire, fields), Verdict::Malformed, "{why}");
             }
-            // No tunnel is offered.
             let connect = [(":method", "CONNECT"), authority];
             assert_eq!(
                 verdict(wire, &connect),
@@ -743,8 +708,6 @@ mod tests {
         }
     }
 
-    /// A head of more fields or more bytes than its limits is answered 431, and nothing
-    /// past the limit is stored.
     #[test]
     fn a_head_past_its_limits_is_answered_431() {
         for wire in [Wire::H2, Wire::H3] {
@@ -755,8 +718,6 @@ mod tests {
             assert_eq!(refused, TOO_LARGE);
             assert!(head.fields.live().count() <= LIMITS.fields as usize);
 
-            // The pseudo-header fields count 7 + 3, 7 + 5, 5 + 1 and 10 + 9, each with 32
-            // more; the last field brings the head to the limit, or one byte past it.
             let fixed = (10 + 12 + 6 + 19) + 4 * 32;
             let fits = "v".repeat(LIMITS.size - fixed - "x-long".len() - 32);
             let fields = get(Some("a.example"), &[("x-long", &fits)]);

@@ -1,24 +1,9 @@
-//! The stored form of a response's head: what a lookup compares, then what an answer starts from.
-//!
-//! ```text
-//! status: u16 | vary: u32 | fields: u32 | vary bytes | (name: u32, value: u32) x fields | lines | asked
-//! ```
-//!
-//! Numbers are lengths or counts, little-endian. The vary bytes are [`Vary::write`]'s. The
-//! lines are those of [`Fields`], `name: value\r\n` each, so decoding is one copy and a table.
-//! What follows them is for a purge alone: the URL that the client which stored the response asked
-//! for, without its scheme, or nothing where the key has the same.
-
 use super::policy::{Vary, is_stored};
 use crate::msg::{Fields, Known, ResponseHead, Status};
 
 const HEADER: usize = 10;
-/// Read by `storable` when a 304 comes, and not for clients: the origin says with it how long
-/// this cache may keep the response.
 const EXPIRES: &[u8] = b"x-accel-expires";
 
-/// Appends the record of `head`, the response to a request with the fields `request`. Left out
-/// are the fields that are not stored, and Age and Content-Length, which each answer gets anew.
 pub(crate) fn encode(
     head: &ResponseHead,
     vary: &Vary,
@@ -56,7 +41,6 @@ pub(crate) fn encode(
     out[start + 6..start + HEADER].copy_from_slice(&count.to_le_bytes());
 }
 
-/// Whether the response answers a request with these fields, as far as its Vary tells.
 pub(crate) fn answers(record: &[u8], request: &Fields) -> bool {
     parts(record).is_some_and(|parts| Vary::matches(parts.vary, request))
 }
@@ -65,7 +49,6 @@ pub(crate) fn status(record: &[u8]) -> Option<Status> {
     Status::new(u16::from_le_bytes(*record.first_chunk()?))
 }
 
-/// The URL that the client asked for, where it is not the one in the key.
 pub(crate) fn asked(record: &[u8]) -> &[u8] {
     let asked = parts(record).and_then(|parts| {
         let lines = lengths(parts.table).map(|(name, value)| name as usize + value as usize + 4);
@@ -74,33 +57,26 @@ pub(crate) fn asked(record: &[u8]) -> &[u8] {
     asked.unwrap_or_default()
 }
 
-/// The vary bytes, if [`decode`] can read all of the record. What is stored of no request alone has
-/// an empty one.
 pub(crate) fn variant(record: &[u8]) -> Option<&[u8]> {
     if record.is_empty() {
         return Some(record);
     }
     status(record)?;
     let parts = parts(record)?;
-    // Two bytes behind each name and each value.
     let of = |(name, value): (u32, u32)| u64::from(name) + u64::from(value) + 4;
     let lines: u64 = lengths(parts.table).map(of).sum();
     (lines <= parts.lines.len() as u64).then_some(parts.vary)
 }
 
-/// Writes the stored head into `head`, an empty one.
 pub(crate) fn decode(record: &[u8], head: &mut ResponseHead) {
     let Some((parts, status)) = parts(record).zip(status(record)) else {
         debug_assert!(false, "a record is what `encode` wrote");
         return;
     };
     head.status = status;
-    // What `asked` returns is copied along, and no field names it: to find where the lines end would
-    // cost each hit another pass over the table.
     head.fields.append_lines(parts.lines, lengths(parts.table));
 }
 
-/// The lengths of the names and the values.
 fn lengths(table: &[u8]) -> impl Iterator<Item = (u32, u32)> {
     let (table, _) = table.as_chunks::<8>();
     table.iter().map(|&[a, b, c, d, e, f, g, h]| {
@@ -109,7 +85,6 @@ fn lengths(table: &[u8]) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
-/// Removes what only this cache reads from a response on its way to a client.
 pub(crate) fn strip(fields: &mut Fields) {
     let Fields { buf, table, .. } = fields;
     for field in table.iter_mut().filter(|f| f.tag == Known::Other) {
@@ -120,7 +95,6 @@ pub(crate) fn strip(fields: &mut Fields) {
 struct Parts<'a> {
     vary: &'a [u8],
     table: &'a [u8],
-    /// And what follows them.
     lines: &'a [u8],
 }
 

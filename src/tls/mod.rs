@@ -1,18 +1,3 @@
-//! TLS: certificates by SNI, the per-core server configs, stateless resumption,
-//! and the upstream client config.
-//!
-//! Certificates come from files (NixOS ACME: `/var/lib/acme/<cert>/{fullchain,key}.pem`).
-//! [`load`] never fails as a whole. A missing, unreadable, unparsable or mismatched pair is a
-//! [`CertProblem`], and each of its names keeps the previous generation's certificate from
-//! files if it had one, else is answered with an in-memory self-signed certificate for that
-//! name. Every other site is unaffected. A later reload that finds the files picks them up.
-//! So the proxy starts before `acme-<cert>.service` has run, and the first issuance window
-//! keeps serving: Cloudflare's "Full" (not strict) mode accepts the self-signed answer.
-//!
-//! Rotation is reload: the NixOS ACME module calls `systemctl reload upstreamer` (via
-//! `reloadServices`) after lego writes new files; reload re-reads every pair. No inotify: one
-//! trigger, idempotent.
-
 mod groups;
 mod hkdf;
 mod random;
@@ -42,19 +27,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// SNI name -> certificate. Immutable once built; replaced whole at reload. Every name of
-/// every source has a slot: from files, or self-signed while no usable pair was ever loaded.
 #[derive(Debug, Default)]
 pub(crate) struct CertStore {
     exact: HashMap<Box<str>, Slot>,
-    /// `*.example.com` stored as `example.com`; matched one label deep.
     wildcard: HashMap<Box<str>, Slot>,
-    /// The answers of in-process ACME validations (TLS-ALPN-01, RFC 8737); `None` without
-    /// in-process ACME.
     pub acme: Option<Arc<crate::acme::Challenges>>,
 }
 
-/// One name's certificate.
 #[derive(Debug, Clone)]
 pub(crate) struct Slot {
     pub key: Arc<CertifiedKey>,
@@ -63,15 +42,11 @@ pub(crate) struct Slot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
-    /// Read from the source's PEM files, in this generation or an earlier one.
     Files,
-    /// Generated in memory for this one name (SAN = the name) because no usable pair for it
-    /// was ever loaded. Reused across reloads until the files appear.
     SelfSigned,
 }
 
 impl CertStore {
-    /// Exact name first, then the one-label wildcard (`a.example.com` -> `*.example.com`).
     /// `name` is the SNI value, which rustls has already lowercased.
     pub fn get(&self, name: &str) -> Option<&Slot> {
         let name = name.strip_suffix('.').unwrap_or(name);
@@ -82,8 +57,6 @@ impl CertStore {
         self.wildcard.get(parent)
     }
 
-    /// The slot configured for `name` exactly as written in a source (`*.x` is the wildcard
-    /// slot for `x`), without SNI matching.
     fn configured(&self, name: &ConfiguredName) -> Option<&Slot> {
         match name {
             ConfiguredName::Exact(n) => self.exact.get(n),
@@ -103,11 +76,9 @@ impl CertStore {
     }
 }
 
-/// A source name normalised for the store: lowercase, no trailing dot, wildcard split off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfiguredName {
     Exact(Box<str>),
-    /// `*.example.com`, holding `example.com`.
     Wildcard(Box<str>),
 }
 
@@ -131,24 +102,14 @@ impl fmt::Display for ConfiguredName {
     }
 }
 
-/// A source whose pair could not be used at this load.
 #[derive(Debug)]
 pub(crate) struct CertProblem {
-    /// Index into the plan's `certs`.
     pub source: usize,
     pub message: String,
-    /// Names still served the previous generation's certificate from files.
     pub kept_previous: Vec<Box<str>>,
-    /// Names served a self-signed certificate until a reload loads the pair.
     pub self_signed: Vec<Box<str>>,
 }
 
-/// Loads every pair. Blocking file IO; runs on the control thread. For each source:
-/// - the pair parses, its key matches the leaf, the chain is non-empty: every name gets it;
-/// - otherwise, a [`CertProblem`], and per name: the previous slot if its origin is
-///   [`Origin::Files`]; else the previous self-signed slot; else a new [`self_signed`] one.
-///
-/// A name listed by more than one source is served by the first source that lists it.
 pub(crate) fn load(
     sources: &[CertSource],
     previous: Option<&CertStore>,
@@ -247,8 +208,6 @@ impl fmt::Display for SelfSignedError {
     }
 }
 
-/// An ECDSA P-256 certificate for exactly `name` (a DNS name or `*.suffix`), valid from now for
-/// a year, signed by its own key. Never written to disk.
 pub(crate) fn self_signed(name: &str) -> Result<Arc<CertifiedKey>, SelfSignedError> {
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(SelfSignedError::Generate)?;
@@ -274,7 +233,6 @@ pub(crate) fn self_signed(name: &str) -> Result<Arc<CertifiedKey>, SelfSignedErr
     )))
 }
 
-/// Today's UTC date as (year, month, day), from the days-to-civil algorithm.
 fn civil_today() -> (i32, u8, u8) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -291,11 +249,9 @@ fn civil_today() -> (i32, u8, u8) {
     (year as i32, month as u8, day as u8)
 }
 
-/// SNI resolution against the store captured in this core's server config.
 #[derive(Debug)]
 pub(crate) struct Resolver {
     pub store: Arc<CertStore>,
-    /// Whether the config offers `acme-tls/1`: TCP with in-process ACME.
     acme_tls: bool,
 }
 
@@ -326,7 +282,6 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-/// Why [`Resolver`] gave a handshake no certificate, which names the alert that refuses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     /// No server_name, or an IP address in it, which rustls reads as none: every certificate
@@ -349,8 +304,6 @@ impl Refusal {
     }
 }
 
-/// Whether a server offering h2, http/1.1 and acme-tls/1, in that order, negotiates
-/// acme-tls/1 with `hello`: the client offers it and neither of the other two.
 fn negotiates_acme_tls(hello: &ClientHello<'_>) -> bool {
     let Some(offered) = hello.alpn() else {
         return false;
@@ -376,7 +329,6 @@ thread_local! {
 const TICKET_KEY_ID_LEN: usize = 4;
 const TICKET_TAG_LEN: usize = 16;
 
-/// One AES-256-GCM ticket key with its id; tickets carry the id so the right key decrypts.
 pub(crate) struct TicketKey {
     pub id: [u8; TICKET_KEY_ID_LEN],
     secret: [u8; 32],
@@ -392,7 +344,6 @@ impl TicketKey {
         TicketKey::new(id, secret)
     }
 
-    /// The key with this id and secret: one a process handing over to this one exported.
     pub fn new(id: [u8; TICKET_KEY_ID_LEN], secret: [u8; 32]) -> TicketKey {
         let key = UnboundKey::new(&AES_256_GCM, &secret).expect("32-byte AES-256-GCM key");
         TicketKey {
@@ -402,7 +353,6 @@ impl TicketKey {
         }
     }
 
-    /// The secret, for the process this one hands over to.
     pub fn secret(&self) -> &[u8; 32] {
         &self.secret
     }
@@ -416,13 +366,6 @@ impl fmt::Debug for TicketKey {
     }
 }
 
-/// Session ticket keys: generated in memory at start, rotated every 12h by the control thread
-/// (current + previous kept for decryption), published inside the snapshot. Every core holds
-/// the same keys, so a ticket issued on one core resumes on another, and no lock is taken per
-/// handshake (unlike rustls' rotating ticketer).
-///
-/// Ticket layout: key id (4) | nonce (12) | AES-256-GCM ciphertext | tag (16), the key id as
-/// additional data.
 #[derive(Debug)]
 pub(crate) struct TicketKeys {
     pub current: TicketKey,
@@ -431,7 +374,6 @@ pub(crate) struct TicketKeys {
 }
 
 impl TicketKeys {
-    /// Fresh random keys (aws-lc-rs RNG), no previous key.
     pub fn generate(lifetime_secs: u32) -> TicketKeys {
         TicketKeys {
             current: TicketKey::generate(&SystemRandom::new()),
@@ -440,7 +382,6 @@ impl TicketKeys {
         }
     }
 
-    /// The next rotation: a fresh current key, this one's current kept as previous.
     pub fn rotated(&self) -> TicketKeys {
         let current = TicketKey::generate(&SystemRandom::new());
         let previous = TicketKey::new(self.current.id, self.current.secret);
@@ -502,9 +443,6 @@ impl ProducesTickets for TicketKeys {
     }
 }
 
-/// Builds one core's server config: TLS 1.3 + 1.2, aws-lc-rs provider, ALPN [h2, http/1.1],
-/// our resolver and tickets, one TLS 1.3 ticket per handshake, `max_early_data_size` 0.
-/// Built per core so no handshake bumps a refcount another core also bumps.
 pub(crate) fn server_config(
     store: Arc<CertStore>,
     tickets: Arc<TicketKeys>,
@@ -516,14 +454,11 @@ pub(crate) fn server_config(
         None => &[b"h2", b"http/1.1"],
     };
     let mut config = base_server_config(store, tickets, versions, alpn);
-    // The record layer takes the traffic keys over from rustls after the handshake,
-    // and the TLS 1.3 traffic secrets as rustls derives them.
     config.enable_secret_extraction = true;
     config.key_log = Arc::new(schedule::Capture);
     Arc::new(config)
 }
 
-/// The QUIC side of the same: ALPN [h3], TLS 1.3 only, same resolver and tickets.
 pub(crate) fn quic_server_config(
     store: Arc<CertStore>,
     tickets: Arc<TicketKeys>,
@@ -536,11 +471,6 @@ pub(crate) fn quic_server_config(
     ))
 }
 
-/// The server's cipher-suite order, applied over the client's: AES-128-GCM, ChaCha20-Poly1305,
-/// AES-256-GCM per version, the order Go's crypto/tls and BoringSSL choose on hardware with AES.
-/// Clients built on rustls or OpenSSL list AES-256-GCM-SHA384 first, and its SHA-384 key
-/// schedule dominates a handshake's hashing: aws-lc runs SHA-256 on the x86 SHA extensions but
-/// SHA-512 in scalar code on CPUs without SHA-512 instructions, AMD Zen among them.
 pub(crate) const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
     use rustls::crypto::aws_lc_rs::cipher_suite::*;
     [
@@ -556,9 +486,6 @@ pub(crate) const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
     ]
 };
 
-/// [`SERVER_CIPHER_SUITES`] as the server runs them: the TLS 1.3 suites with the transcript
-/// hash of [`sha`] and the key schedule's HKDF of [`hkdf`], which keep hash states as plain
-/// data and set each secret up as an HMAC key once.
 static SERVER_SUITES: std::sync::LazyLock<[rustls::SupportedCipherSuite; 9]> =
     std::sync::LazyLock::new(|| SERVER_CIPHER_SUITES.map(with_own_hashing));
 
@@ -586,8 +513,6 @@ fn with_own_hashing(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCip
     })))
 }
 
-/// How the suite protects QUIC packets in rustls's ring provider. ring seals and opens AES-GCM
-/// faster than aws-lc on most CPUs, for the reason [`record`] gives.
 fn ring_quic(suite: rustls::CipherSuite) -> Option<&'static dyn rustls::quic::Algorithm> {
     let suites = rustls::crypto::ring::ALL_CIPHER_SUITES.iter();
     let mut tls13 = suites.filter_map(rustls::SupportedCipherSuite::tls13);
@@ -616,8 +541,6 @@ fn base_server_config(
         }));
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.ignore_client_order = true;
-    // Stateless tickets only: a server-side session cache would be per core (so it would not
-    // resume across cores) and takes a lock per handshake.
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.ticketer = tickets;
     config.send_tls13_tickets = 1;
@@ -625,9 +548,6 @@ fn base_server_config(
     config
 }
 
-/// Upstream client config: TLS 1.3/1.2, the system trust store, session cache; `verify = false`
-/// installs a verifier that accepts any certificate (`tlsSkipVerify`, for an origin with a
-/// self-signed certificate).
 pub(crate) fn client_config(verify: bool) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(CryptoProvider {
         kx_groups: groups::client(),
@@ -649,8 +569,6 @@ pub(crate) fn client_config(verify: bool) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-/// The system CA bundle: `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, then the usual Linux and macOS
-/// paths. Missing or unparsable bundles leave the store empty, so verification fails closed.
 fn system_roots() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     let env = ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE"]
@@ -670,8 +588,6 @@ fn system_roots() -> rustls::RootCertStore {
     roots
 }
 
-/// Accepts any server certificate, but still checks that the handshake was signed by the key in
-/// the presented certificate.
 #[derive(Debug)]
 struct AcceptAnyCert {
     provider: Arc<CryptoProvider>,
@@ -743,9 +659,6 @@ impl From<std::io::Error> for TlsError {
     }
 }
 
-/// Server handshake on an accepted socket. Returns a userspace `Transport::Tls` and the
-/// protocol ALPN chose (h2, else HTTP/1.1). A client that has not finished within `timeout` is dropped, which
-/// closes its socket.
 pub(crate) async fn accept_within(
     mut sock: Socket,
     config: Arc<rustls::ServerConfig>,
@@ -753,7 +666,6 @@ pub(crate) async fn accept_within(
 ) -> Result<(Transport, Proto), TlsError> {
     let conn = UnbufferedServerConnection::new(config)?;
     let handshake = async {
-        // The first wait takes the buffers from their pool.
         let mut rx = BytesMut::new();
         let mut tx = BytesMut::new();
         match handshake(&mut sock, conn, &mut rx, &mut tx).await {
@@ -776,11 +688,6 @@ pub(crate) async fn accept_within(
     ))
 }
 
-/// Drives rustls's unbuffered server through the handshake. On a handshake error the alert
-/// rustls produced is sent before returning. Records rustls produces once a TLS 1.3 handshake
-/// is complete (its NewSessionTicket) stay in `tx`: the client does not wait for them, so they
-/// leave in front of the first response instead of in a write and a segment of their own.
-/// Returns with the connection the TLS 1.3 traffic secrets rustls derived for it.
 async fn handshake(
     sock: &mut Socket,
     mut conn: UnbufferedServerConnection,
@@ -797,7 +704,6 @@ async fn handshake(
     loop {
         REFUSED.set(None);
         let status = conn.process_tls_records(&mut rx[..fed]);
-        // Before the next await: the slot is the thread's, and so every handshake's on it.
         if let Some(secrets) = schedule::take() {
             traffic = Some(secrets);
         }
@@ -861,8 +767,6 @@ async fn handshake(
     }
 }
 
-/// Waits until the client has sent something, without the buffers that are empty: a client
-/// answers after a round trip, or never, and one that is served late waits as long as it is.
 async fn wait(sock: &Socket, rx: &mut BytesMut, tx: &mut BytesMut) -> io::Result<()> {
     let (rx_empty, tx_empty) = (rx.is_empty(), tx.is_empty());
     if rx_empty {
@@ -924,8 +828,6 @@ fn encode(
     }
 }
 
-/// Encodes what rustls queued after a failed handshake (its alert) and writes it once, without
-/// waiting for the socket.
 fn send_alert(sock: &Socket, conn: &mut UnbufferedServerConnection, tx: &mut BytesMut) {
     while let Ok(ConnectionState::EncodeTlsData(mut data)) = conn.process_tls_records(&mut []).state
     {
@@ -964,8 +866,6 @@ mod tests {
         std::fs::read_to_string(dir.join(file)).unwrap()
     }
 
-    /// A PEM pair from `tests/fixtures/tls`: EC keys in SEC1 form, `kept.crt` a leaf plus its
-    /// issuer, like the `fullchain.pem` and `key.pem` that NixOS ACME writes.
     fn fixture(stem: &str) -> Pair {
         let cert_pem = fixture_text(&format!("{stem}.crt"));
         let der = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
@@ -1020,8 +920,6 @@ mod tests {
         Arc::new(config)
     }
 
-    /// Moves records between the two ends until neither has anything to send. Returns each
-    /// side's first error.
     fn pump(
         client: &mut ClientConnection,
         server: &mut ServerConnection,
@@ -1079,8 +977,6 @@ mod tests {
         }
     }
 
-    /// A client without a post-quantum group gets the first of its groups the server has, with
-    /// the key share it sent for it and no second ClientHello.
     #[test]
     fn the_clients_first_group_is_taken_without_a_retry() {
         use rustls::crypto::aws_lc_rs::kx_group::*;
@@ -1358,8 +1254,6 @@ mod tests {
         );
     }
 
-    /// A packet sealed by either provider's QUIC keys opens with the other's, and both know the
-    /// same limits.
     #[test]
     fn quic_packets_are_the_same_from_ring_and_aws_lc() {
         use rustls::Side;

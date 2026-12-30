@@ -1,24 +1,3 @@
-//! The way of a request through the cache.
-//!
-//! [`lookup`] answers from a fresh stored response, without a wait and without an allocation.
-//! Every other request goes to [`fetch`], whose future is boxed, so a request that needs no
-//! origin carries none of its state. There a request
-//!
-//! - is served a stale response that may be used while one request revalidates it, and starts
-//!   that request in the background if none runs;
-//! - leads: it asks the origin for a response to store, or whether the stale one still holds;
-//! - follows: it waits for the response of the one that leads, then looks again;
-//! - or goes alone: it is forwarded as it came, and its answer is not stored.
-//!
-//! A leader asks for the whole response, whatever its client asked: the client's conditions are
-//! taken out of the request and evaluated against what comes back.
-//!
-//! A step with a `slice` asks for that much of a file at a time instead, and serves what it has of
-//! it with the rest from the origin ([`super::slices`]).
-//!
-//! Requests the cache does not handle are forwarded as by a plain proxy step. One with an
-//! unsafe method that succeeds removes what is stored for its URL (RFC 9111 §4.4).
-
 use super::compressed::Original;
 use super::copy::{Copy, Filling};
 use super::policy::{
@@ -53,33 +32,24 @@ use tokio::time::Instant;
 
 pub(super) type Object = store::Object<Freshness>;
 
-/// How long a request waits for the responses of others, all together.
 pub(super) const FOLLOW: Duration = Duration::from_secs(5);
-/// How long a request that no client waits for may take, its body included.
 const BACKGROUND: Duration = Duration::from_secs(60);
-/// The most of them at a time on a core.
 const BACKGROUND_TASKS: usize = 64;
-/// How long, in seconds, a file that was stored is expected to stay as it is.
 const SOON: i64 = 120;
 
-/// What [`lookup`] could not answer.
 pub(crate) enum Missed {
     NotHandled(Forwarded),
-    /// The stored response that answers but is not fresh, if there is one.
     Handled(Query, Option<Rc<Object>>),
 }
 
-/// What a request is looked up by.
 #[derive(Clone, Copy)]
 pub(crate) struct Query {
     asked: Asked,
     uri: u64,
     key: ASpan,
-    /// Where the URL starts in the key.
     url: usize,
 }
 
-/// Answers the request from a fresh stored response, or says what else to do with it.
 pub(crate) fn lookup(
     core: &Core,
     snap: &CoreSnapshot,
@@ -111,7 +81,6 @@ pub(crate) fn lookup(
     }
 }
 
-/// Answers a request that [`lookup`] did not.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch(
     core: &Core,
@@ -131,7 +100,6 @@ pub(crate) async fn fetch(
         log,
     };
     let step = Step::new(core, snap, plan);
-    // What a request whose origin fails is counted as.
     ex.cache = step.as_ref().map(|_| match missed {
         Missed::NotHandled(_) => CacheResult::Bypass,
         Missed::Handled(..) => CacheResult::Miss,
@@ -157,7 +125,6 @@ pub(crate) async fn fetch(
             }
             asked?;
             if resp.upgrade.is_some() {
-                // The cache has no part in a tunnel.
                 ex.cache = None;
             } else if let Some(step) = step {
                 let status = CacheStatus::Forwarded {
@@ -182,19 +149,13 @@ fn is_safe(ex: &Exchange) -> bool {
     )
 }
 
-/// A request whose method is not known to be safe, while the origin has it. Dropped before the
-/// answer is known, as when its client leaves or the process has to exit, it may have changed what
-/// is stored for its URL.
 struct Change<'a> {
     core: &'a Core,
     snap: &'a CoreSnapshot,
-    /// `None` once it is known that nothing has changed.
     url: Option<Box<[u8]>>,
 }
 
 impl Change<'_> {
-    /// It has changed something if it was answered with a success or a redirect, or if an origin
-    /// that got it, in this attempt or one before, never said or was not waited for.
     fn settle(mut self, ex: &Exchange, asked: &Result<(), ProxyError>, resp: &Response) {
         let may_have = match asked {
             Ok(()) => matches!(resp.head.status.code(), 200..=399),
@@ -209,7 +170,6 @@ impl Change<'_> {
 impl Drop for Change<'_> {
     fn drop(&mut self) {
         let Some(url) = &self.url else { return };
-        // A reload may have made another store since the request began.
         let current = self.core.snapshot();
         for cache in [&self.snap.cache, &current.cache].into_iter().flatten() {
             cache.shared.store.changed(url);
@@ -217,9 +177,6 @@ impl Drop for Change<'_> {
     }
 }
 
-// ---- Keys ----
-
-/// The Host the step sends: what its header ops make of it, else the client's own bytes.
 fn sent_host(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     let op = proxy.headers.iter().find(|op| op.name.tag == Known::Host);
     match op.map(|op| &op.value) {
@@ -232,8 +189,6 @@ fn sent_host(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     }
 }
 
-/// Writes what `before` writes and then the URL as the origin gets it, which [`store::Store::hash`] takes.
-/// Returns where both are, and where the URL is.
 fn write_uri(
     ex: &mut Exchange,
     host: ASpan,
@@ -252,15 +207,11 @@ fn write_uri(
     (whole, uri)
 }
 
-/// The request's URL as the step sends it: every variant stored for it is under its hash,
-/// whichever step stored it.
 fn url(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     let host = sent_host(proxy, ex);
     write_uri(ex, host, |_, _| {}).1
 }
 
-/// The URL the client asked for, without its scheme, for [`record::encode`]: empty where that is the
-/// URL in the key.
 fn asked_url(ex: &Exchange, query: Query) -> Vec<u8> {
     let mut asked = Vec::new();
     ex.req.write_authority(&mut asked);
@@ -276,9 +227,6 @@ fn asked_url(ex: &Exchange, query: Query) -> Vec<u8> {
     asked
 }
 
-// ---- The origin ----
-
-/// Where a request is forwarded to.
 #[derive(Clone, Copy)]
 struct Origin<'a> {
     core: &'a Core,
@@ -316,9 +264,6 @@ fn failed(asked: &Result<(), ProxyError>, resp: &Response) -> bool {
     }
 }
 
-// ---- A cached step ----
-
-/// A cached step at work on one core.
 #[derive(Clone, Copy)]
 struct Step<'a> {
     core: &'a Core,
@@ -329,7 +274,6 @@ struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
-    /// `None` for a step that only invalidates, and when there is no store.
     fn new(core: &'a Core, snap: &'a CoreSnapshot, plan: &'a Arc<CachedProxy>) -> Option<Step<'a>> {
         Some(Step {
             core,
@@ -344,11 +288,6 @@ impl<'a> Step<'a> {
         self.core.clock.unix.get()
     }
 
-    /// The key: everything the response may depend on beside what its Vary names. It is made of
-    /// the step (by value), the scheme and the host the client used, which the origin is told
-    /// of, the fields the client sent that origins read a URL from, the fields and expansions the
-    /// config adds, and the URL. The step fixes how many expansions there are, and all but the
-    /// last part have their length before them.
     fn query(&self, ex: &mut Exchange, asked: Asked) -> Query {
         let rules = self.rules;
         let ops = &self.plan.proxy.headers;
@@ -382,9 +321,6 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The latest stored response that answers the request, fresh or not. A small body has been
-    /// read, so whatever the response is used for, and however long after, cannot fail; one that
-    /// cannot be read is not there for the next lookup.
     fn find(&self, ex: &Exchange, query: Query) -> Option<Rc<Object>> {
         let matches = answers(ex, query.asked);
         let key = ex.arena.get(query.key);
@@ -419,7 +355,6 @@ impl<'a> Step<'a> {
             if let Some(object) = &found {
                 let ttl = object.meta().ttl(now);
                 match object.meta().state(now) {
-                    // Stored since the first lookup, by the request this one waited for.
                     State::Fresh => {
                         let status = match asking.collapsed {
                             Some(_) => asking.status(None, Some(ttl), false),
@@ -447,8 +382,6 @@ impl<'a> Step<'a> {
                     _ => {}
                 }
             }
-            // Of requests that each need an answer of the origin, one waiting for the other would
-            // have them answered one by one.
             let each = found.as_ref().is_some_and(|o| o.meta().never_fresh());
             match self.role(ex, query, found.as_deref(), !each) {
                 Role::Lead(guard) => {
@@ -456,7 +389,6 @@ impl<'a> Step<'a> {
                         .lead(origin, ex, body, interim, resp, asking, guard, found)
                         .await;
                 }
-                // Its head may forbid what is asked here, and says so too late.
                 Role::Follow(fill) if query.asked.authorization && !fill.head_known() => break,
                 Role::Follow(fill) => {
                     let ended = fill.wait(deadline, shares(ex, query.asked, now)).await;
@@ -482,7 +414,6 @@ impl<'a> Step<'a> {
             .await
     }
 
-    /// Why the request goes to the origin, for `Cache-Status`, the one reader.
     fn why(&self, ex: &Exchange, query: Query, found: bool) -> Forwarded {
         let any = || {
             let key = ex.arena.get(query.key);
@@ -496,8 +427,6 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// What to do about a key that nothing fresh answers. Without `join`, the request does not
-    /// wait for another's response but validates `stale` for itself.
     fn role(
         &self,
         ex: &Exchange,
@@ -513,8 +442,6 @@ impl<'a> Step<'a> {
             .any(|&tag| fields.get(tag).is_some());
         let alone = !query.asked.store
             || AcceptEncoding::of(fields).is_some_and(|ae| !ae.stands_for_the_original())
-            // Asked for the whole response, the origin would send one that is not stored to a
-            // client that needs none, or a part.
             || (conditional || query.asked.range) && store.marked(query.uri, key);
         if alone {
             return Role::Alone;
@@ -533,8 +460,6 @@ impl<'a> Step<'a> {
         role
     }
 
-    /// Asks the origin for a response to store. With a stale one that has a validator, asks
-    /// whether that still holds.
     #[allow(clippy::too_many_arguments)]
     async fn lead(
         self,
@@ -576,11 +501,8 @@ impl<'a> Step<'a> {
                     .alone(origin, ex, body, interim, resp, asking, stale)
                     .await;
             }
-            // The origin confirmed some other response: ask again, for a whole one.
             ex.recycle(resp.take_head());
         };
-        // The next follower asks in place of a client that left; the origin's failure is
-        // everyone's.
         if failed(&asked, resp) {
             guard.fail();
             let answered = asked.is_ok().then_some(resp.head.status);
@@ -615,7 +537,6 @@ impl<'a> Step<'a> {
                         .await;
                 }
                 None => {
-                    // A range past the end of the file is only this client's.
                     match answered == Status::RANGE_NOT_SATISFIABLE && slice.start > 0 {
                         true => guard.decline(),
                         false => guard.refuse(),
@@ -631,16 +552,12 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    /// The part of a file that the origin is asked for first: the slice that the client's own
-    /// range begins in.
     fn slice(&self, ex: &Exchange, query: Query) -> Option<Range<u64>> {
         let size = self.rules.slice?;
-        // Not where slices were tried a moment ago and could not be stored.
         let store = &self.cache.shared.store;
         if store.marked(query.uri, ex.arena.get(query.key)) {
             return None;
         }
-        // Of a file as long as any: the last bytes of this one are not known yet.
         let range = ex.req.fields.get(Known::Range);
         let start = match negotiate::range(range, None, None, u64::MAX) {
             RangeDecision::Partial(range) if range.start < u64::MAX / 2 => range.start,
@@ -650,9 +567,6 @@ impl<'a> Step<'a> {
         Some(start..start + size)
     }
 
-    /// The origin's 206 has a slice of a file, of which there are more: answers with what the client
-    /// asked for. Stores what the origin says of the file, and the slice as it is sent, if they may
-    /// be.
     #[allow(clippy::too_many_arguments)]
     fn sliced(
         &self,
@@ -681,7 +595,6 @@ impl<'a> Step<'a> {
                 if let Body::Upstream(slice) = body {
                     body = file.keep(part.range.start, slice);
                 }
-                // After the slice: whoever finds the file waits for it.
                 let mut bytes = Vec::new();
                 let asked = asked_url(ex, query);
                 resp.head.status = File::STATUS;
@@ -719,8 +632,6 @@ impl<'a> Step<'a> {
         self.label(ex, &mut resp.head, CacheResult::Miss, status);
     }
 
-    /// Where a file of `len` bytes with this head comes from, for the body of a response to this
-    /// request.
     fn more(
         &self,
         ex: &Exchange,
@@ -744,7 +655,6 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The origin's 304 holds for the stored response, whose head it updated to `head`.
     #[allow(clippy::too_many_arguments)]
     fn confirmed(
         &self,
@@ -761,7 +671,6 @@ impl<'a> Step<'a> {
         match self.storable(asking.query.asked, &head, object.body_len(), arrival) {
             Ok((freshness, vary)) => {
                 let mut bytes = Vec::new();
-                // Still the URL of the client that had it stored.
                 let asked = record::asked(object.head());
                 let status = head.status;
                 head.status = record::status(object.head()).unwrap_or(status);
@@ -786,7 +695,6 @@ impl<'a> Step<'a> {
         self.label(ex, &mut resp.head, CacheResult::Revalidated, status);
     }
 
-    /// The origin's response, which is stored if it may be.
     fn received(
         &self,
         ex: &mut Exchange,
@@ -829,7 +737,6 @@ impl<'a> Step<'a> {
                 }
             }
             Err(for_everyone) => {
-                // What is stored is out of date. An error says nothing about it.
                 if resp.head.status.code() < 500 {
                     self.outdate(&guard, stale);
                 }
@@ -844,8 +751,6 @@ impl<'a> Step<'a> {
             let worth = meta.is_some() || self.rules.slice.is_some_and(|slice| whole.end <= slice);
             let range = match len {
                 Some(_) if worth => select(ex, &mut resp.head, now, whole.end),
-                // An origin that ignored the range of the request: a part is not worth all the
-                // bytes before it, if they are not stored.
                 _ => match conditions(ex, &resp.head, now) {
                     Conditional::NotModified => {
                         not_modified(&mut resp.head);
@@ -871,8 +776,6 @@ impl<'a> Step<'a> {
         self.label(ex, &mut resp.head, CacheResult::Miss, status);
     }
 
-    /// The origin gave another response than the `stale` one that is stored, if one is, and it is
-    /// not stored in its place.
     fn outdate(&self, guard: &FillGuard<Freshness>, stale: Option<&Object>) {
         match stale {
             Some(stale) => self.cache.shared.store.remove(stale),
@@ -880,8 +783,6 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// Whether a response with a body of `len` bytes may be stored: how long it is good for and
-    /// what it varies on, or whether it is refused to everyone.
     fn storable(
         &self,
         asked: Asked,
@@ -906,7 +807,6 @@ impl<'a> Step<'a> {
         vary.map(|vary| (freshness, vary)).ok_or(true)
     }
 
-    /// Forwards the request as it came and stores nothing.
     #[allow(clippy::too_many_arguments)]
     async fn alone(
         self,
@@ -929,8 +829,6 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    /// Answers with the stale response in place of the origin's failure, if it may be used.
-    /// `answered` is the status of that failure, where the origin sent this request one.
     fn stand_in(
         &self,
         ex: &mut Exchange,
@@ -962,9 +860,6 @@ impl<'a> Step<'a> {
         true
     }
 
-    // ---- In the background ----
-
-    /// Starts a request that revalidates `stale`, unless one runs.
     fn revalidate(&self, ex: &Exchange, query: Query, stale: &Rc<Object>) {
         let (core, snap) = (self.core.shared(), self.snap.shared());
         let Some(place) = Background::enter() else {
@@ -1011,10 +906,6 @@ impl<'a> Step<'a> {
         });
     }
 
-    // ---- Answers ----
-
-    /// Answers with a stored response. False, with nothing changed, for a file whose first bytes
-    /// that the client gets are not stored.
     fn serve(
         &self,
         ex: &mut Exchange,
@@ -1035,7 +926,6 @@ impl<'a> Step<'a> {
         true
     }
 
-    /// Makes `resp` what is stored, as it is now.
     fn fill_in(&self, ex: &mut Exchange, resp: &mut Response, query: Query, object: &Rc<Object>) {
         let mut head = ex.response_head(Status::OK);
         decode(object, &mut head);
@@ -1043,8 +933,6 @@ impl<'a> Step<'a> {
         self.respond(ex, resp, query, head, object);
     }
 
-    /// Answers with `head` over the body of `object`: with what the request's conditions and
-    /// its range leave of them. The first bytes of a file are still to be opened.
     fn respond(
         &self,
         ex: &mut Exchange,
@@ -1088,8 +976,6 @@ impl<'a> Step<'a> {
         };
     }
 
-    /// Notes how the request was answered, for the log, the metrics and, where the step has it,
-    /// `Cache-Status`.
     fn label(
         &self,
         ex: &mut Exchange,
@@ -1106,12 +992,10 @@ impl<'a> Step<'a> {
     }
 }
 
-/// A request that needs the origin, and what its answer will say of the way there.
 #[derive(Clone, Copy)]
 struct Asking {
     query: Query,
     why: Forwarded,
-    /// It waited for the response of another: whether it could use it.
     collapsed: Option<bool>,
 }
 
@@ -1127,23 +1011,17 @@ impl Asking {
     }
 }
 
-/// The way to the origin of a body that asks it for more once its response has begun.
 pub(super) struct Asker {
     pub core: Rc<Core>,
     snap: Rc<CoreSnapshot>,
     plan: Arc<CachedProxy>,
-    /// A request like the client's.
     ex: Exchange,
     query: Query,
-    /// The file is not compressed.
     plain: bool,
 }
 
 impl Asker {
-    /// The origin's answer to the request for `range` of its file. An answer that says it failed is
-    /// an error.
     pub async fn ask(&self, range: &Range<u64>) -> io::Result<(Response, Arrival)> {
-        // The origins there are now, unless the config names others.
         let current = self.core.snapshot();
         let same = Arc::ptr_eq(&current.plan, &self.snap.plan);
         let origin = Origin {
@@ -1156,7 +1034,6 @@ impl Asker {
         let mut ex = self.ex.fork();
         prepare(&mut ex, None, Some(range), requested);
         if self.plain {
-            // An origin that says no Vary may have a compressed one for this client.
             let fields = &mut ex.req.fields;
             fields.set_known(Known::AcceptEncoding, b"identity");
         }
@@ -1172,21 +1049,16 @@ impl Asker {
         Ok((resp, arrival(requested, sent, received)))
     }
 
-    /// Whether a part of the file may be stored for others too, by what came with it.
     pub fn storable(&self, head: &mut ResponseHead, arrival: Arrival) -> bool {
         whole_head(head);
         let step = Step::new(&self.core, &self.snap, &self.plan);
         step.is_some_and(|step| step.storable(self.query.asked, head, 0, arrival).is_ok())
     }
 
-    /// The origin has another file than `kept`, which is not stored from here on. A file that is
-    /// another so soon may be one that the origins do not agree on, and each response would be cut:
-    /// requests for it are forwarded as they come for a while, and those for one that is not stored.
     pub fn changed(&self, kept: Option<&Kept>) {
         let key = self.ex.arena.get(self.query.key);
         let url = &key[self.query.url..];
         if let Some(kept) = kept {
-            // Before the lookups: it may be on its way to the disk, and none finds it until then.
             let store = &kept.cache.shared.store;
             store.withdraw(store.hash(url), kept.version);
         }
@@ -1202,9 +1074,7 @@ impl Asker {
                 match local.lookup(uri, key, answers(&self.ex, self.query.asked)) {
                     Some(object) if same(&object) => store.remove(&object),
                     other => {
-                        // It may be with the process that has taken over.
                         store.tell(url);
-                        // Another took its place here.
                         if other.is_some() {
                             continue;
                         }
@@ -1219,7 +1089,6 @@ impl Asker {
     }
 }
 
-/// When the answer to a request came that was sent at `sent`.
 fn arrival(requested: i64, sent: Instant, received: i64) -> Arrival {
     Arrival {
         requested,
@@ -1229,8 +1098,6 @@ fn arrival(requested: i64, sent: Instant, received: i64) -> Arrival {
     }
 }
 
-/// Writes the head of a stored response into `head`, an empty one. That of a file is what a
-/// request for all of it gets.
 fn decode(object: &Object, head: &mut ResponseHead) {
     record::decode(object.head(), head);
     if head.status == File::STATUS {
@@ -1238,7 +1105,6 @@ fn decode(object: &Object, head: &mut ResponseHead) {
     }
 }
 
-/// Makes the head of a 206 that of the 200 with the whole file.
 fn whole_head(head: &mut ResponseHead) {
     head.status = Status::OK;
     head.fields.remove_known(Known::ContentLength);
@@ -1253,8 +1119,6 @@ fn of_other_bytes(head: &mut ResponseHead) {
     remove(&mut head.fields, b"content-md5");
 }
 
-/// Has the first bytes of a file ready before the head is sent, while there can be another answer.
-/// False, and no answer left, if they cannot be had.
 async fn opened(ex: &mut Exchange, resp: &mut Response) -> bool {
     if let Body::Sliced(slices) = &mut resp.body
         && slices.open().await.is_err()
@@ -1266,7 +1130,6 @@ async fn opened(ex: &mut Exchange, resp: &mut Response) -> bool {
     true
 }
 
-/// Drops an answer.
 fn clear(core: &Core, ex: &mut Exchange, resp: &mut Response) {
     ex.recycle(resp.take_head());
     if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
@@ -1274,27 +1137,20 @@ fn clear(core: &Core, ex: &mut Exchange, resp: &mut Response) {
     }
 }
 
-/// There is one object for a key, and it answers whoever asks for it.
 pub(super) fn any(_: &[u8], _: &Freshness) -> bool {
     true
 }
 
-/// Whether a stored response answers the request: the fields its Vary names have the same
-/// values, and it may be shared with this client.
 fn answers(ex: &Exchange, asked: Asked) -> impl Fn(&[u8], &Freshness) -> bool {
     let fields = &ex.req.fields;
     move |head, meta| meta.shared_with(asked) && record::answers(head, fields)
 }
 
-/// Whether a response on its way will answer the request without another word to the origin.
 fn shares(ex: &Exchange, asked: Asked, now: i64) -> impl Fn(&[u8], &Freshness) -> bool {
     let answers = answers(ex, asked);
     move |head, meta| meta.state(now) == State::Fresh && answers(head, meta)
 }
 
-/// Makes the client's request one for a response to store: without its conditions, with the
-/// stored response's validators in their place if it has any, and with an Accept-Encoding that
-/// other clients share. With a `slice`, for that range of a file. Whether it has validators.
 fn prepare(
     ex: &mut Exchange,
     stored: Option<&ResponseHead>,
@@ -1341,9 +1197,6 @@ fn conditions(ex: &Exchange, head: &ResponseHead, date: i64) -> Conditional {
     negotiate::conditional(&ex.req.fields, &validators)
 }
 
-/// Makes the head of a stored response that of the answer to the request: what its conditions and
-/// its range leave of a body of `len` bytes. Returns which of them are sent, if any. `date` is when
-/// the response was made.
 fn select(ex: &Exchange, head: &mut ResponseHead, date: i64, len: u64) -> Option<Range<u64>> {
     // Only a 200 is subject to conditions and ranges (RFC 9110 §13.2.1, §14.2).
     let ok = head.status == Status::OK;
@@ -1386,7 +1239,6 @@ fn select(ex: &Exchange, head: &mut ResponseHead, date: i64, len: u64) -> Option
     }
 }
 
-/// Makes the head of a 200 that of a 304: without the fields that describe a body.
 fn not_modified(head: &mut ResponseHead) {
     head.status = Status::NOT_MODIFIED;
     for tag in [
@@ -1398,7 +1250,6 @@ fn not_modified(head: &mut ResponseHead) {
     }
 }
 
-/// Replaces Age.
 fn set_age(head: &mut ResponseHead, age: u32) {
     const AGE: &[u8] = b"age";
     remove(&mut head.fields, AGE);
@@ -1407,7 +1258,6 @@ fn set_age(head: &mut ResponseHead, age: u32) {
     });
 }
 
-/// Removes the fields of this name, which has no tag.
 fn remove(fields: &mut Fields, name: &[u8]) {
     for field in fields.table.iter_mut().filter(|f| f.tag == Known::Other) {
         field.live &= field.name.get(&fields.buf) != name;
@@ -1421,7 +1271,6 @@ fn content_range(head: &mut ResponseHead, value: std::fmt::Arguments<'_>) {
         });
 }
 
-/// A stored body that is sent from its file.
 fn of_file(from: Reading, range: Range<u64>) -> Body {
     Body::File(FileBody {
         source: Source::Stored(from),
@@ -1429,12 +1278,10 @@ fn of_file(from: Reading, range: Range<u64>) -> Body {
     })
 }
 
-/// All of a stored body.
 pub(super) fn whole(object: &Object) -> Body {
     part(object, 0..object.body_len() as u64)
 }
 
-/// A range of a stored body.
 pub(super) fn part(object: &Object, range: Range<u64>) -> Body {
     match object.body() {
         Stored::Bytes(bytes) if range.end - range.start == bytes.len() as u64 => pieces(bytes),
@@ -1443,8 +1290,6 @@ pub(super) fn part(object: &Object, range: Range<u64>) -> Body {
     }
 }
 
-/// A stored body in memory: one write for a small one, pieces for a large one, so that no client takes a
-/// core for as long as megabytes take to encrypt.
 pub(super) fn pieces(bytes: bytes::Bytes) -> Body {
     match bytes.len() {
         0 => Body::Empty,
@@ -1453,8 +1298,6 @@ pub(super) fn pieces(bytes: bytes::Bytes) -> Body {
     }
 }
 
-/// A place among the tasks of this core that no client waits for. There are few, since clients do
-/// not wait for one before they cause the next.
 pub(super) struct Background {
     running: &'static LocalKey<Cell<usize>>,
 }
@@ -1466,19 +1309,14 @@ thread_local! {
 }
 
 impl Background {
-    /// For a request to the origin: at most [`BACKGROUND_TASKS`] at a time.
     fn enter() -> Option<Background> {
         Background::among(&REQUESTS, BACKGROUND_TASKS)
     }
 
-    /// For the rest of a response that is being stored: as many again, so that requests for a few
-    /// bytes of many files leave stale responses their revalidation.
     fn rest() -> Option<Background> {
         Background::among(&RESTS, BACKGROUND_TASKS)
     }
 
-    /// For a compressed copy: one at a time. It waits for nothing but its turn on the core, and
-    /// with each that runs beside it the clients would wait for one turn more.
     pub fn copy() -> Option<Background> {
         Background::among(&COPIES, 1)
     }
@@ -1490,7 +1328,6 @@ impl Background {
         })
     }
 
-    /// Runs `work` as a task of this core, for at most [`BACKGROUND`].
     pub fn run(self, work: impl Future<Output = ()> + 'static) {
         tokio::task::spawn_local(async move {
             let _ = tokio::time::timeout(BACKGROUND, work).await;
@@ -1505,8 +1342,6 @@ impl Drop for Background {
     }
 }
 
-/// Ends a body that no client reads. What is being stored of it is read in the background, unless
-/// that has too much to do. `own` is what [`Body::next_kept_chunk`] read it with.
 pub(super) fn abandon(core: &Core, body: Body, own: Option<Box<Lender>>) {
     match body {
         Body::Filling(_) => {
@@ -1523,7 +1358,6 @@ pub(super) fn abandon(core: &Core, body: Body, own: Option<Box<Lender>>) {
     }
 }
 
-/// Reads a body that no client reads for as long as it is being stored.
 async fn read_to_end(core: &Core, body: Body, mut own: Option<Box<Lender>>) {
     let mut body = match body {
         Body::Sliced(slices) => slices.into_current(),

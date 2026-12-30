@@ -1,18 +1,3 @@
-//! The router: interprets a site's step program against an exchange and returns what should
-//! answer it. Synchronous and deterministic: its only inputs besides the plan and the exchange
-//! are the core's regex caches, the file catalog (existence checks for `file` and `tryFiles`,
-//! cached forever for immutable /nix/store roots) and the coarse clock (`after`).
-//!
-//! It never does network IO and never awaits, so a core-local `RefCell` borrow of the caches
-//! for its duration cannot be held across an await. A step that has to wait ends the run with
-//! [`Outcome::Auth`], and [`resume`] runs what comes after it. The router's one effect outside
-//! the exchange: a `limit` step takes a token from a table shared by every core.
-//!
-//! Allocation: none once the exchange's arena, field buffer, var and capture slots and pending
-//! op list have grown to the request's size (they are recycled with the exchange). Regex
-//! searches use the core's caches and a stack slot array. File probes go to
-//! [`Catalog::probe`].
-
 use crate::exchange::{ASpan, Exchange, PendingOp, Refused, RefusedBy};
 use crate::files::catalog::Catalog;
 use crate::limit::{Admit, Limiters};
@@ -29,48 +14,27 @@ use regex_automata::util::primitives::NonMaxUsize;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-/// Core-local state routing may consult.
 pub(crate) struct Effects<'c> {
     pub regex: &'c mut RegexCaches,
     pub catalog: &'c mut Catalog,
-    /// Unix seconds, from the core's coarse clock.
     pub now: i64,
-    /// The generation's limit tables, read only by `limit` steps.
     pub limits: &'c Limiters,
 }
 
-/// The decision, with every template already expanded into the exchange's arena. All but
-/// [`Outcome::Auth`] are terminal.
 #[derive(Debug)]
 pub(crate) enum Outcome<'p> {
     Proxy(&'p ProxyPlan),
-    /// Answered by `cache::lookup`, or by `cache::fetch` where that cannot.
     Cached(&'p Arc<CachedProxy>),
-    Files {
-        plan: &'p FilesPlan,
-        root: ASpan,
-    },
-    Respond {
-        status: Status,
-        body: ASpan,
-    },
-    Redirect {
-        status: Status,
-        location: ASpan,
-    },
+    Files { plan: &'p FilesPlan, root: ASpan },
+    Respond { status: Status, body: ASpan },
+    Redirect { status: Status, location: ASpan },
     Error(Status),
-    /// Answered by `metrics::serve`.
     Metrics,
-    /// Answered by `acme::http01`.
     AcmeChallenge,
-    /// The request may go on only once this step has let it: [`resume`] continues after it.
     Auth(&'p AuthPlan),
-    /// The response is there already. No run ends so: it is what the pipeline makes of a
-    /// request that was answered before a step could, or by an auth step.
     Answered,
 }
 
-/// Runs the site's routes. Reaching the end without a terminal step is `Error(404)`.
 pub(crate) fn run<'p>(
     plan: &'p Plan,
     site: &'p SitePlan,
@@ -83,9 +47,6 @@ pub(crate) fn run<'p>(
     }
 }
 
-/// Goes on after the step that ended a run with [`Outcome::Auth`]; `at` is its
-/// [`AuthPlan::at`]. The exchange keeps what the steps before it did, so the outcome is the one
-/// of a run that never stopped.
 pub(crate) fn resume<'p>(
     plan: &'p Plan,
     site: &'p SitePlan,
@@ -99,7 +60,6 @@ pub(crate) fn resume<'p>(
     }
 }
 
-/// Runs what comes after the step at `at`, innermost block first.
 fn resume_block<'p>(
     plan: &'p Plan,
     block: &'p Block,
@@ -117,18 +77,11 @@ fn resume_block<'p>(
         return Flow::Answer(outcome);
     }
     match block.kind {
-        // Its one step has run.
         BlockKind::First => Flow::Next,
         BlockKind::Seq => run_steps(plan, block.kind, &block.steps[index + 1..], ex, fx),
     }
 }
 
-/// Runs the first error route whose statuses include `ex.error`'s status. The main route's
-/// pending header ops are dropped, as Caddy drops its deferred header operations when a handler
-/// fails: they describe the answer the main route meant to give (a 405 must not keep the
-/// `text/html` a `*.html` step set). Its vars are kept for the error route to read. `None`
-/// when no error route matches, or the one that does reaches its end without answering: the
-/// pipeline then answers with a bare status response.
 pub(crate) fn run_error<'p>(
     plan: &'p Plan,
     site: &'p SitePlan,
@@ -188,9 +141,6 @@ fn run_steps<'p>(
     Flow::Next
 }
 
-/// [`run_steps`] for a path that origins read in several ways, on a site that lets requests
-/// through by it. A step whose `when` holds for all readings runs; [`partly`] says what comes of
-/// one whose `when` holds for some.
 #[cold]
 fn run_careful<'p>(
     plan: &'p Plan,
@@ -224,22 +174,15 @@ fn run_careful<'p>(
     Flow::Next
 }
 
-/// What to do with a step that only some readings of the path match.
 #[derive(PartialEq, Eq)]
 enum Partly {
-    /// Going on without it is safe: it lets a request out, or changes only the response.
     Skip,
-    /// Going on with it is: all it can do is to keep the request from an origin.
     Run,
-    /// The request is refused, for later steps could take one reading for the other: by what the
-    /// step writes, or by which step of a `firstOf` or a block ran.
     Refuse,
 }
 
-/// Lists every action, so that a new one has to say what it is.
 fn partly(action: &Action, kind: BlockKind) -> Partly {
     let partly = match action {
-        // The request goes no further, so no later step of a `firstOf` depends on these.
         Action::Answer(terminal, _) => {
             return match terminal {
                 Terminal::Error(_) | Terminal::Respond { .. } | Terminal::Redirect { .. } => {
@@ -276,8 +219,6 @@ fn partly(action: &Action, kind: BlockKind) -> Partly {
     }
 }
 
-/// [`eval`] for a path with several readings: whether `cond` holds for `all` of them, or for
-/// any. A matcher with several tests of the path errs on the side of the answer that is safe.
 fn holds(plan: &Plan, cond: &Cond, all: bool, ex: &mut Exchange, fx: &mut Effects<'_>) -> bool {
     let hits = |hit: &mut dyn FnMut(&[u8]) -> bool| match all {
         true => ex.req.readings().all(hit).then_some(0),
@@ -300,8 +241,6 @@ fn holds(plan: &Plan, cond: &Cond, all: bool, ex: &mut Exchange, fx: &mut Effect
     }
 }
 
-/// Evaluates a matcher. Short-circuits; the compiler orders an `All` cheapest first
-/// (path/method/constant tests before header scans, regexes and file probes).
 fn eval(plan: &Plan, cond: &Cond, ex: &mut Exchange, fx: &mut Effects<'_>) -> bool {
     match cond {
         Cond::All(conds) => conds.iter().all(|c| eval(plan, c, ex, fx)),
@@ -359,8 +298,6 @@ fn is_match(plan: &Plan, fx: &mut Effects<'_>, id: RegexId, hay: &[u8]) -> bool 
         .is_some()
 }
 
-/// Searches the arena span `hay` and, on a match, records its groups as `ex.captures`
-/// (spans into the same arena, so nothing is copied).
 fn capture(plan: &Plan, fx: &mut Effects<'_>, id: RegexId, ex: &mut Exchange, hay: ASpan) -> bool {
     let i = id.0 as usize;
     let mut slots: [Option<NonMaxUsize>; 2 * (MAX_CAPTURE as usize + 1)] = Default::default();
@@ -385,16 +322,12 @@ fn capture(plan: &Plan, fx: &mut Effects<'_>, id: RegexId, ex: &mut Exchange, ha
     true
 }
 
-/// Groups a step may read, group 0 included; the compiler rejects `{re.N}` above
-/// [`MAX_CAPTURE`].
 fn groups(plan: &Plan, id: RegexId) -> usize {
     plan.regexes[id.0 as usize]
         .captures_len()
         .min(MAX_CAPTURE as usize + 1)
 }
 
-/// Calls `f` with the field's values joined with ", " (in place for a single field, in the
-/// arena for several). `None` when the request has no such field.
 fn joined<R>(ex: &mut Exchange, name: &HeaderName, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let mut values = ex.req.fields.values(name);
     let first = values.next()?;
@@ -413,7 +346,6 @@ fn joined<R>(ex: &mut Exchange, name: &HeaderName, f: impl FnOnce(&[u8]) -> R) -
     Some(f(ex.arena.get(span)))
 }
 
-/// The first candidate that names an existing file under the root, as an arena span.
 fn probe_first(probe: &FileProbe, ex: &mut Exchange, fx: &mut Effects<'_>) -> Option<ASpan> {
     let root = probe.root.expand(ex);
     for path in probe.paths.iter() {
@@ -443,10 +375,6 @@ fn apply<'p>(
     }
 }
 
-/// The actions that do not end routing by themselves. Out of line: inlined into the step
-/// loop, their accesses to the exchange made the loop keep that many addresses live across
-/// iterations, computed and spilled in [`run_block`]'s prologue on every request, also for a
-/// route that is one terminal step.
 #[inline(never)]
 fn transform<'p>(action: &'p Action, ex: &mut Exchange, fx: &mut Effects<'_>) -> Flow<'p> {
     match action {
@@ -545,7 +473,6 @@ fn answer<'p>(terminal: &'p Terminal, ex: &mut Exchange) -> Outcome<'p> {
     }
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
@@ -558,8 +485,6 @@ pub mod harness {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// Plans to route through: one that uses every placeholder, matcher and keyed feature,
-    /// then the fleet's configs.
     const CONFIGS: [&str; 6] = [
         include_str!("../tests/fixtures/fuzz/route.json"),
         include_str!("../tests/fixtures/config/apps.json"),
@@ -569,7 +494,6 @@ pub mod harness {
         include_str!("../tests/fixtures/config/observed.json"),
     ];
 
-    /// The fragments the fleet's configs include, by store path.
     struct Fragments;
 
     impl crate::plan::compile::Sources for Fragments {
@@ -619,7 +543,6 @@ pub mod harness {
         "[::1]:4000",
     ];
 
-    /// No field value holds these (RFC 9110, section 5.5).
     fn bad(b: &u8) -> bool {
         (*b < 0x20 && *b != b'\t') || *b == 0x7f
     }
@@ -634,14 +557,6 @@ pub mod harness {
         }
     }
 
-    /// A request routed through a plan. The first byte picks the plan (low three bits), the
-    /// listener (next three) and the peer (top two). Then lines: `METHOD target` (or a
-    /// target for GET), the Host, and header fields, read by the HTTP/1.1 parser.
-    ///
-    /// Whatever the request, routing leaves a clean path, request and response header
-    /// fields without a control byte but HTAB, and a target for the upstream whose path is
-    /// the one the routes saw. The head a proxy step would send parses back whole, every byte of
-    /// it. A key hashes the same twice, and a `{header.Name}` key hashes as its expansion.
     pub fn input(data: &[u8]) {
         let Some((&options, rest)) = data.split_first() else {
             return;
@@ -665,7 +580,6 @@ pub mod harness {
             proto: Proto::H1,
             listener,
         };
-        // The request as the HTTP/1.1 parser reads it, so it holds what a client can send.
         let mut lines = rest.split(|&b| b == b'\n');
         let line = lines.next().unwrap_or_default();
         let mut head = Vec::with_capacity(rest.len() + 64);
@@ -792,8 +706,6 @@ pub mod harness {
 
 #[cfg(test)]
 mod tests {
-    //! Golden routing tables (`tests/fixtures/routing/*.json`): each case is a request and what
-    //! routing decides for it, written from the Caddy configs the fleet runs.
 
     use super::*;
     use crate::exchange::{ConnInfo, ErrorInfo, Proto, Scheme};
@@ -804,19 +716,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
-    /// 2026-11-10T01:09:53Z, the portfolio build's reference time.
     const NOW: i64 = 1794272993;
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Table {
-        /// The config, relative to `tests/fixtures/routing`.
         config: String,
-        /// The directory `@out@` stands for in the config, its includes and the expectations.
         #[serde(default)]
         out: Option<String>,
-        /// Include path prefixes served from another directory (store paths in the emitted
-        /// configs).
         #[serde(default)]
         sources: BTreeMap<String, String>,
         cases: Vec<Case>,
@@ -826,35 +733,24 @@ mod tests {
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Case {
         name: String,
-        /// `METHOD scheme://host/target`; the scheme picks the listener.
         request: String,
         #[serde(default)]
         headers: Vec<(String, String)>,
-        /// `proxy <origin>[ timeouts]`, `files <root>`, `respond <status> <body>`,
-        /// `redirect <status> <location>`, `error <status>`, or `none` (no site).
         outcome: String,
-        /// The path after routing.
         #[serde(default)]
         path: Option<String>,
-        /// The request-target that would go upstream.
         #[serde(default)]
         target: Option<String>,
-        /// Vars after routing; `null` is unset. Vars not listed are not compared.
         #[serde(default)]
         vars: BTreeMap<String, Option<String>>,
-        /// Every pending response header op, in order (names compared case-insensitively).
         #[serde(default)]
         ops: Option<Vec<(String, Option<String>)>>,
         #[serde(default)]
         encode: Option<Vec<String>>,
-        /// Request header values after routing; `null` is absent.
         #[serde(default)]
         request_headers: BTreeMap<String, Option<String>>,
-        /// The status the handler answers with (a missing file, an unreachable upstream).
         #[serde(default)]
         fail: Option<u16>,
-        /// What the error routes answer for an error outcome or a `fail`: an outcome, or
-        /// `bare` when no error route answers.
         #[serde(default)]
         then: Option<String>,
     }
@@ -938,7 +834,6 @@ mod tests {
         }
     }
 
-    /// Fills `ex` with the case's request as an h1 driver would.
     fn begin(ex: &mut Exchange, plan: &Plan, request: &str, headers: &[(String, String)]) {
         let (method, url) = request.split_once(' ').expect("METHOD url");
         let (scheme, rest) = url.split_once("://").expect("scheme://host/target");
@@ -1020,8 +915,6 @@ mod tests {
         }
     }
 
-    /// Routes one request as the pipeline does: the site's routes, then its error routes for
-    /// an error outcome or a failing handler. Returns (outcome, error route outcome).
     fn route(
         plan: &Plan,
         ex: &mut Exchange,
@@ -1184,8 +1077,6 @@ mod tests {
         crate::runtime::testing::thread_allocations()
     }
 
-    /// Requests of the portfolio table whose routing makes no file probe (the catalog's
-    /// probe is the file server's, and allocates its path).
     const NO_PROBE: &[&str] = &[
         "GET https://example.org/blog/",
         "GET https://example.org/index.html?x=1",
@@ -1197,7 +1088,6 @@ mod tests {
         "GET http://example.org/blog?x=1",
     ];
 
-    /// What the pipeline asks of the router for one request, without describing the result.
     fn route_only(plan: &Plan, ex: &mut Exchange, fx: &mut Effects<'_>) {
         let Some((_, site)) = plan.site_for(&ex.conn.listener, ex.req.host()) else {
             return;
@@ -1248,8 +1138,6 @@ mod tests {
         assert!(allocating.is_empty(), "{allocating:?}");
     }
 
-    /// `cargo test --release -- --ignored --nocapture route_cost`: nanoseconds per routed
-    /// request over the portfolio table's requests, with and without file probes.
     #[test]
     #[ignore = "a measurement; run in release on the benchmark host"]
     fn route_cost() {
@@ -1298,8 +1186,6 @@ mod tests {
         }
     }
 
-    /// Routes `GET http://h<target>` through a plan with one site of `routes`; the path and
-    /// query after routing.
     fn routed(routes: serde_json::Value, target: &str) -> (String, Option<String>) {
         let plan = crate::runtime::testing::plan_from(
             1,
@@ -1429,7 +1315,6 @@ mod tests {
         serde_json::json!({ "forwardAuth": { "to": "http://127.0.0.1:9/check" } })
     }
 
-    /// A `basicAuth` step with these keys.
     fn login(more: serde_json::Value) -> serde_json::Value {
         let hash = "$2b$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe";
         let mut step = serde_json::json!({ "users": { "alice": hash } });
@@ -1439,7 +1324,6 @@ mod tests {
         serde_json::json!({ "basicAuth": step })
     }
 
-    /// `config` with a `basicAuth` step with the keys `more` for each `forwardAuth` step.
     fn with_logins(config: &serde_json::Value, more: &serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
         match config {
@@ -1455,7 +1339,6 @@ mod tests {
         }
     }
 
-    /// Turns every auth step into one that does nothing.
     fn without_auth(block: &mut Block) {
         for step in block.steps.iter_mut() {
             match &mut step.action {
@@ -1466,7 +1349,6 @@ mod tests {
         }
     }
 
-    /// Lists of steps that read and write everything steps pass on to each other.
     fn steps() -> impl Strategy<Value = Vec<serde_json::Value>> {
         use serde_json::json;
         let when = prop_oneof![
@@ -1508,8 +1390,6 @@ mod tests {
         proptest::collection::vec(step, 1..7)
     }
 
-    /// The outcome of the site's routes for `GET /a/b`, everything else routing left behind,
-    /// and how often the run stopped at an auth step.
     fn stopping(routes: &[serde_json::Value], auth: bool) -> (String, usize) {
         let mut plan = crate::runtime::testing::plan_from(
             1,
@@ -1599,8 +1479,6 @@ mod tests {
         assert!(left.starts_with("respond 200 ,/a/b,/a/b,,/a/b, "), "{left}");
     }
 
-    /// What answers `GET <target>` on a site of `routes`, and whether an auth step was asked.
-    /// `None` when the path is refused.
     fn answered(routes: &serde_json::Value, target: &[u8]) -> Option<(String, bool)> {
         let plan = crate::runtime::testing::plan_from(
             1,
@@ -1631,10 +1509,8 @@ mod tests {
         }
     }
 
-    /// The origin that a request gets to in the end.
     const PAGE: &str = "http://127.0.0.1:9";
 
-    /// Ways to guard `/admin`, and ways to leave only `/public` open.
     fn guards() -> [Vec<serde_json::Value>; 2] {
         use serde_json::json;
         let admin = json!({ "path": ["/admin", "/admin/*"] });
@@ -1709,8 +1585,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(20_000))]
 
-        /// By no reading does a request pass a guard on `/admin`, or go unchecked past
-        /// `/public`.
         #[test]
         fn no_reading_of_a_path_goes_around_an_auth_step(
             name in proptest::sample::select(vec!["/admin", "/public", "/%2561dmin", ""]),
@@ -1749,8 +1623,6 @@ mod tests {
         }
     }
 
-    /// Steps that pass on to each other what they made of the path. Those that write the path
-    /// itself are not among them: what comes after one compares the path it wrote.
     fn guarding_steps() -> impl Strategy<Value = Vec<serde_json::Value>> {
         use serde_json::json;
         let auth = |copies: &[&str]| json!({ "forwardAuth": { "to": "http://127.0.0.1:9/", "copyHeaders": copies } });
@@ -1813,8 +1685,6 @@ mod tests {
         proptest::collection::vec(step, 1..6)
     }
 
-    /// Whether a request for `path` gets to an origin, and the auth steps it passed. With
-    /// `reading`, one for just that path, for which no other reading exists.
     fn passed(plan: &Plan, path: &[u8], reading: bool) -> Option<(bool, Vec<Vec<u16>>)> {
         let mut regex = RegexCaches::for_plan(plan);
         let mut catalog = Catalog::default();
@@ -1855,8 +1725,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(20_000))]
 
-        /// Whatever the steps are, a request gets to an origin only if every reading of its path
-        /// alone does, and it passed every check that any of them has to.
         #[test]
         fn a_request_passes_the_checks_of_every_reading(
             steps in guarding_steps(),
@@ -1935,21 +1803,17 @@ mod tests {
             asked(respond.clone(), "/public/a%2Fb%3Fc;d"),
             some("respond 202", false)
         );
-        // What it says is in the config, and no origin hears of the request.
         assert_eq!(asked(respond, "/public%2Fb"), some("respond 202", false));
-        // A block that only some readings enter, with a step in it that refuses.
         let block = json!([{ "when": { "path": "/admin/*" }, "routes": [wait(), page] }, page]);
         assert_eq!(asked(block.clone(), "/admin%2Fx"), None);
         assert_eq!(asked(block.clone(), "/admin/a%2Fx"), page_of(true));
         assert_eq!(asked(block, "/other%2Fx"), page_of(false));
-        // A `firstOf` that only some readings leave at a step that refuses.
         let first = json!([{ "firstOf": [
             { "when": { "path": "/admin/*" }, "forwardAuth": wait()["forwardAuth"] },
             { "error": 403 },
         ] }, page]);
         assert_eq!(asked(first.clone(), "/admin%2Fx"), None);
         assert_eq!(asked(first, "/other%2Fx"), some("error 403", false));
-        // What only some readings lead through is refused if later steps could go by it.
         let copies = json!({ "to": "http://127.0.0.1:9/", "copyHeaders": ["X-User"] });
         for (action, want) in [
             (json!({ "set": { "x": "1" } }), None),
@@ -1987,14 +1851,12 @@ mod tests {
             step["when"] = json!({ "path": "/admin/*" });
             assert_eq!(asked(json!([step, page]), "/admin%2Fx"), want, "{action}");
         }
-        // A login that is asked for by a redirect, beside the page and before it.
         let login = json!({ "when": { "path": "/admin/*" }, "redirect": { "to": "/login", "status": 302 } });
         for routes in [json!([login, page]), json!([{ "firstOf": [login, page] }])] {
             let want = some("redirect 302", false);
             assert_eq!(asked(routes.clone(), "/admin%2Fx"), want, "{routes}");
             assert_eq!(asked(routes, "/other%2Fx"), page_of(false));
         }
-        // Captures are those of a reading that matched.
         let captured = json!([
             { "when": { "pathRegex": "^/a/(.*)$" }, "set": { "x": "{re.1}" } },
             { "when": { "path": "/none" }, "forwardAuth": wait()["forwardAuth"] },

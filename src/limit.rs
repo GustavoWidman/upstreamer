@@ -1,54 +1,3 @@
-//! Rate limits: one table of GCRA states per `limit` step, shared by every core, exact across
-//! cores (one compare-and-swap per limited request). A plan without `limit` steps has no
-//! table, and no request reaches this module.
-//!
-//! # Exact across cores
-//!
-//! A client's requests ride one connection far more often than many, and a connection lives on
-//! one core. Per-core buckets with a share of the rate would give that client a fraction of
-//! its rate; per-core buckets with the full rate would give a client with many connections
-//! `cores` times its rate. So every core admits against the same state.
-//!
-//! # One word per key
-//!
-//! GCRA keeps one number per key, the theoretical arrival time (TAT). A slot is one
-//! `AtomicU64`: a 24-bit fingerprint of the key's hash in the top bits and a 40-bit TAT in the
-//! table's time unit (2^-k seconds, wrapping). Admission is one load of the line and one
-//! compare-and-swap on one slot:
-//!
-//! ```text
-//! tat' = max(tat, now) + interval
-//! admit  iff  tat' - now <= tolerance        (tolerance = burst x interval)
-//! else Retry-After = ceil((tat' - now - tolerance) / 1 s), at least 1
-//! ```
-//!
-//! A refusal writes nothing, so a client that keeps hammering gains nothing and costs nothing.
-//!
-//! The compiler picks `k` per table: the finest unit that gives an interval 2^14 units while
-//! keeping `2 x (tolerance + interval)` within a quarter of the 40-bit range. A TAT is never
-//! further ahead of now than `tolerance`, so a slot whose TAT is not within the next
-//! `2 x (tolerance + interval)` units is stale, whether it is in the past or has wrapped; it
-//! holds exactly the state of a key never seen (a full bucket) and is free to take.
-//!
-//! # Memory bound and eviction, with no sweeper
-//!
-//! The table is allocated once (`slots x 8` bytes) when its generation is built. A key's hash
-//! picks one 64-byte line of 8 slots. A key takes, in order: the slot that carries its
-//! fingerprint, a stale slot, the live slot with the smallest TAT. The last is the key closest
-//! to a full bucket, whose loss can only make the limiter more lenient to it, by less than any
-//! other choice. Replacements of live slots are counted
-//! (`upstreamer_ratelimit_evictions_total`).
-//!
-//! Two different keys with the same line and fingerprint share a bucket: about 5e-7 per new
-//! key with 8 slots a line, and the hash is seeded per table, so a client cannot aim for it.
-//!
-//! # Cost
-//!
-//! Per limited request: the key's hash (address octets for `{remote_net}`, no formatting), one
-//! monotonic clock read (vDSO), one line load, one CAS (uncontended for per-client keys, whose
-//! requests stay on one core). A constant key makes every core CAS one line. Nothing
-//! allocates.
-
 use crate::exchange::Exchange;
 use crate::plan::{LimitPlan, LimitSpec, Plan};
 use crate::runtime::monotonic_nanos;
@@ -56,25 +5,17 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// The tables of one generation, by `LimitId`. Built by the control thread; a table whose
-/// `LimitSpec` is unchanged across a reload is the same `Arc`, so its buckets survive.
 #[derive(Default)]
 pub(crate) struct Limiters {
     tables: Box<[Arc<Table>]>,
 }
 
-/// One `limit` step's buckets.
 pub(crate) struct Table {
     lines: Box<[Line]>,
-    /// `lines.len() - 1` (a power of two).
     mask: u64,
-    /// Random per table: keys cannot be aimed at a line.
     seed: u64,
-    /// The time origin of this table's TATs, in [`monotonic_nanos`]; carried with the table.
     origin: u64,
-    /// Right shift that turns `nanoseconds x NS_TO_UNIT` into units of 2^-k seconds.
     shift: u32,
-    /// Live buckets replaced to make room for a new key.
     pub evictions: AtomicU64,
 }
 
@@ -85,23 +26,16 @@ const SLOTS: usize = 8;
 const TAT_BITS: u32 = 40;
 const TAT_MASK: u64 = (1 << TAT_BITS) - 1;
 const FP_MASK: u64 = (1 << 24) - 1;
-/// `2^91 / 10^9`: with the table's shift of `91 - k`, nanoseconds become units of 2^-k s with
-/// no division and a relative error below 2^-60.
 const NS_TO_UNIT: u128 = (1u128 << 91) / 1_000_000_000;
-/// The odd constant that spreads a hash's entropy over its high bits before the line and the
-/// fingerprint are cut from it.
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// What a limit step decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admit {
     Yes,
-    /// Seconds until a request with this key would be admitted, at least 1.
     Wait(u32),
 }
 
 impl Limiters {
-    /// The tables for `plan`, reusing `previous`'s table for every `LimitSpec` they share.
     pub fn carry(plan: &Plan, previous: Option<(&Plan, &Limiters)>) -> Arc<Limiters> {
         let mut taken = vec![false; previous.map_or(0, |(p, _)| p.limits.len())];
         let tables = plan
@@ -123,8 +57,6 @@ impl Limiters {
         Arc::new(Limiters { tables })
     }
 
-    /// Admits or refuses one request. A request whose key expands to nothing is admitted
-    /// (no key, no bucket) and is not counted against anyone.
     pub fn admit(&self, limit: &LimitPlan, ex: &mut Exchange) -> Admit {
         let table = &self.tables[usize::from(limit.table.0)];
         let Some(hash) = crate::key::hash(&limit.key, ex, table.seed) else {
@@ -152,24 +84,17 @@ impl Table {
         }
     }
 
-    /// The GCRA step on the line of `hash`. Lock-free; retries its CAS while another core
-    /// changes the same slot.
     fn admit(&self, hash: u64, interval: u64, tolerance: u64) -> Admit {
         self.admit_with(hash, interval, tolerance, || {
             self.units(monotonic_nanos().saturating_sub(self.origin))
         })
     }
 
-    /// [`Table::admit`] at a given `now`, in the table's units modulo 2^40.
     #[cfg(test)]
     fn admit_at(&self, hash: u64, now: u64, interval: u64, tolerance: u64) -> Admit {
         self.admit_with(hash, interval, tolerance, || now)
     }
 
-    /// The GCRA step, reading the clock after the line: a thread that stalls before the
-    /// compare-and-swap then fails it (the slot moved on) instead of rewinding the arrival
-    /// time with an old reading. A stall between the load and the clock only makes `now`
-    /// later, which the unchanged slot allows.
     #[inline(always)]
     fn admit_with(
         &self,
@@ -189,8 +114,6 @@ impl Table {
             }
             let now = clock();
             let live = |word: u64| Some(ahead(word, now)).filter(|&a| a > 0 && a <= reach);
-            // A key seen before finds its own slot, and only that slot's TAT matters; the
-            // others are read only to place a new key.
             let (slot, held, evicts) =
                 match words.iter().position(|&w| w >> TAT_BITS == fingerprint) {
                     Some(i) => (i, live(words[i]).unwrap_or(0), false),
@@ -232,19 +155,15 @@ impl Table {
         }
     }
 
-    /// Nanoseconds since the origin as units of 2^-k seconds, modulo 2^40.
     fn units(&self, nanos: u64) -> u64 {
         ((u128::from(nanos) * NS_TO_UNIT) >> self.shift) as u64 & TAT_MASK
     }
 
-    /// `k` of the unit 2^-k seconds.
     fn unit_shift(&self) -> u32 {
         91 - self.shift
     }
 }
 
-/// Units from `now` to the TAT in `word`, negative when it is in the past: the 40-bit
-/// difference, sign-extended.
 fn ahead(word: u64, now: u64) -> i64 {
     ((word.wrapping_sub(now) & TAT_MASK) << (64 - TAT_BITS)) as i64 >> (64 - TAT_BITS)
 }
@@ -255,7 +174,6 @@ impl Default for Line {
     }
 }
 
-/// Entry points for `benches/limit.rs`; not part of the API.
 #[cfg(feature = "internals")]
 pub mod bench {
     use super::*;
@@ -263,23 +181,17 @@ pub mod bench {
     use crate::plan::{KeyPlan, LimitId, ListenerKey, ListenerKind, RouteSlot};
     use std::net::{IpAddr, Ipv4Addr};
 
-    /// A limit step that admits everything the benchmark sends it: 10^6 requests a second with
-    /// a burst of 2^32 - 1 outlasts any run.
     pub struct Fixture {
         limiters: Arc<Limiters>,
         plan: Arc<LimitPlan>,
     }
 
-    /// The key a lane limits by.
     #[derive(Clone, Copy)]
     pub enum Key {
-        /// `{remote_host}`: every client its own bucket.
         PerClient,
-        /// One bucket for everyone.
         Constant,
     }
 
-    /// One core's view: its own exchange over the shared tables.
     pub struct Lane {
         limiters: Arc<Limiters>,
         plan: Arc<LimitPlan>,
@@ -334,7 +246,6 @@ pub mod bench {
     }
 
     impl Lane {
-        /// One admission for the client numbered `client`.
         pub fn admit(&mut self, client: u32) -> bool {
             self.ex.client = IpAddr::V4(Ipv4Addr::from(client));
             self.limiters.admit(&self.plan, &mut self.ex) == Admit::Yes
@@ -379,7 +290,6 @@ mod tests {
         ex
     }
 
-    /// `n` hashes that land on one line with different fingerprints.
     fn colliding(table: &Table, n: usize) -> Vec<u64> {
         let place = |hash: u64| {
             let mixed = hash.wrapping_mul(MIX);
@@ -398,7 +308,6 @@ mod tests {
         found.into_iter().map(|(h, _)| h).collect()
     }
 
-    /// The textbook algorithm, in f64 and without packing: one unbounded TAT per key.
     struct Reference {
         tats: HashMap<u64, f64>,
         interval: f64,
@@ -476,7 +385,6 @@ mod tests {
     #[test]
     fn a_long_wait_is_reported_in_whole_seconds_rounded_up() {
         let table = Table::new(&spec(8, 10));
-        // 1 per minute, burst 1.
         let (interval, tolerance) = (60 * 1024, 60 * 1024);
         assert_eq!(table.admit_at(3, 0, interval, tolerance), Admit::Yes);
         assert_eq!(table.admit_at(3, 0, interval, tolerance), Admit::Wait(60));
@@ -509,8 +417,6 @@ mod tests {
             assert_eq!(table.admit_at(9, 10, interval, tolerance), Admit::Yes);
         }
         assert_eq!(table.admit_at(9, 10, interval, tolerance), Admit::Wait(1));
-        // After 2^39 + 100 idle units the 40-bit difference to the old TAT reads as a TAT far
-        // in the future, which no bucket can hold.
         let later = (10 + (1 << 39) + 100) & TAT_MASK;
         let mut admitted = 0;
         while table.admit_at(9, later, interval, tolerance) == Admit::Yes {
@@ -548,7 +454,6 @@ mod tests {
             1,
             "one slot changed: {before:?} -> {after:?}"
         );
-        // keys[0] arrived first, so its TAT was the smallest: it is the one that lost its state.
         assert!(
             !after.contains(&before[changed[0]]),
             "the replaced key is gone from the line"
@@ -579,7 +484,6 @@ mod tests {
         for (i, &key) in keys[..8].iter().enumerate() {
             table.admit_at(key, 10 + i as u64, interval, tolerance);
         }
-        // Every TAT is now in the past: all eight slots are free to take.
         for &key in &keys[8..] {
             assert_eq!(
                 table.admit_at(key, 100_000, interval, tolerance),
@@ -589,17 +493,12 @@ mod tests {
         assert_eq!(table.evictions.load(Relaxed), 0);
     }
 
-    /// What one hammering thread saw, in [`monotonic_nanos`].
     struct Hammered {
         admitted: u64,
-        /// A reading after its last request returned.
         end: u64,
-        /// The spans between two of its requests (or between the start and its first) longer
-        /// than an interval: time it asked for nothing.
         away: Vec<(u64, u64)>,
     }
 
-    /// Nanoseconds within `[from, to)` during which every one of `threads` was away.
     fn all_away(threads: &[&Hammered], from: u64, to: u64) -> u64 {
         let mut edges: Vec<(u64, i32)> = threads
             .iter()
@@ -619,12 +518,7 @@ mod tests {
         away
     }
 
-    /// One thread per entry of `keys` (equal entries share a bucket) requests admission for
-    /// `run`, as fast as it can. Each key's admissions are held to the bucket's definition on
-    /// the limiter's own clock: at most `burst` plus one per interval from the first request to
-    /// the last, and at least that less one per interval in which no thread of the key asked.
     fn hammer(keys: Vec<u64>, rate_per_second: u64, burst: u64, run: Duration) {
-        // Spinning threads starve the core threads of counted sections.
         let _quiet = crate::runtime::testing::disruptive_section();
         let unit_shift = 30;
         let interval = ((1u64 << unit_shift) + rate_per_second / 2) / rate_per_second;
@@ -709,8 +603,6 @@ mod tests {
         hammer(keys, 100, 20, Duration::from_secs(2));
     }
 
-    /// A thread whose compare-and-swap loses to another retries on the slot as it now is, so
-    /// requests within the burst are all admitted however many threads ask at once.
     #[test]
     fn four_threads_on_one_key_within_its_burst_are_all_admitted() {
         let _quiet = crate::runtime::testing::disruptive_section();

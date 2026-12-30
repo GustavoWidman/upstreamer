@@ -1,23 +1,3 @@
-//! HTTP/3 downstream (RFC 9114) on the QUIC of [`crate::net::quic`]. Each core runs one endpoint
-//! per QUIC listener on its own SO_REUSEPORT UDP socket (GSO/GRO through quinn-udp); `runtime`
-//! accepts on it and hands every incoming connection to [`serve`]. The kernel's 4-tuple hash
-//! keeps a connection's packets on one core as long as the client does not migrate.
-//!
-//! - [`quic`]: what the layer asks of QUIC, and the error codes it answers with.
-//! - [`frame`]: frames off a stream, each bounded by the length it declares.
-//! - [`conn`]: the connection: its control stream, the client's unidirectional streams and
-//!   their rules.
-//! - [`request`]: a request stream: the request's head, body and trailers, and the response.
-//! - This module: the driver that runs each request through the pipeline.
-//!
-//! Same pipeline as h1/h2: each request stream decodes its head into an exchange, runs
-//! `pipeline::handle`, and sends the response body as DATA, one chunk read per chunk written,
-//! under QUIC flow control. Request bodies stream to the origin the same way.
-//!
-//! Drain: a connection sends GOAWAY, lets its open streams finish and their last bytes
-//! arrive, then closes with H3_NO_ERROR. Reload swaps the endpoint's server config, so the
-//! socket and every open connection stay.
-
 mod conn;
 mod frame;
 mod quic;
@@ -50,12 +30,8 @@ type Connection = conn::Connection<QuicConnection>;
 type Request = request::Request<QuicConnection>;
 type Outgoing = request::Outgoing<QuicConnection>;
 
-/// The receive half of an h3 request stream that carries a body, lent to the pipeline.
 pub(crate) type H3Body<'a> = request::Body<'a, QuicConnection>;
 
-/// QUIC transport settings for the plan's limits: `maxStreams` bounds the request streams a
-/// client may have open at once and `keepAlive` is how long a connection without traffic stays
-/// open.
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
     let mut transport = quinn_proto::TransportConfig::default();
     transport
@@ -67,7 +43,6 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConf
     Arc::new(transport)
 }
 
-/// Serves one QUIC connection from handshake to close.
 pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: ListenerKey) {
     let server = core.snapshot().plan.server.clone();
     let info = ConnInfo {
@@ -97,9 +72,6 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: Listener
     accept(&core, &quic, &mut conn, info, &streams).await;
 }
 
-/// Accepts request streams until the client or the idle timeout ends the connection, or until
-/// a drain's GOAWAY has let the last open stream finish and its bytes arrive. Dropping the
-/// connection afterwards closes it with H3_NO_ERROR.
 async fn accept(
     core: &Rc<Core>,
     quic: &QuicConnection,
@@ -117,7 +89,6 @@ async fn accept(
     let mut draining = false;
     loop {
         tokio::select! {
-            // In this order: the drain is seen however fast streams arrive.
             biased;
             () = &mut drain, if !draining => {
                 draining = true;
@@ -125,8 +96,6 @@ async fn accept(
                 conn.goaway();
             }
             accepted = conn.accept() => match accepted {
-                // A stream at or past the GOAWAY's id is not processed, so the client may
-                // retry it on a new connection (RFC 9114 section 5.2).
                 Some(mut request) if draining => {
                     request.recv.stop(Code::RequestRejected);
                     request.send.reset(Code::RequestRejected);
@@ -144,24 +113,17 @@ async fn accept(
     }
 }
 
-/// The tasks that run request streams. A task that finished one waits for the next, so
-/// a request starts with a wake-up rather than a spawn, which allocates the task: a core
-/// allocates none once it has run its busiest moment's streams at once. A trim ends the
-/// tasks no stream took since the last one.
 #[derive(Default)]
 pub(crate) struct Runners {
     idle: RefCell<Spare<Rc<Runner>>>,
 }
 
-/// A stream for a runner task to run.
 struct Job(ConnInfo, Request, OpenStream);
 
 #[derive(Default)]
 struct Runner {
     job: Cell<Option<Job>>,
-    /// Set by a trim: the task ends instead of waiting for a job.
     ended: Cell<bool>,
-    /// The task, while it waits for a job.
     waker: Cell<Option<Waker>>,
 }
 
@@ -186,14 +148,12 @@ impl Runners {
         tokio::task::spawn_local(run(core.clone(), runner));
     }
 
-    /// Ends the tasks no stream took since the last trim. Returns how many.
     pub fn trim(&self) -> usize {
         let mut ended = Vec::new();
         let count = self
             .idle
             .borrow_mut()
             .trim_with(|runner| ended.push(runner));
-        // Woken outside the borrow: a runner may end at once.
         for runner in ended {
             runner.ended.set(true);
             runner.wake();
@@ -202,8 +162,6 @@ impl Runners {
     }
 }
 
-/// A runner task: each stream it is handed, until the end. The stream's own future runs in a
-/// block the core reuses once the stream finishes, so the waiting task stays small.
 async fn run(core: Rc<Core>, runner: Rc<Runner>) {
     loop {
         let job = std::future::poll_fn(|cx| match runner.job.take() {
@@ -243,9 +201,6 @@ async fn acknowledged(quic: &QuicConnection) {
     }
 }
 
-/// How long a draining connection waits for a client it hears nothing from. Lost packets are
-/// sent again at intervals that double, so a path that was dark for half of it still has time to
-/// show that it is back.
 const SILENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Resolves once the connection has sent no stream data and no probe for a quiet window,
@@ -272,12 +227,9 @@ async fn quiet(quic: &QuicConnection) {
 /// default, RFC 9000 section 18.2) twice, plus timer slack.
 const QUIET_SLACK: std::time::Duration = std::time::Duration::from_millis(60);
 
-/// The request streams of one connection that are still running.
 #[derive(Default)]
 struct Streams {
     open: Cell<usize>,
-    /// Only a draining connection waits for its streams, so only then does the last stream
-    /// to end wake it (the signal takes a lock).
     draining: Cell<bool>,
     none_open: Notify,
 }
@@ -287,7 +239,6 @@ impl Streams {
         self.open.set(self.open.get() + 1);
         OpenStream(self.clone())
     }
-    /// Resolves once no stream is open.
     async fn finished(&self) {
         while self.open.get() > 0 {
             self.none_open.notified().await;
@@ -295,7 +246,6 @@ impl Streams {
     }
 }
 
-/// Counts a stream as open until dropped.
 struct OpenStream(Rc<Streams>);
 
 impl Drop for OpenStream {
@@ -308,8 +258,6 @@ impl Drop for OpenStream {
     }
 }
 
-/// One request, dropped where it stands once the client gives the stream up: an origin that
-/// has nothing to say for a while would keep its connection for a client that is gone.
 async fn stream(core: &Core, info: ConnInfo, request: Request, open: OpenStream) {
     let given_up = request.send.given_up();
     tokio::select! {
@@ -319,9 +267,7 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, open: OpenStream)
     }
 }
 
-/// Reads a request's head, runs the pipeline, and sends the response.
 async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream) {
-    // Once per request, as on h1: a reload applies to the next request of every connection.
     let snap = core.snapshot();
     let server = &snap.plan.server;
     let mut progress = InProgress {
@@ -339,40 +285,28 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
         fields: server.max_header_fields.into(),
         size: server.max_head_bytes as usize,
     };
-    // A head that has not arrived whole within the header timeout is answered 408, as h1
-    // answers a slow head. h3 lets the response come before the request is complete (RFC
-    // 9114 section 4.1), so only the stream ends, where h1 and h2 have to give up the
-    // connection.
     let mut late = Deadline::default();
     let head = recv.head(&mut ex.req, limits);
     let verdict = match within(&mut late, server.header_timeout, head).await {
         Some(Ok(verdict)) => verdict,
         None => Verdict::Respond(Status::new(408).expect("408 is a status code")),
         Some(Err(no_head)) => {
-            // RFC 9114 section 4.1.1: a stream that ends short of a request.
             if no_head == NoHead::Incomplete {
                 send.reset(Code::RequestIncomplete);
             }
             return;
         }
     };
-    // The response, or `None` for a malformed request, which is reset instead.
     let answered = match verdict {
         Verdict::Malformed => {
             recv.stop(Code::MessageError);
             None
         }
         Verdict::Respond(status) => {
-            // Nothing more is read, so the receive half goes now with what it holds of the
-            // head: a client that gives the stream no flow-control credit holds the response
-            // back for as long as it keeps the connection.
             drop(recv);
             Some((pipeline::bare(ex, status), None))
         }
         Verdict::Run { length } => {
-            // No flag on a head says it has no body: a DATA frame or the end of the stream
-            // does. Either is awaited for the silence a request body is allowed on h1 and
-            // h2, and a request that sends neither is answered 408 without being run.
             let started = within(&mut late, server.keep_alive, recv.body(length));
             let answered = match started.await {
                 Some(Ok(body)) => {
@@ -403,7 +337,6 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                     answered
                 }
                 None => {
-                    // As for a head answered at once, the receive half goes now.
                     drop(recv);
                     let status = Status::new(408).expect("408 is a status code");
                     Some((pipeline::bare(ex, status), None))
@@ -412,8 +345,6 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
         }
     };
     let Some((resp, log)) = answered else {
-        // RFC 9114 section 4.1.2: a malformed request is a stream error of type
-        // H3_MESSAGE_ERROR, which ends both directions of the stream.
         send.reset(Code::MessageError);
         return;
     };
@@ -427,20 +358,12 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
     }
 }
 
-/// The send half of a request stream, for the interim responses that go ahead of its final
-/// one.
 pub(crate) struct H3Interim<'a> {
     send: &'a mut Outgoing,
-    /// How long the stream may take none of a head, as in [`respond`].
     stall: std::time::Duration,
 }
 
 impl H3Interim<'_> {
-    /// Sends `head` as a HEADERS frame of the stream (RFC 9114 section 4.1), once the client's
-    /// flow control lets it. False when it did not go out: the stream is gone, the head is
-    /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE, or the client took none of it
-    /// within `stall`, which resets the stream: part of the frame may be out, and nothing can
-    /// follow it.
     pub async fn send(&mut self, head: &ResponseHead) -> bool {
         let fields = |section: &mut qpack::Section<'_>| end_to_end(section, head, false);
         let sent = self.send.interim(head.status, fields);
@@ -454,11 +377,6 @@ impl H3Interim<'_> {
     }
 }
 
-/// Sends the response head, then the body chunk by chunk, then the end of the stream. `sent`
-/// counts the body bytes handed to the stream. A chunk the stream does not take within `stall`
-/// fails the response: a client that gives the stream no credit, and keeps the connection
-/// from idling out, would otherwise hold the body and its origin connection for as long as it
-/// liked.
 async fn respond(
     core: &Core,
     send: &mut Outgoing,
@@ -480,7 +398,6 @@ async fn respond(
         body.len()
     };
     let fields = |section: &mut qpack::Section<'_>| {
-        // A response made here is dated here, whatever Date its head carries.
         end_to_end(section, &head, local);
         if let Some(length) = length {
             let mut digits = [0u8; 20];
@@ -502,11 +419,7 @@ async fn respond(
     };
     const STALLED: &str = "the client took nothing for the keep-alive timeout";
     let mut stalled = Deadline::default();
-    // A response without a body is followed by no DATA, whatever length its head states.
     let framed = if head_only { Some(0) } else { length };
-    // The first read may already hold body bytes. With a declared length the
-    // DATA header covers them and the rest of the body, so copy them straight
-    // into the buffer that will hold the head. Never wait for more here.
     let buffered = match &mut body {
         Body::Upstream(upstream) if framed.is_some_and(|len| len > 0) => {
             let n = upstream
@@ -560,10 +473,6 @@ async fn respond(
     send.finish().map_err(|e| e.to_string())
 }
 
-/// Awaits `work` until `stalled` passes, armed `limit` from the moment `work` first does not
-/// finish at once; `None` once it has passed. Work that finishes at once reads no clock. Work
-/// that waits moves the deadline, a field write: the timer behind it is created by the first
-/// wait and reused by the others.
 async fn within<T>(
     stalled: &mut Deadline,
     limit: std::time::Duration,
@@ -584,9 +493,6 @@ async fn within<T>(
     .await
 }
 
-/// Adds a response head's fields but those for one hop, Content-Length, which the stream's
-/// framing replaces (the driver states the body's length when it is known), and with `dated`
-/// the head's own Date, which the caller sends instead.
 fn end_to_end(section: &mut qpack::Section<'_>, head: &ResponseHead, dated: bool) {
     for (name, value, tag) in head.fields.live() {
         match tag {
@@ -598,8 +504,6 @@ fn end_to_end(section: &mut qpack::Section<'_>, head: &ResponseHead, dated: bool
     }
 }
 
-/// The Content-Length of a response that carries no body (HEAD, 204, 304): the length the
-/// body would have. A local body has it; a proxied response keeps what the origin declared.
 fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64> {
     if local {
         return body.len();
@@ -609,7 +513,6 @@ fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64
         .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
 }
 
-/// Entry point for the fuzz target; not part of the API.
 #[cfg(any(test, feature = "internals"))]
 pub mod harness;
 
@@ -627,8 +530,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    /// A plan with one TLS site on `addr` (TCP and, with `http3`, UDP) that answers
-    /// `hello`, and its certificates: a self-signed one, since the files do not exist.
     fn generation(addr: SocketAddr, http3: bool) -> Arc<Generation> {
         site(
             addr,
@@ -637,7 +538,6 @@ mod tests {
         )
     }
 
-    /// Like [`generation`], with the site's one route `route`.
     fn site(addr: SocketAddr, http3: bool, route: serde_json::Value) -> Arc<Generation> {
         let plan = plan_from(
             1,
@@ -666,8 +566,6 @@ mod tests {
         Arc::new(Generation::standalone(plan, Some(tls), Arc::default()))
     }
 
-    /// A response head passes on its end-to-end fields: none for one hop, no Content-Length,
-    /// no removed field, and no Date when the driver dates the response.
     #[test]
     fn a_response_head_passes_on_its_end_to_end_fields() {
         let mut head = crate::msg::ResponseHead::new(Status::NOT_FOUND);
@@ -716,7 +614,6 @@ mod tests {
         );
     }
 
-    /// A free port for both TCP and UDP on loopback.
     fn free_addr() -> SocketAddr {
         loop {
             let addr = crate::runtime::testing::free_addr();
@@ -726,7 +623,6 @@ mod tests {
         }
     }
 
-    /// An h3 client connection from a UDP socket of its own.
     struct Client {
         send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         endpoint: quinn::Endpoint,
@@ -747,7 +643,6 @@ mod tests {
             Client { send, endpoint }
         }
 
-        /// Closes the connection, and waits until the server has its CONNECTION_CLOSE.
         async fn close(self) {
             self.endpoint.close(0u32.into(), b"");
             self.endpoint.wait_idle().await;
@@ -829,8 +724,6 @@ mod tests {
         );
     }
 
-    /// The bytes the core allocates for a proxied response are a few times its length, not
-    /// a buffer of the origin connection's pool each.
     #[test]
     fn a_proxied_response_allocates_its_length_and_no_buffer() {
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n";
@@ -862,11 +755,6 @@ mod tests {
         );
     }
 
-    /// A proxied body of 1 MiB goes to quinn in buffers lent from the core's lending pool,
-    /// which come back as the client acknowledges them: the core allocates a fraction of the
-    /// body per response, not a copy of it or a buffer per chunk, and once the connection is
-    /// gone no buffer is still lent. The same holds for a chunked body, whose chunk syntax
-    /// left after a lent piece moves to the next buffer.
     #[test]
     fn a_long_proxied_body_is_lent_and_every_buffer_comes_back() {
         const LEN: usize = 1 << 20;
@@ -878,7 +766,6 @@ mod tests {
         });
         let chunked = CHUNKED.get_or_init(|| {
             let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-            // Chunks of 100,000 bytes and the rest, so chunk lines land anywhere in a read.
             let mut left = LEN;
             while left > 0 {
                 let n = left.min(100_000);
@@ -914,7 +801,6 @@ mod tests {
             }
             let after = served(addr.port(), 0);
             client.close().await;
-            // Each request on a new connection records what the core has lent by then.
             let mut client = Client::connect(addr).await;
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             loop {

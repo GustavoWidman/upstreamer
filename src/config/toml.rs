@@ -1,37 +1,15 @@
-//! TOML in, the JSON value of the same document out.
-//!
-//! TOML is a syntax for the schema in `config/mod.rs`, not a second schema: this module only
-//! converts, and the one deserializer does the rest. That keeps the two from drifting: every
-//! JSON fixture converted to TOML compiles to an equal plan, and every broken config yields
-//! equal diagnostics up to the position suffix.
-//!
-//! Conversion rules, all of them:
-//! - tables -> objects, arrays -> arrays, strings/integers/floats/booleans as themselves;
-//! - an offset date-time -> its RFC 3339 string (the schema's `after` reads both unix seconds
-//!   and RFC 3339, so `after = 2026-12-01T00:00:00Z` works in either format);
-//! - local dates and times (no offset) are an error at their position: the schema has no
-//!   value for a time without a zone.
-//!
-//! YAML is deliberately not offered: implicit typing (`no` -> false, `010` -> 8) would make
-//! the same text mean different values than the schema reads, and JSON already serves
-//! generators.
-
 mod convert;
 
 use super::SchemaError;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Where each value starts, by JSON pointer. Kept only for diagnostics; never consulted by the
-/// compiler.
 pub(crate) struct Positions {
     source: Arc<str>,
     starts: HashMap<String, usize>,
 }
 
 impl Positions {
-    /// 1-based line and column of the value at `pointer`, or of its nearest ancestor that has
-    /// one (a key the schema missed points at its table).
     pub fn position(&self, pointer: &str) -> Option<(usize, usize)> {
         let mut pointer = pointer;
         loop {
@@ -43,7 +21,6 @@ impl Positions {
     }
 }
 
-/// A JSON value as TOML text (what `upstreamer convert` prints, and what the tests write).
 #[cfg(test)]
 pub(crate) fn emit(value: &serde_json::Value) -> Result<String, String> {
     convert::emit(value)
@@ -70,8 +47,6 @@ pub fn json_to_toml(text: &str) -> Result<String, String> {
     convert::emit(&value)
 }
 
-/// Parses TOML and converts it. A syntax error carries the TOML line and column and an empty
-/// pointer, as a JSON syntax error does.
 pub(crate) fn to_json(bytes: &[u8]) -> Result<(serde_json::Value, Positions), SchemaError> {
     let error = |line, column, message: String| SchemaError {
         pointer: String::new(),

@@ -1,21 +1,3 @@
-//! Whether a password is right, for the whole process: the threads that hash, the logins that
-//! wait for them, and those that were right before.
-//!
-//! A hash takes a thread tens of milliseconds and much memory, by design, and anyone can ask for
-//! one. So it never runs on a core. A few threads of their own hash one password at a time each,
-//! and that bounds the time and the memory whatever clients do: a client that leaves takes its
-//! login out of the queue, and stops no hash that has begun. The queue has room for a few logins of
-//! each network and a few hundred in all.
-//!
-//! **Every request has the password, and one hash is enough.** A login that was right is
-//! remembered by a digest that only this process can make, first by the core and then for all. The
-//! digest covers the stored hash, so a login ends with the reload that changes or removes it.
-//! Nothing else ends one, as that would put a user behind whoever fills the queue. Requests with
-//! the same login that come while it waits, or is hashed, share the answer.
-//!
-//! **A name tells nothing.** An unknown one costs the hash of some user of the step, always the
-//! same one, and fails whatever the password.
-
 use super::password::Hash;
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::SystemRandom;
@@ -29,26 +11,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-/// The most threads that hash.
 const MAX_THREADS: usize = 4;
-/// The most logins of one network (`{remote_net}`) that wait for a thread.
 const MAX_WAITING_OF_NET: usize = 8;
-/// The most that wait in all.
 const MAX_WAITING: usize = 256;
-/// The logins remembered, by each core and for all of them.
 const MAX_REMEMBERED: usize = 1024;
-/// The time from one line in the log about missing memory to the next.
 const BETWEEN_COMPLAINTS: Duration = Duration::from_secs(60);
 
-/// A user, the stored hash and a password, as one value that nobody can work back from or make
-/// without the key of this process.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Digest([u8; 32]);
 
-/// Logins that were right. The least recently used one goes for a new one.
 #[derive(Default)]
 pub(crate) struct Remembered {
-    /// When each was last used, by `uses`.
     logins: FxHashMap<Digest, u64>,
     uses: u64,
 }
@@ -72,27 +45,20 @@ impl Remembered {
     }
 }
 
-/// A login to check.
 pub(crate) struct Login {
     pub digest: Digest,
     pub net: IpAddr,
-    /// What the password is hashed for: the user's, or for an unknown name anyone's.
     pub hash: Arc<Hash>,
     pub known: bool,
     pub password: Zeroizing<Vec<u8>>,
 }
 
-/// What comes of asking about one.
 pub(crate) enum Asked {
-    /// It is remembered.
     Right,
-    /// The answer comes from a thread, or none when it had no memory to find out.
     Waits(oneshot::Receiver<bool>),
-    /// There is no room in the queue.
     Full,
 }
 
-/// The requests that wait for one login.
 type Waiting = Vec<oneshot::Sender<bool>>;
 
 #[derive(Default)]
@@ -100,14 +66,11 @@ struct Queue {
     threads: usize,
     remembered: Remembered,
     logins: VecDeque<(Login, Waiting)>,
-    /// The logins being hashed, one a thread at most.
     hashing: Vec<(Digest, Waiting)>,
-    /// When the log last had a word about missing memory.
     complained: Option<Instant>,
 }
 
 impl Queue {
-    /// Takes the next login that someone waits for.
     fn next(&mut self) -> Option<Login> {
         self.forget_abandoned();
         let (login, waiting) = self.logins.pop_front()?;
@@ -120,7 +83,6 @@ impl Queue {
             .retain(|(_, waiting)| waiting.iter().any(|request| !request.is_closed()));
     }
 
-    /// Notes what came of a login that [`Queue::next`] gave. Returns who waits for the answer.
     fn done(&mut self, digest: Digest, right: Option<bool>) -> Waiting {
         if right == Some(true) {
             self.remembered.add(digest);
@@ -134,7 +96,6 @@ pub(crate) struct Logins {
     key: hmac::Key,
     names: RandomState,
     queue: Mutex<Queue>,
-    /// Told of each login that is added to the queue.
     added: Condvar,
     #[cfg(test)]
     hashes: std::sync::atomic::AtomicUsize,
@@ -142,7 +103,6 @@ pub(crate) struct Logins {
 
 static LOGINS: LazyLock<Arc<Logins>> = LazyLock::new(Arc::default);
 
-/// The logins of the process.
 pub(crate) fn logins() -> &'static Arc<Logins> {
     &LOGINS
 }
@@ -162,11 +122,6 @@ impl Default for Logins {
 }
 
 impl Logins {
-    /// Starts the threads, unless they run: half as many as there are `cpus`, and four at most.
-    /// They live as long as the process, and nothing waits for them: a process that stops in the
-    /// middle of a hash is gone all the same.
-    ///
-    /// They inherit the CPUs of the caller, which must not be a core.
     pub fn start(self: &Arc<Logins>, cpus: usize) {
         let mut queue = self.queue();
         while queue.threads < (cpus / 2).clamp(1, MAX_THREADS) {
@@ -196,8 +151,6 @@ impl Logins {
         }
     }
 
-    /// Hashes the password of a login that [`Queue::next`] gave, and tells whoever waits. They get
-    /// no answer when there is no memory for it.
     fn answer(&self, login: &Login) {
         let right = self.check(login);
         let mut queue = self.queue();
@@ -220,7 +173,6 @@ impl Logins {
         }
     }
 
-    /// `None` when there is no memory for it.
     fn check(&self, login: &Login) -> Option<bool> {
         #[cfg(test)]
         self.hashes
@@ -232,7 +184,6 @@ impl Logins {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The digest of a login with the name `name`, for which `hash` is stored if it is `known`.
     pub fn digest(&self, known: bool, hash: &Hash, name: &[u8], password: &[u8]) -> Digest {
         let mut all = hmac::Context::with_key(&self.key);
         all.update(&[u8::from(known)]);
@@ -245,13 +196,10 @@ impl Logins {
         Digest(digest)
     }
 
-    /// Which of `users` users, one or more, an unknown name is hashed for. Nobody can tell from
-    /// outside.
     pub fn stand_in(&self, name: &[u8], users: usize) -> usize {
         (self.names.hash_one(name) % users as u64) as usize
     }
 
-    /// Whether a login is right, now or later.
     pub fn ask(&self, login: Login) -> Asked {
         let mut queue = self.queue();
         let queue = &mut *queue;
@@ -265,7 +213,6 @@ impl Logins {
         let waiting = waiting.map(|(login, waiting)| (login.digest, waiting));
         let same = hashing.chain(waiting).find(|(it, _)| *it == login.digest);
         if let Some((_, waiting)) = same {
-            // Clients that come and leave take no memory for as long as the hash takes.
             if waiting.len() == waiting.capacity() {
                 waiting.retain(|request| !request.is_closed());
             }
@@ -289,10 +236,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
 
-    /// bcrypt of `a`, at the cost of 6.
     const HASH: &str = "$2b$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe";
 
-    /// Logins whose threads are the test.
     fn idle() -> Arc<Logins> {
         let logins = Arc::<Logins>::default();
         logins.queue().threads = 1;
@@ -318,7 +263,6 @@ mod tests {
         }
     }
 
-    /// One turn of a thread; whether there was something to do.
     fn turn(logins: &Logins) -> bool {
         let Some(login) = logins.queue().next() else {
             return false;
@@ -375,7 +319,6 @@ mod tests {
             let mut answers: Vec<_> = (0..30)
                 .map(|_| waits(logins.ask(login(&logins, 1, "u", password))))
                 .collect();
-            // One more comes while a thread hashes.
             let taken = logins.queue().next().unwrap();
             answers.push(waits(logins.ask(login(&logins, 1, "u", password))));
             logins.answer(&taken);
@@ -385,7 +328,6 @@ mod tests {
             assert!(!turn(&logins));
             assert_eq!(logins.hashes.load(Relaxed) - before, 1);
         }
-        // Only the right one is remembered.
         let again = logins.ask(login(&logins, 2, "u", "a"));
         assert!(matches!(again, Asked::Right));
         waits(logins.ask(login(&logins, 2, "u", "wrong")));
@@ -409,7 +351,6 @@ mod tests {
     #[test]
     fn a_check_without_memory_has_no_answer_and_is_not_remembered() {
         let logins = idle();
-        // argon2id of `password`.
         let hash =
             "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
         let hash = Arc::new(Hash::parse(hash).unwrap());
@@ -446,7 +387,6 @@ mod tests {
             for n in 0..MAX_WAITING_OF_NET {
                 kept.push(waits(logins.ask(login(&logins, net, "u", &n.to_string()))));
             }
-            // The passwords are the same ones for every network, and so are the hashes.
             if net == 0 {
                 let more = logins.ask(login(&logins, net, "u", "one more"));
                 assert!(matches!(more, Asked::Full));
@@ -467,7 +407,6 @@ mod tests {
         assert_eq!(logins.queue().logins.len(), MAX_WAITING);
         let more = logins.ask(login(&logins, 99, "u", "one more"));
         assert!(matches!(more, Asked::Full));
-        // A thread makes room by taking one.
         assert!(turn(&logins));
         kept.push(waits(logins.ask(login(&logins, 99, "u", "one more"))));
     }
@@ -482,11 +421,9 @@ mod tests {
         drop(left);
         assert!(!turn(&logins), "nothing is left to hash");
         drop(ask("again"));
-        // All of the network's room is there.
         let kept: Vec<_> = (10..10 + MAX_WAITING_OF_NET)
             .map(|n| ask(&n.to_string()))
             .collect();
-        // One of two that share a login is enough.
         drop(ask("10"));
         let mut hashed = 0;
         while turn(&logins) {
@@ -496,7 +433,6 @@ mod tests {
         for mut answer in kept {
             assert_eq!(answer.try_recv(), Ok(false));
         }
-        // One whose client leaves during the hash is hashed to its end, and remembered.
         let answer = ask("a");
         let taken = logins.queue().next().unwrap();
         drop(answer);

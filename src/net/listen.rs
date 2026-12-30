@@ -1,16 +1,3 @@
-//! Listeners. Every core binds its own socket for every address (SO_REUSEPORT), so the kernel
-//! spreads connections across cores and no accept is shared. TCP sockets: TCP_DEFER_ACCEPT
-//! (wake only when the client sent data), TCP_FASTOPEN, backlog 4096, IPV6_V6ONLY on `[::]`.
-//! UDP (QUIC): SO_REUSEPORT, UDP_GRO, large rcvbuf where permitted.
-//!
-//! A socket need not be bound by the process that serves it: [`Inherited`] is one this process
-//! was given by the process it takes over from, with its queue of connections.
-//!
-//! Planned hooks: `SO_ATTACH_REUSEPORT_CBPF` returning the receiving CPU (connections stay
-//! on the core whose softirq handled them), and an eBPF program steering QUIC packets by the
-//! core index in the connection ID, in place of the pass between the cores' sockets that
-//! [`super::quic`] makes for a connection whose client changed address.
-
 use crate::net::Socket;
 use crate::plan::{ListenerKey, ListenerKind};
 use socket2::{Domain, Protocol, SockAddr, TcpKeepalive, Type};
@@ -20,17 +7,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 pub(crate) const BACKLOG: i32 = 4096;
-/// Pending TCP Fast Open requests per listener.
 const FASTOPEN_QUEUE: libc::c_int = 256;
-/// Probes on otherwise silent connections, so a vanished peer of a tunnel (WebSocket, DERP)
-/// is noticed within about two minutes.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_PROBES: u32 = 4;
 const UDP_BUFFER: usize = 4 * 1024 * 1024;
 
-/// What a listening socket is to the kernel. Cleartext and TLS listeners are the same kind of
-/// socket, so a socket bound for one can serve the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SocketKind {
@@ -52,8 +34,6 @@ pub(crate) struct Listener {
     pub fd: tokio::io::unix::AsyncFd<OwnedFd>,
 }
 
-/// Binds one core's socket for `addr`. Needs CAP_NET_BIND_SERVICE for ports < 1024 (ambient
-/// capability in the systemd unit).
 pub(crate) fn bind(addr: SocketAddr, kind: ListenerKind) -> io::Result<OwnedFd> {
     let transport = SocketKind::of(kind);
     let domain = Domain::for_address(addr);
@@ -97,8 +77,6 @@ fn tune(sock: &socket2::Socket, transport: SocketKind) -> io::Result<()> {
     }
 }
 
-/// A bound socket this process did not bind: the process it takes over from handed it down,
-/// so the connections and datagrams queued on it are served rather than lost.
 #[derive(Debug)]
 pub(crate) struct Inherited {
     pub transport: SocketKind,
@@ -107,9 +85,6 @@ pub(crate) struct Inherited {
 }
 
 impl Inherited {
-    /// Reads from the socket itself what it is: a listening TCP socket or a UDP socket, bound
-    /// to an IP address. Anything else is an error. The descriptor is made non-blocking and
-    /// close-on-exec, as [`bind`] makes its own.
     pub fn identify(fd: OwnedFd) -> io::Result<Inherited> {
         let sock = socket2::Socket::from(fd);
         let kind = sock.r#type()?;
@@ -140,12 +115,10 @@ impl Inherited {
         })
     }
 
-    /// Whether this socket can serve the listener `key`.
     pub fn serves(&self, key: ListenerKey) -> bool {
         self.transport == SocketKind::of(key.kind) && self.addr == key.addr
     }
 
-    /// The socket as [`bind`] would have left it, with this build's options.
     pub fn adopt(self) -> io::Result<OwnedFd> {
         let sock = socket2::Socket::from(self.fd);
         tune(&sock, self.transport)?;
@@ -155,15 +128,11 @@ impl Inherited {
 
 #[cfg(test)]
 impl Inherited {
-    /// A socket for a `kind` listener on a loopback port the kernel picks. The port is this
-    /// socket's from the start, where a port found free and bound afterwards can go to
-    /// another test in between.
     pub fn fresh(kind: ListenerKind) -> Inherited {
         let any = "127.0.0.1:0".parse().unwrap();
         Inherited::identify(bind(any, kind).unwrap()).unwrap()
     }
 
-    /// Another socket on this one's address, as another core's.
     pub fn sibling(&self, kind: ListenerKind) -> Inherited {
         Inherited::identify(bind(self.addr, kind).unwrap()).unwrap()
     }
@@ -226,15 +195,12 @@ fn getsockopt_int(
 }
 
 impl Listener {
-    /// Registers a socket from [`bind`] with the current core's reactor.
     pub fn new(key: ListenerKey, fd: OwnedFd) -> io::Result<Listener> {
         Ok(Listener {
             key,
             fd: crate::net::register(fd)?,
         })
     }
-    /// accept4(SOCK_NONBLOCK | SOCK_CLOEXEC); TCP_NODELAY and SO_KEEPALIVE come from the
-    /// listener.
     pub async fn accept(&self) -> io::Result<(Socket, SocketAddr)> {
         loop {
             let mut guard = self.fd.readable().await?;
@@ -273,7 +239,6 @@ fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
     }
 }
 
-/// Development hosts without accept4: accept, then flag the descriptor.
 #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
     // SAFETY: `try_init` hands a zeroed storage and its length to accept.

@@ -1,28 +1,14 @@
-//! QPACK (RFC 9204) as the HTTP/3 layer uses it: field sections written and decoded with the
-//! static table alone, and the peer's encoder and decoder streams held to that.
-//!
-//! A section written here refers to the static table and carries every other name and value
-//! as a literal, never to the dynamic table: it is whole in its HEADERS frame, the client
-//! decodes it without waiting on the encoder stream, and one stream cannot block another
-//! (section 2.1.2). Literals take the Huffman code of HPACK (section 4.1.2) where that is
-//! shorter. The client's sections are held to the same: its table has capacity 0.
-
 use super::head::{self, Wire};
 use super::huffman;
 use crate::msg::Status;
 
-/// What a field costs against SETTINGS_MAX_FIELD_SECTION_SIZE beyond its name and value
-/// (RFC 9114 section 4.2.2).
 const FIELD_OVERHEAD: u64 = 32;
 
-/// A response's field section while it is written.
 pub(crate) struct Section<'a> {
     out: &'a mut Vec<u8>,
     size: u64,
 }
 
-/// Appends the field section of a response with `status` to `out`; `fields` adds its fields.
-/// Returns the section's size as SETTINGS_MAX_FIELD_SECTION_SIZE counts it.
 pub(crate) fn section(
     out: &mut Vec<u8>,
     status: Status,
@@ -67,11 +53,7 @@ impl Section<'_> {
         integer(self.out, 6, INDEXED, index);
     }
 
-    /// Appends a field. A field that may not be sent is left out: a name that is not a
-    /// lowercase token (RFC 9114 section 4.2) or a value with a control byte but a tab.
     pub fn field(&mut self, name: &[u8], value: &[u8]) {
-        // The static table contains only lowercase tokens here. Only a literal
-        // name needs a separate check, but either form can carry a literal value.
         let entries = entries(name);
         if (entries.is_none() && !head::token(name)) || !head::clean(Wire::H3, value) {
             return;
@@ -94,18 +76,11 @@ impl Section<'_> {
     }
 }
 
-/// Indexed field line, static table (section 4.5.2): `1`, `T` = 1, a 6-bit index.
 const INDEXED: u8 = 0b1100_0000;
-/// Literal field line with name reference, static table (section 4.5.4): `01`, `N` = 0,
-/// `T` = 1, a 4-bit index, then the value.
 const NAME_REFERENCE: u8 = 0b0101_0000;
-/// Literal field line with literal name (section 4.5.6): `001`, `N` = 0, then the name with
-/// a 3-bit length and the value.
 const LITERAL_NAME: u8 = 0b0010_0000;
-/// The first static entry named `:status`.
 const STATUS: usize = 24;
 
-/// A prefixed integer (RFC 7541 section 5.1) under `flags`.
 fn integer(out: &mut Vec<u8>, prefix: u32, flags: u8, value: usize) {
     let mask = (1usize << prefix) - 1;
     if value < mask {
@@ -120,13 +95,9 @@ fn integer(out: &mut Vec<u8>, prefix: u32, flags: u8, value: usize) {
     out.push(rest as u8);
 }
 
-/// A string literal (section 4.1.2) under `flags`: the `H` bit above a length of `prefix`
-/// bits, then the string, in the Huffman code when that is shorter.
 fn string(out: &mut Vec<u8>, prefix: u32, flags: u8, plain: &[u8]) {
     let huffman = flags | 1 << prefix;
     if plain.len() < (1 << prefix) - 1 {
-        // Either representation fits a one-byte length if we choose it. Fill
-        // the length after encoding so the common case reads the input once.
         let start = out.len();
         out.push(huffman);
         huffman::encode(plain, out);
@@ -147,7 +118,6 @@ fn string(out: &mut Vec<u8>, prefix: u32, flags: u8, plain: &[u8]) {
     out.extend_from_slice(plain);
 }
 
-/// The static table (RFC 9204 Appendix A): a name and a value per index.
 const STATIC: [(&[u8], &[u8]); 99] = [
     (b":authority", b""),
     (b":path", b"/"),
@@ -259,8 +229,6 @@ const STATIC: [(&[u8], &[u8]); 99] = [
     (b"x-frame-options", b"sameorigin"),
 ];
 
-/// The static table's entries of a field name, lowest index first. Pseudo-header names are
-/// left out: `:status` is written apart, and a response head holds no other.
 fn entries(name: &[u8]) -> Option<&'static [u8]> {
     Some(match name {
         b"age" => &[2],
@@ -314,18 +282,9 @@ fn entries(name: &[u8]) -> Option<&'static [u8]> {
     })
 }
 
-/// A field section that cannot be decoded: a connection error of type
-/// QPACK_DECOMPRESSION_FAILED (RFC 9204 section 6).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Undecodable;
 
-/// Decodes a field section and hands its fields to `emit` in order. `scratch` holds the
-/// strings that came in the Huffman code, at most 8/5 of the section.
-///
-/// The peer's encoder is given a dynamic table of capacity 0, the default of
-/// SETTINGS_QPACK_MAX_TABLE_CAPACITY (RFC 9204 section 5), so a section has the static table
-/// and literals to draw on. One that claims an insertion (a Required Insert Count other than
-/// 0) or refers to the dynamic table refers to an entry that cannot exist.
 pub(crate) fn decode(
     section: &[u8],
     scratch: &mut Vec<u8>,
@@ -344,7 +303,6 @@ pub(crate) fn decode(
     }
     while let Some(&first) = section.get(pos) {
         scratch.clear();
-        // The `N` bit of a literal says an intermediary may not index it, and none is here.
         if first & 0b1100_0000 == INDEXED {
             let index = take_integer(section, &mut pos, 6)?;
             let (name, value) = *STATIC.get(index).ok_or(Undecodable)?;
@@ -359,15 +317,12 @@ pub(crate) fn decode(
             let value = take_string(section, &mut pos, 7, scratch)?;
             emit(name.bytes(section, scratch), value.bytes(section, scratch));
         } else {
-            // A dynamic table entry, by its index or relative to the Base (sections 4.5.2 to
-            // 4.5.5).
             return Err(Undecodable);
         }
     }
     Ok(())
 }
 
-/// A prefixed integer (RFC 7541 section 5.1) from `section[*pos..]`, within 32 bits.
 fn take_integer(section: &[u8], pos: &mut usize, prefix: u32) -> Result<usize, Undecodable> {
     let mask = (1u32 << prefix) - 1;
     let first = u32::from(*section.get(*pos).ok_or(Undecodable)?) & mask;
@@ -394,8 +349,6 @@ fn take_integer(section: &[u8], pos: &mut usize, prefix: u32) -> Result<usize, U
         .map_err(|_| Undecodable)
 }
 
-/// Where a decoded string lies: in the section as it came, or in the scratch space once
-/// taken out of the Huffman code.
 #[derive(Clone, Copy)]
 enum Text {
     Section(usize, usize),
@@ -411,8 +364,6 @@ impl Text {
     }
 }
 
-/// A string literal (section 4.1.2) from `section[*pos..]`: the `H` bit above a length of
-/// `prefix` bits, then the string.
 fn take_string(
     section: &[u8],
     pos: &mut usize,
@@ -435,32 +386,17 @@ fn take_string(
     Ok(Text::Scratch(from, scratch.len()))
 }
 
-/// One of the peer's two QPACK streams (RFC 9204 section 4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// Carries the peer's encoder instructions, which change its dynamic table.
     Encoder,
-    /// Carries the peer's decoder instructions, which acknowledge this side's table.
     Decoder,
 }
 
-/// An instruction the dynamic table cannot take: a connection error of type
-/// QPACK_ENCODER_STREAM_ERROR or QPACK_DECODER_STREAM_ERROR, by the stream (RFC 9204
-/// section 6).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Refused;
 
-/// The instructions on one of the peer's QPACK streams, checked as their bytes arrive.
-///
-/// Both dynamic tables have capacity 0: the peer's because that is what it is allowed, this
-/// side's because [`Section`] never inserts. So the peer's encoder may say one thing, that
-/// its table has capacity 0 (section 4.3.1), and every insertion is an entry the table cannot
-/// hold. Its decoder may cancel a stream (section 4.4.2); an acknowledgement or an Insert
-/// Count Increment answers an insertion that was never made (sections 4.4.1 and 4.4.3).
 pub(crate) struct Instructions {
     role: Role,
-    /// Inside the integer of an instruction the table allows: its value so far, and the
-    /// shift of the next byte.
     partial: Option<(u64, u32)>,
 }
 
@@ -472,24 +408,18 @@ impl Instructions {
         }
     }
 
-    /// Takes the next bytes of the stream. An instruction cut short by their end is judged
-    /// once the rest arrives.
     pub fn take(&mut self, bytes: &[u8]) -> Result<(), Refused> {
         for &byte in bytes {
             let (value, more) = match self.partial.take() {
                 None => {
                     let mask = match self.role {
-                        // Set Dynamic Table Capacity: `001`, a 5-bit capacity.
                         Role::Encoder if byte & 0b1110_0000 == 0b0010_0000 => 0b0001_1111,
-                        // Stream Cancellation: `01`, a 6-bit stream ID.
                         Role::Decoder if byte & 0b1100_0000 == 0b0100_0000 => 0b0011_1111,
                         _ => return Err(Refused),
                     };
                     let value = byte & mask;
                     (u64::from(value), (value == mask).then_some(0))
                 }
-                // Nine more bytes hold any 62-bit stream ID; a tenth is past every value an
-                // instruction can mean.
                 Some((_, shift)) if shift > 56 => return Err(Refused),
                 Some((value, shift)) => (
                     value + (u64::from(byte & 0x7f) << shift),
@@ -506,7 +436,6 @@ impl Instructions {
     }
 }
 
-/// The fields of `section`, which decodes.
 #[cfg(test)]
 pub(super) fn decoded(section: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut fields = Vec::new();
@@ -539,7 +468,6 @@ mod tests {
             .collect()
     }
 
-    /// Entries of the static table, checked against RFC 9204 Appendix A by hand.
     #[test]
     fn the_static_table_is_the_rfcs() {
         for (index, name, value) in [
@@ -578,8 +506,6 @@ mod tests {
         }
     }
 
-    /// Every name [`entries`] knows leads to the static entries of that name and to all of
-    /// them, and every entry that is not a pseudo-header is reached.
     #[test]
     fn a_name_finds_its_static_entries() {
         for (index, (name, _)) in STATIC.iter().enumerate() {
@@ -589,25 +515,19 @@ mod tests {
         assert_eq!(entries(b"x-unknown"), None);
     }
 
-    /// The wire form of each kind of field line (RFC 9204 sections 4.5.2, 4.5.4, 4.5.6).
     #[test]
     fn field_lines_are_encoded_by_the_rfc() {
-        // Indexed, below and above the 6-bit prefix.
         assert_eq!(section(200, &[]).0, [0, 0, 0xc0 | 25]);
         assert_eq!(section(500, &[]).0, [0, 0, 0xff, 71 - 63]);
         assert_eq!(
             section(200, &[("content-type", "application/json")]).0,
             [0, 0, 0xc0 | 25, 0xc0 | 46]
         );
-        // A status the table lacks: the name of entry 24, past the 4-bit prefix, and digits,
-        // which the Huffman code shortens when two of them are below 3.
         assert_eq!(
             section(418, &[]).0,
             [0, 0, 0x5f, 24 - 15, 3, b'4', b'1', b'8']
         );
         assert_eq!(section(501, &[]).0, [0, 0, 0x5f, 24 - 15, 0x82, 0x6c, 0x01]);
-        // A name reference with a Huffman-coded value: "no-store" would be entry 40, "private"
-        // is not in the table (RFC 7541 Appendix C.6.2 has its code).
         assert_eq!(
             section(200, &[("cache-control", "private")]).0,
             [
@@ -624,7 +544,6 @@ mod tests {
                 0x4b
             ]
         );
-        // A literal name and value, both Huffman-coded (RFC 7541 Appendix C.4.3).
         assert_eq!(
             section(200, &[("custom-key", "custom-value")]).0[3..],
             [
@@ -632,7 +551,6 @@ mod tests {
                 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf
             ]
         );
-        // A value the Huffman code would lengthen goes as it is.
         assert_eq!(
             section(200, &[("etag", "\"{}\"")]).0[3..],
             [0x50 | 7, 4, b'"', b'{', b'}', b'"']
@@ -689,8 +607,6 @@ mod tests {
         }
     }
 
-    /// RFC 9114 section 4.2: names are lowercase tokens, and a value holds no control byte
-    /// that could end it elsewhere.
     #[test]
     fn a_field_that_may_not_be_sent_is_left_out() {
         let fields = [
@@ -713,25 +629,18 @@ mod tests {
         assert_eq!(size, (7 + 3 + 32) + (6 + 3 + 32));
     }
 
-    /// What a client may send that this side's sections never hold: the `N` bit, a Delta
-    /// Base, names and values in either form.
     #[test]
     fn a_section_from_a_client_decodes_by_the_rfc() {
         let section = [
             &[0, 5][..],
-            // Indexed: `:method GET`, and past the 6-bit prefix `x-frame-options sameorigin`.
             &[0xc0 | 17, 0xff, 98 - 63],
-            // A name reference with `N` set: `:path`, then a plain and a Huffman value.
             &[0x71, 2, b'/', b'b'],
             &[0x51, 0x82, 0x60, 0x7f],
-            // A literal name with `N` set, plain; then Huffman-coded name and value (RFC
-            // 7541 Appendix C.4.3).
             &[0x33, b'x', b'-', b'a', 1, b'b'],
             &[
                 0x2f, 0x01, 0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f, 0x89, 0x25, 0xa8, 0x49,
                 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf,
             ],
-            // An empty value.
             &[0x50 | 5, 0],
         ]
         .concat();
@@ -750,8 +659,6 @@ mod tests {
         assert_eq!(decoded(&[0, 0]), pairs(&[]), "a section of no field");
     }
 
-    /// RFC 9204 section 2.2: what a section cannot be decoded for. Each is a section a
-    /// decoder with an empty dynamic table cannot make fields of.
     #[test]
     fn a_section_that_needs_the_dynamic_table_or_breaks_the_format_is_refused() {
         let cases: &[(&[u8], &str)] = &[
@@ -793,7 +700,6 @@ mod tests {
         }
     }
 
-    /// Every section this side writes is one it decodes, whatever the bytes of its values.
     #[test]
     fn what_is_written_decodes_whatever_its_bytes() {
         let values = (0u8..=255)
@@ -820,8 +726,6 @@ mod tests {
         reads.iter().try_for_each(|read| instructions.take(read))
     }
 
-    /// RFC 9204 section 4.3: with a table of capacity 0, an encoder says that its capacity
-    /// is 0 and nothing else.
     #[test]
     fn an_encoder_stream_may_set_a_capacity_of_zero_and_nothing_else() {
         assert_eq!(taken(Role::Encoder, &[]), Ok(()));
@@ -843,12 +747,9 @@ mod tests {
         }
     }
 
-    /// Section 4.4: a decoder may cancel a stream. It has no section to acknowledge and no
-    /// insertion to count.
     #[test]
     fn a_decoder_stream_may_cancel_streams_and_nothing_else() {
         assert_eq!(taken(Role::Decoder, &[&[0x41, 0x40, 0x7e]]), Ok(()));
-        // Stream 4,611,686,018,427,387,903, the largest: 63, then nine bytes.
         let largest = [
             0x7f, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x44,
         ];
@@ -870,8 +771,6 @@ mod tests {
         }
     }
 
-    /// An instruction cut by the end of a read is judged with the next one, wherever the
-    /// cut falls.
     #[test]
     fn an_instruction_in_pieces_is_judged_once_whole() {
         let capacity: &[u8] = &[0x3f, 0xe1, 0xc7, 0xaf, 0xa0, 0x25];

@@ -1,6 +1,3 @@
-//! The auth steps: `forwardAuth` asks an auth server whether a request may go on, `basicAuth`
-//! looks at the name and the password that came with it.
-
 use super::{Dur, header_edits};
 use crate::auth::password::user;
 use serde::Deserialize;
@@ -15,46 +12,34 @@ use std::path::PathBuf;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ForwardAuthSpec {
-    /// The auth server's endpoint: `http://host:port/path?query`, or `https`.
     pub to: String,
-    /// Fields of an answer that lets the request pass, which the request goes on with.
     #[serde(default)]
     pub copy_headers: CopyHeaders,
-    /// The answer's field that names the user in the access log.
     pub user: Option<String>,
-    /// To connect, and again for the answer's head. Default 10s.
     pub timeout: Option<Dur>,
     #[serde(default)]
     pub denied: Denied,
-    /// Edits of the auth request, expanded against the client's request.
     #[serde(default, deserialize_with = "header_edits")]
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub tls_skip_verify: bool,
 }
 
-/// What the client gets when the auth server refuses the request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Denied {
-    /// The auth server's answer.
     #[default]
     Pass,
-    /// What the site's error routes make of its status.
     Errors,
 }
 
-/// Names, or `{ "name in the request" = "name in the answer" }`.
 #[derive(Debug, Default)]
 pub(crate) struct CopyHeaders(pub Vec<Copy>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Copy {
-    /// The field of the request.
     pub to: String,
-    /// The field of the answer.
     pub from: String,
-    /// The entry's place in the list or map, as a pointer segment before escaping.
     pub at: String,
 }
 
@@ -92,22 +77,15 @@ impl<'de> Deserialize<'de> for CopyHeaders {
     }
 }
 
-/// Its errors show no key that is not one of these and no value: each may be a password, or its
-/// hash, that someone put in the wrong place.
 #[derive(Debug, Default)]
 pub(crate) struct BasicAuthSpec {
     pub users: Option<Users>,
-    /// A file with a `name:hash` line for each user.
     pub users_file: Option<PathBuf>,
-    /// What browsers show beside the question for a password.
     pub realm: Option<String>,
-    /// The request field that tells the origin the user's name.
     pub user_header: Option<String>,
-    /// Whether the origin gets the `Authorization` field that was checked.
     pub forward_authorization: bool,
 }
 
-/// The hash of each user's password, by name.
 pub(crate) struct Users(pub BTreeMap<String, String>);
 
 impl fmt::Debug for Users {
@@ -128,7 +106,6 @@ impl<'de> Deserialize<'de> for Users {
     }
 }
 
-/// Reads a `T` from a map, and says of any other value only that it is none.
 struct SecretMap<T>(PhantomData<T>);
 
 trait FromMap: Sized {
@@ -216,7 +193,6 @@ impl FromMap for Users {
     }
 }
 
-/// A string, or nothing.
 struct Text(Option<String>);
 
 impl<'de> Deserialize<'de> for Text {

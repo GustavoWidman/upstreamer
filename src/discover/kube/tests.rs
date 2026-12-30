@@ -1,6 +1,3 @@
-//! The watch against a fake API server: real sockets, real HTTP/1.1 (chunked watches
-//! included), the server a thread whose answers each test scripts.
-
 use super::*;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -9,20 +6,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-/// What the fake server answers to one request.
 enum Reply {
     Json(u16, Value),
-    /// A watch: lines the test sends while the request is open.
     Stream(mpsc::Receiver<Item>),
-    /// Raw bytes of the whole response, written a piece at a time.
     Pieces(Vec<Vec<u8>>),
 }
 
 enum Item {
     Line(String),
-    /// The terminating chunk: the server ends the watch as `timeoutSeconds` would.
     End,
-    /// The connection drops without a terminating chunk.
     Cut,
 }
 
@@ -204,7 +196,6 @@ fn decode(text: &str) -> String {
 
 type Ready<'a> = (&'a str, Option<bool>, Option<bool>);
 
-/// An EndpointSlice: endpoints as (address, ready, terminating), ports as (name, number).
 fn slice(name: &str, version: &str, endpoints: &[Ready<'_>], ports: &[(&str, u16)]) -> Value {
     json!({
         "metadata": {"name": name, "resourceVersion": version},
@@ -246,7 +237,6 @@ fn web() -> Arc<KubeWatch> {
     })
 }
 
-/// Fast timings: only the coalescing window keeps its real 250 ms.
 fn quick() -> Timing {
     Timing {
         coalesce: Duration::from_millis(250),
@@ -288,7 +278,6 @@ impl Source {
             .expect("the watch runs")
     }
 
-    /// The first report that is not the "waiting for the first list" placeholder.
     async fn first(&mut self) -> Found {
         let waiting = self.next().await;
         assert!(
@@ -610,7 +599,6 @@ async fn bookmarks_move_the_version_and_a_clean_end_watches_again_without_a_list
     drop(tx2);
 }
 
-/// A server whose first list says `.1`, and whose later lists say `.2` at version 20.
 fn moving_server(
     first_watch: mpsc::Receiver<Item>,
     watch_answer: impl Fn(usize) -> Option<Reply> + Send + 'static,
@@ -920,7 +908,6 @@ fn query_values_are_percent_encoded() {
     assert_eq!(encode("AZaz09-._~"), "AZaz09-._~");
 }
 
-/// The open watches: the label selector each asked for, and the way to feed it.
 type Streams = Arc<Mutex<Vec<(String, mpsc::Sender<Item>)>>>;
 
 #[tokio::test]
@@ -985,7 +972,6 @@ async fn the_thread_follows_the_set_of_sources() {
     );
 }
 
-/// Standard base64 with padding.
 pub(super) fn b64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -999,7 +985,6 @@ pub(super) fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// A PEM block around `der`.
 pub(super) fn pem(der: &[u8], label: &str) -> String {
     let body = b64(der);
     let lines: Vec<&str> = body

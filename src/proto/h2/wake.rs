@@ -1,25 +1,14 @@
-//! Which of a connection's streams have work to do.
-//!
-//! The connection task polls its streams' work itself, each with a waker that names the
-//! stream's slot. An upstream socket or a timer waking a stream sets the slot's bit and wakes
-//! the connection task, which then polls only the streams whose bits are set. Events the
-//! connection sees itself (a DATA frame, a window update) set the bit directly.
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Wake, Waker};
 
 pub(super) struct Ready {
     bits: Box<[AtomicU64]>,
-    /// The connection task's waker.
     driver: Mutex<Option<Waker>>,
-    /// Whether the connection task was woken since it last looked, so a burst of stream
-    /// wake-ups wakes it once.
     notified: AtomicBool,
 }
 
 impl Ready {
-    /// A set for slots below `slots`.
     pub fn new(slots: u32) -> Arc<Ready> {
         Arc::new(Ready {
             bits: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -28,16 +17,12 @@ impl Ready {
         })
     }
 
-    /// Marks a slot from inside the connection task's poll, which looks at the set again
-    /// before it waits.
     pub fn mark(&self, slot: u32) {
         if let Some(word) = self.bits.get(slot as usize / 64) {
             word.fetch_or(1 << (slot % 64), Ordering::AcqRel);
         }
     }
 
-    /// Called at the start of the connection task's poll: wake-ups from here on reach
-    /// `waker`.
     pub fn listen(&self, waker: &Waker) {
         self.notified.store(false, Ordering::Release);
         let mut driver = self.driver.lock().unwrap_or_else(|e| e.into_inner());
@@ -46,14 +31,12 @@ impl Ready {
         }
     }
 
-    /// Whether a slot is marked.
     pub fn any(&self) -> bool {
         self.bits
             .iter()
             .any(|word| word.load(Ordering::Acquire) != 0)
     }
 
-    /// Clears the set, calling `each` with every slot that was marked. False when none was.
     pub fn take(&self, mut each: impl FnMut(u32)) -> bool {
         let mut any = false;
         for (index, word) in self.bits.iter().enumerate() {
@@ -70,7 +53,6 @@ impl Ready {
         any
     }
 
-    /// The waker of a slot's work.
     pub fn waker(self: &Arc<Self>, slot: u32) -> Waker {
         Waker::from(Arc::new(SlotWaker {
             ready: self.clone(),

@@ -1,18 +1,3 @@
-//! The per-core file catalog: what the file server and the `file`/`tryFiles` matchers know
-//! about paths. One per core (no sharing, no locks). A new plan drops the mutable entries and
-//! keeps the immutable ones: a store path's facts do not depend on the config.
-//!
-//! Immutability is the lever: a path under /nix/store never changes while it exists, and a
-//! NixOS host serves its sites from store paths. Entries for such paths never expire, missing
-//! ones included, so a warm store request does no file syscall. Entries for other roots are
-//! revalidated after 1s (stat), like nginx's open_file_cache.
-//!
-//! Bounded: at most `MAX_ENTRIES` entries and `MAX_SMALL_BYTES` of cached file contents per
-//! core, evicted CLOCK-style (an entry used since the last sweep survives it). A missing path
-//! is kept only under a key of at most `MAX_MISSING_KEY` bytes, so the keys are bounded too. Small files
-//! (<= 64 KiB) and their sidecar variants are held as `Bytes`, so a warm small-file response is
-//! a refcount bump (core-local, uncontended); larger ones keep an open descriptor.
-
 use super::negotiate::{content_type, entity_tag, http_date};
 use crate::encode::Encoding;
 use bytes::Bytes;
@@ -28,30 +13,20 @@ use std::time::{Duration, Instant};
 
 pub(crate) const MAX_ENTRIES: usize = 16 * 1024;
 pub(crate) const MAX_SMALL_BYTES: usize = 32 * 1024 * 1024;
-/// Files up to this size are read into memory; larger ones are sent from their descriptor.
 pub(crate) const SMALL_FILE: u64 = 64 * 1024;
-/// An ETag sidecar longer than this is not an ETag.
 const MAX_ETAG: u64 = 256;
-/// The longest key a missing path is kept under. A client chooses the paths it asks for, and
-/// each missing one would otherwise stay under a key as long as the request head allows:
-/// with this, the keys of missing paths hold at most `MAX_ENTRIES` times this many bytes.
-/// Longer missing paths are looked up on every request.
 const MAX_MISSING_KEY: usize = 512;
 
-/// What a path is, as the file server sees it.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
-    /// Absent, unreadable, or not a regular file or directory.
     Missing,
     Dir,
     File(Rc<FileEntry>),
 }
 
-/// A regular file with everything a response needs, computed once.
 #[derive(Debug)]
 pub(crate) struct FileEntry {
     pub identity: Content,
-    /// Indexed by `Encoding as usize`: the sidecars found on disk, among those looked for.
     pub variants: [Option<Content>; 3],
     /// `None` when the mtime is <= 1 (every store path), where a date would lie.
     pub last_modified: Option<[u8; 29]>,
@@ -60,31 +35,21 @@ pub(crate) struct FileEntry {
     looked_for: LookedFor,
 }
 
-/// The bytes of one representation of a file, and its validator.
 #[derive(Debug)]
 pub(crate) struct Content {
     pub len: u64,
     pub data: Data,
-    /// A valid entity-tag of these bytes: the content of the ETag sidecar beside the file that
-    /// holds them (`index.html.etag`, `index.html.br.etag`) when there is one, else derived
-    /// from that file's store path and size (store files) or its mtime and size. Each encoding
-    /// has its own, as with Caddy: one strong tag on two representations would let If-Range
-    /// or a cache splice their bytes together (RFC 9110 §8.8.3).
     pub etag: Box<[u8]>,
 }
 
 #[derive(Debug)]
 pub(crate) enum Data {
     Small(Bytes),
-    /// Shared with in-flight responses, so eviction never closes a descriptor being sent.
     Open(Rc<File>),
 }
 
-/// What the file server asks of a file beyond its existence: which precompressed sidecars and
-/// which ETag sidecar to look for.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Want<'a> {
-    /// Bit `Encoding as usize` set for each sidecar encoding.
     encodings: u8,
     etag_ext: Option<&'a [u8]>,
 }
@@ -98,7 +63,6 @@ impl<'a> Want<'a> {
     }
 }
 
-/// The [`Want`] an entry was built for.
 #[derive(Debug)]
 struct LookedFor {
     encodings: u8,
@@ -111,14 +75,12 @@ impl LookedFor {
     }
 }
 
-/// Size and lifetime limits; [`Catalog::default`] uses the module constants.
 #[derive(Debug)]
 pub(crate) struct Limits {
     pub entries: usize,
     pub small_bytes: usize,
     pub small_file: u64,
     pub revalidate: Duration,
-    /// Paths under this prefix are immutable.
     pub store: Box<[u8]>,
 }
 
@@ -137,7 +99,6 @@ impl Default for Limits {
 #[derive(Debug)]
 struct Slot {
     node: Node,
-    /// `None` for immutable paths: never revalidated.
     checked: Option<Instant>,
     referenced: Cell<bool>,
 }
@@ -161,7 +122,6 @@ impl FileEntry {
             })
             .sum()
     }
-    /// The representation for `encoding` (`None`: identity), if it exists.
     pub fn content(&self, encoding: Option<Encoding>) -> Option<&Content> {
         match encoding {
             None => Some(&self.identity),
@@ -174,7 +134,6 @@ impl FileEntry {
 pub(crate) struct Catalog {
     map: FxHashMap<Box<[u8]>, Slot>,
     small_bytes: usize,
-    /// Scratch for the full path of the current lookup, so a warm lookup allocates nothing.
     key: Vec<u8>,
     limits: Limits,
 }
@@ -188,9 +147,6 @@ impl Catalog {
         }
     }
 
-    /// Existence check for `file` matchers and `tryFiles`: `root` + `rel` names a regular file,
-    /// or a directory when `rel` ends in `/`. A `rel` with a `..` segment never exists, so a
-    /// candidate built from config literals cannot leave the root either.
     pub fn probe(&mut self, root: &[u8], rel: &[u8]) -> bool {
         match self.node(root, &[rel], None) {
             Node::Dir => rel.ends_with(b"/"),
@@ -199,13 +155,10 @@ impl Catalog {
         }
     }
 
-    /// Full entry for the file server (opens and fills on a miss). `rel` is joined with `/`
-    /// (a directory and an index name). The entry has every sidecar `want` asks for.
     pub fn lookup(&mut self, root: &[u8], rel: &[&[u8]], want: &Want<'_>) -> Node {
         self.node(root, rel, Some(want))
     }
 
-    /// On a new plan: keep immutable (store) entries, drop the rest.
     pub fn retain_immutable(&mut self) {
         let mut freed = 0;
         self.map.retain(|_, slot| {
@@ -265,8 +218,6 @@ impl Catalog {
         node
     }
 
-    /// Builds `root/rel[0]/rel[1]..` in `self.key`, with repeated and trailing slashes removed.
-    /// `false` when a part has a `..` segment.
     fn set_key(&mut self, root: &[u8], rel: &[&[u8]]) -> bool {
         self.key.clear();
         self.key.extend_from_slice(root);
@@ -301,9 +252,6 @@ impl Catalog {
         self.map.insert(Box::from(self.key.as_slice()), slot);
     }
 
-    /// Frees room for one entry holding `incoming` cached bytes, and an eighth of the entry
-    /// limit beyond it so sweeps stay rare: first entries unused since the last sweep (clearing
-    /// the mark of the others), then any until the limits hold.
     fn evict(&mut self, incoming: usize) {
         let max_entries = self.limits.entries - (self.limits.entries / 8).max(1);
         let max_bytes = self.limits.small_bytes.saturating_sub(incoming);
@@ -368,9 +316,6 @@ fn open_at_once(path: &[u8]) -> io::Result<File> {
         .open(OsStr::from_bytes(path))
 }
 
-/// Opens a regular file as one representation: its bytes when small, its descriptor
-/// otherwise, and its ETag (from `<path><etag_ext>` when that holds one). `None` for anything
-/// that is not a readable regular file. `scratch` holds the ETag sidecar's path.
 fn open(
     path: &[u8],
     immutable: bool,
@@ -401,7 +346,6 @@ fn open(
     Some((Content { len, data, etag }, meta))
 }
 
-/// The content of an ETag sidecar, trimmed, when it is one valid entity-tag.
 fn etag_sidecar(path: &[u8]) -> Option<Box<[u8]>> {
     let mut bytes = Vec::new();
     open_at_once(path)
@@ -413,9 +357,6 @@ fn etag_sidecar(path: &[u8]) -> Option<Box<[u8]>> {
     (bytes.len() as u64 <= MAX_ETAG && entity_tag(tag).is_some()).then(|| Box::from(tag))
 }
 
-/// A store path names its content, so the path and size identify the bytes (store mtimes are
-/// all 1). Elsewhere the mtime and size do. FNV-1a keeps the tag identical on every core and
-/// across restarts.
 fn derived_etag(path: &[u8], meta: &Metadata, immutable: bool) -> Box<[u8]> {
     let tag = if immutable {
         let hash = path.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
@@ -453,9 +394,6 @@ mod tests {
         assert!(!catalog.probe(root, b"/blog/../blog/index.html"));
     }
 
-    /// A client chooses the paths it asks for, so the keys of paths nothing is at are what it
-    /// could fill the cache with: a long one is looked up and not kept. What exists is kept
-    /// whatever its length, since the tree bounds it.
     #[test]
     fn a_long_missing_path_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();

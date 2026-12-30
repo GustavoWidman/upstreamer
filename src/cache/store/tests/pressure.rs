@@ -1,5 +1,3 @@
-//! The store under random operations, against a plain map, and under several cores at once.
-
 use super::*;
 use crate::runtime::testing::disruptive_section;
 use proptest::prelude::*;
@@ -7,7 +5,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 
-/// What an object's bytes are derived from. Its head has all three numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Content {
     key: u64,
@@ -37,7 +34,6 @@ impl Content {
         (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ at as u64).to_le_bytes()
     }
 
-    /// Mostly small, some over [`SMALL_BODY`], a few with a segment of their own.
     fn len(self) -> usize {
         let mixed = (self.key ^ self.version << 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
         let len = match mixed % 16 {
@@ -66,7 +62,6 @@ impl Content {
 #[derive(Clone, Debug)]
 enum Op {
     Lead(u64, u8),
-    /// Ends the fill at this place of those in flight.
     Publish(usize),
     Freshen(usize, u64, u8),
     Drop(usize),
@@ -97,13 +92,10 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Three URIs of two keys each, so keys share a hash.
 fn uri_of(key: u64) -> u64 {
     key / 2
 }
 
-/// The latest object stored of each key and variant: the version in its head, and the content
-/// its body was made from.
 type Model = HashMap<(u64, u8), (u64, Content)>;
 
 fn check_against(model: &Model, key: u64, variant: u8, object: &Object<u32>) -> Content {
@@ -130,7 +122,6 @@ fn run_model(store: &Kept, ops: Vec<Op>) {
                     variant,
                     version,
                 };
-                // Any object found is taken as stale.
                 let found = locals[0].lookup(uri_of(key), &key.to_le_bytes(), starts(variant));
                 let key = key.to_le_bytes();
                 let role = store.fill(
@@ -256,12 +247,9 @@ proptest! {
 
 const KEYS: u64 = 96;
 
-/// The origin of the stress test, and what readers may rely on.
 struct World {
     store: Arc<Store<u32>>,
-    /// The version the origin has of each key.
     origin: Vec<AtomicU64>,
-    /// The version below which an invalidation that has returned leaves nothing.
     floor: Vec<AtomicU64>,
     stop: AtomicBool,
     hits: AtomicU64,
@@ -269,7 +257,6 @@ struct World {
     followed: AtomicU64,
 }
 
-/// One core: looks keys up, fetches what is missing, changes some, and holds bodies.
 async fn core(world: Arc<World>, seed: u64) {
     let (store, local) = (&world.store, Rc::new(Local::new(world.store.clone())));
     let keeper = tokio::task::spawn_local({
@@ -283,7 +270,6 @@ async fn core(world: Arc<World>, seed: u64) {
             .wrapping_mul(0x5851_F42D_4C95_7F2D)
             .wrapping_add(seed | 1);
         let (dice, key) = (random >> 40, (random >> 33) % KEYS);
-        // Some keys are asked for far more than others.
         let key = if dice.is_multiple_of(2) { key % 8 } else { key };
         let (uri, bytes) = (uri_of(key), key.to_le_bytes());
         let at = key as usize;
@@ -355,7 +341,6 @@ async fn core(world: Arc<World>, seed: u64) {
     let _ = keeper.await;
 }
 
-/// Until so many responses have been stored, or for so long.
 fn stress(kept: &Kept, most: u64, time: Duration) {
     let budget = 8 * WIDE;
     let numbers = |first| (0..KEYS).map(|_| AtomicU64::new(first)).collect();
@@ -393,7 +378,6 @@ fn stress(kept: &Kept, most: u64, time: Duration) {
     assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
     assert!(stats.evictions > 0);
 
-    // Nothing is left behind: not an object, a byte of a copy, or a range of the region.
     world.store.shutdown();
     if let Some(disk) = &world.store.disk {
         assert!(disk.join(Duration::from_secs(20)));
@@ -414,7 +398,6 @@ fn cores_share_a_store_under_pressure() {
     stress(&store, u64::MAX, Duration::from_secs(2));
 }
 
-/// Some 60 MB written, which is seven times its size.
 #[test]
 fn cores_share_a_store_on_disk_under_pressure() {
     let _alone = disruptive_section();

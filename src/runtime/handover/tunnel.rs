@@ -1,20 +1,3 @@
-//! A tunnel as one message from a predecessor to its successor.
-//!
-//! A tunnel is a connection that was answered 101: bytes both ways between a client and an
-//! origin until one of them closes. Its two sockets can change hands between two processes;
-//! everything else a tunnel is travels as a [`Tunnel`]: the client's TLS session and the
-//! records in flight, the bytes read from either side and not yet written to the other, the
-//! idle timeout and how much of it is left, and what the request is accounted with once the
-//! tunnel ends.
-//!
-//! The encoding is read by another version of this program. It starts with [`VERSION`], and a
-//! decoder refuses a version it does not know. Integers are big-endian, a byte string follows
-//! its length, and every length has a bound, so a message is at most [`MAX_MESSAGE`] bytes.
-//! There is one encoding of a tunnel: what decodes encodes to the same bytes.
-//!
-//! A message holds the keys of the client's TLS session. [`Tunnel::encode`] returns it in a
-//! buffer that is zeroed when dropped, and whoever receives one holds it the same way.
-
 use crate::net::TlsState;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::tls::record::{Direction, Material, State};
@@ -22,40 +5,23 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The encoding's version, its first byte.
 pub(crate) const VERSION: u8 = 1;
 
-/// The most one of a tunnel's four buffers holds. A tunnel reads into a buffer of 64 KiB and
-/// reads again only once it is written, so a buffer in use is far below this.
 #[cfg(not(target_os = "epitaph"))]
 pub(crate) const MAX_BUFFER: usize = 256 * 1024;
-/// The most one of a tunnel's four buffers holds. A tunnel reads again only once its buffer is
-/// written, and one read takes up to the 512 KiB that the kernel lets a core's queue hold of a
-/// connection. The queue may hold as much again by then, which joins the buffer when the
-/// tunnel moves, as may a part of a TLS record.
 #[cfg(target_os = "epitaph")]
 pub(crate) const MAX_BUFFER: usize = 2 * 1024 * 1024;
-/// The most the request's fields of an access log line take.
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;
-/// The longest path of an access log.
 pub(crate) const MAX_PATH: usize = 4096;
-/// The longest name: a site, a route, an origin's host or label.
 pub(crate) const MAX_NAME: usize = 1024;
-/// The longest message: every part at its bound, and the fixed-size parts.
 pub(crate) const MAX_MESSAGE: usize = 4 * MAX_BUFFER + MAX_REQUEST + MAX_PATH + 4 * MAX_NAME + 256;
 
-/// Why bytes are not a tunnel, or a tunnel has no encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Malformed {
-    /// The encoding of another version of the program.
     Version(u8),
-    /// The message ends inside a part.
     Truncated,
-    /// The named part is longer than its bound.
     TooLong(&'static str),
-    /// The named part has a value it cannot have.
     Invalid(&'static str),
-    /// Bytes follow the tunnel.
     Trailing,
 }
 
@@ -71,80 +37,54 @@ impl std::fmt::Display for Malformed {
     }
 }
 
-/// All a tunnel is besides its two sockets.
 #[derive(Debug)]
 pub(crate) struct Tunnel<'a> {
-    /// The client's TLS, `None` on a cleartext connection.
     pub tls: Option<TlsState<'a>>,
-    /// Bytes the client sent that the origin has not been written.
     pub to_origin: &'a [u8],
-    /// Bytes the origin sent that the client has not been written.
     pub to_client: &'a [u8],
     pub idle: Option<Idle>,
     pub account: Account<'a>,
 }
 
-/// A tunnel's idle timeout, and how much of it is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Idle {
-    /// The tunnel ends once nothing has moved for this long.
     pub after: Duration,
-    /// The time left until it ends if nothing moves: at most `after`.
     pub left: Duration,
 }
 
-/// What the request that became a tunnel is accounted with when the tunnel ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Account<'a> {
-    /// When the request started, in nanoseconds of the machine's monotonic clock, which every
-    /// process reads the same.
     pub started: u64,
-    /// The status the client was answered with.
     pub status: u16,
-    /// Bytes delivered to the client so far.
     pub sent: u64,
-    /// The listener that accepted the client's connection.
     pub listener: ListenerKey,
     pub origin: Origin<'a>,
     pub log: Option<Log<'a>>,
     pub metrics: Option<Metrics<'a>>,
 }
 
-/// The origin a tunnel runs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Origin<'a> {
-    /// Its label: what its series and its requests in flight are counted under.
     pub label: &'a str,
-    /// Its host and port, as an access log line names it.
     pub host: &'a str,
     pub port: u16,
-    /// Whether the tunnel counts as a request in flight on the origin: a pool chose it.
     pub pooled: bool,
 }
 
-/// The request's access log line, but for what is known only at its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Log<'a> {
-    /// The file the line belongs in.
     pub path: &'a [u8],
-    /// The request's fields, as `access::request_fields` formats them.
     pub request: &'a [u8],
 }
 
-/// The series the request counts in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Metrics<'a> {
     pub site: &'a str,
     pub route: &'a str,
-    /// What the origin answered (a status code, or the code of a failure's cause) and how
-    /// many microseconds that took.
     pub answer: Option<(u16, u32)>,
 }
 
 impl<'a> Tunnel<'a> {
-    /// The tunnel's encoding, in a buffer that never moved while it was written: no copy of
-    /// the keys is left behind in memory that was given back. An error when a part is longer
-    /// than a decoder accepts.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Malformed> {
         let mut len = Count(0);
         self.write(&mut len)?;
@@ -192,7 +132,6 @@ impl<'a> Tunnel<'a> {
         self.account.write(out)
     }
 
-    /// The tunnel `message` encodes, which borrows its buffers and names from it.
     pub fn decode(message: &'a [u8]) -> Result<Tunnel<'a>, Malformed> {
         let mut input = Reader(message);
         match input.u8()? {
@@ -367,12 +306,10 @@ impl<'a> Account<'a> {
     }
 }
 
-/// The status codes HTTP has.
 const STATUSES: std::ops::Range<u16> = 100..1000;
 const HTTP: u8 = 0;
 const HTTPS: u8 = 1;
 
-/// Where an encoding goes: a buffer, or a count of its bytes.
 trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }
@@ -395,7 +332,6 @@ fn put_bool(out: &mut impl Sink, value: bool) {
     out.put(&[u8::from(value)]);
 }
 
-/// A byte string of at most `max` bytes after its length.
 fn put_bytes(
     out: &mut impl Sink,
     bytes: &[u8],
@@ -410,7 +346,6 @@ fn put_bytes(
     Ok(())
 }
 
-/// What is left of a message.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -440,7 +375,6 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_be_bytes)
     }
 
-    /// One encoding per value: a flag is 0 or 1.
     fn bool(&mut self, part: &'static str) -> Result<bool, Malformed> {
         match self.u8()? {
             0 => Ok(false),
@@ -449,8 +383,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The bound is checked before the bytes are looked for: a length says nothing about how
-    /// much memory its message takes.
     fn bytes(&mut self, max: usize, part: &'static str) -> Result<&'a [u8], Malformed> {
         let len = self.u32()? as usize;
         if len > max {
@@ -464,16 +396,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Fuzz entry point; not part of the API.
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
     use crate::tls::record::Session;
 
-    /// A message from a predecessor, as a successor reads it. Whatever the bytes are, they
-    /// decode without a panic to a tunnel or to an error; a tunnel lies within every bound,
-    /// encodes back to the same bytes, and its TLS state makes a session that exports the
-    /// same state, or none.
     pub fn input(data: &[u8]) {
         let Ok(tunnel) = Tunnel::decode(data) else {
             return;
@@ -560,7 +487,6 @@ mod tests {
         }
     }
 
-    /// TLS_AES_128_GCM_SHA256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.
     const TLS13: u16 = 0x1301;
     const TLS12: u16 = 0xc02f;
 
@@ -577,7 +503,6 @@ mod tests {
         }
     }
 
-    /// The fields of two tunnels side by side: key material has no `PartialEq`, on purpose.
     fn assert_same(a: &Tunnel<'_>, b: &Tunnel<'_>) {
         assert_eq!(
             (a.to_origin, a.to_client, a.idle, a.account),
@@ -757,7 +682,6 @@ mod tests {
             assert!(matches!(tunnel.encode(), Err(Malformed::TooLong(_))));
         }
 
-        // A length past its bound is refused before the bytes it announces are looked for.
         let message = Tunnel {
             tls: None,
             ..sample()
@@ -831,7 +755,6 @@ mod tests {
             ..sample()
         };
         let message = cleartext.encode().unwrap();
-        // The version, the TLS flag, two empty buffers and the idle flag come first.
         let at = |offset: usize, value: u8| {
             let mut changed = message.to_vec();
             changed[offset] = value;
@@ -862,7 +785,6 @@ mod tests {
             ..cleartext
         };
         let mut message = idle.encode().unwrap().to_vec();
-        // The idle flag, the timeout, then the time left.
         message[11 + 8] = 0xff;
         assert_eq!(Tunnel::decode(&message).unwrap_err(), invalid);
 
@@ -907,8 +829,6 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever a tunnel holds within the bounds, its message decodes to it, and the
-        /// message is the only one that does.
         #[test]
         fn any_tunnel_survives_its_encoding(
             tls in proptest::option::of((
@@ -984,8 +904,6 @@ mod tests {
             harness::input(&message);
         }
 
-        /// A message with bytes changed, cut short or made of anything decodes to an error
-        /// or to a tunnel that keeps what the harness checks. It never panics.
         #[test]
         fn a_damaged_message_is_an_error_or_another_tunnel(
             changes in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),

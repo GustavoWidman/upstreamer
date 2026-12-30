@@ -1,7 +1,3 @@
-//! A minimal HTTP/1.1 client for the Kubernetes API: one `GET` per connection, `Connection:
-//! close`, TLS through rustls' buffered API on a tokio socket, and a response body that is
-//! read incrementally (a watch is one chunked response that lasts minutes).
-
 use super::config::Cluster;
 use memchr::memchr;
 use std::io::{self, Read, Write};
@@ -11,17 +7,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-/// Longest response head, and longest single JSON line of a watch.
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_LINE: usize = 16 * 1024 * 1024;
-/// A list answer or an error body larger than this is a misbehaving server.
 pub(super) const MAX_BODY: usize = 64 * 1024 * 1024;
 
-/// Why a request failed.
 #[derive(Debug)]
 pub(super) enum Failure {
-    /// The server said `410 Gone` (or an `ERROR` event with that code): the resource version
-    /// is too old, so the caller relists.
     Gone,
     Other(String),
 }
@@ -44,13 +35,10 @@ impl std::fmt::Display for Failure {
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
-/// A response whose head was read and whose status is `200`.
 pub(super) struct Response {
     body: Body,
 }
 
-/// `GET path` on the cluster. `head_timeout` bounds connecting, the TLS handshake and the
-/// response head. A non-`200` answer is a [`Failure`] carrying the server's own message.
 pub(super) async fn get(
     cluster: &mut Cluster,
     path: &str,
@@ -74,7 +62,6 @@ pub(super) async fn get(
     answer(status, body, &what).await
 }
 
-/// What an answer with a parsed head means: a `200` body to read, or a failure.
 async fn answer(status: u16, body: Body, what: &str) -> Result<Response, Failure> {
     if status == 200 {
         return Ok(Response { body });
@@ -96,19 +83,15 @@ async fn answer(status: u16, body: Body, what: &str) -> Result<Response, Failure
 }
 
 impl Response {
-    /// The whole body, bounded by [`MAX_BODY`].
     pub async fn read_to_end(mut self) -> io::Result<Vec<u8>> {
         self.body.read_to_end(MAX_BODY).await
     }
 
-    /// The next line of the body without its newline; `None` at a clean end. Cancel safe: an
-    /// interrupted call loses nothing.
     pub async fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
         self.body.next_line().await
     }
 }
 
-/// A response read from `io`, as [`get`] reads one from the API server.
 #[cfg(feature = "internals")]
 pub(super) async fn read_response(
     io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -119,7 +102,6 @@ pub(super) async fn read_response(
     answer(status, body, "fuzz").await
 }
 
-/// The `message` of a `Status` object, else the first line of whatever came back.
 fn status_message(body: &[u8]) -> String {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
         && let Some(message) = value.get("message").and_then(|m| m.as_str())
@@ -139,8 +121,6 @@ async fn connect(cluster: &Cluster) -> io::Result<Box<dyn Io>> {
     let endpoint = &cluster.endpoint;
     let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     tcp.set_nodelay(true)?;
-    // A watch is silent for minutes; keepalive notices a vanished API server (a failed
-    // control-plane node, a dropped NAT entry) long before the watch's own deadline.
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
@@ -186,7 +166,6 @@ async fn request(
     read_head(io).await
 }
 
-/// Reads a response head; the body is left to read from `io`.
 async fn read_head(mut io: Box<dyn Io>) -> io::Result<(u16, Body)> {
     let mut raw = Vec::with_capacity(8 * 1024);
     loop {
@@ -254,7 +233,6 @@ fn framing(headers: &[httparse::Header<'_>]) -> io::Result<Framing> {
 enum Framing {
     Length(u64),
     Chunked(Chunk),
-    /// No length: the body ends when the server closes.
     Close,
 }
 
@@ -262,28 +240,20 @@ enum Framing {
 enum Chunk {
     Size,
     Data(u64),
-    /// The CRLF after a chunk's data.
     DataEnd,
-    /// After the last chunk: trailer lines up to the empty one.
     Trailer,
     Done,
 }
 
-/// The response body. Bytes read from the socket wait in `raw` until the framing decodes
-/// them into `out`; decoding never awaits, so the one await point (the socket read) can be
-/// cancelled without losing state.
 struct Body {
     io: Box<dyn Io>,
     raw: Vec<u8>,
     framing: Framing,
-    /// Decoded, not yet consumed.
     out: Vec<u8>,
-    /// The part of `out` known to hold no newline.
     scanned: usize,
 }
 
 impl Body {
-    /// Decodes buffered bytes into `out`. `Ok(false)` once the body is complete.
     fn decode(&mut self) -> io::Result<bool> {
         let bad = |what| io::Error::new(io::ErrorKind::InvalidData, what);
         loop {
@@ -366,7 +336,6 @@ impl Body {
         }
     }
 
-    /// More decoded bytes in `out`; `false` at the end of the body.
     async fn fill(&mut self) -> io::Result<bool> {
         loop {
             let before = self.out.len();
@@ -425,15 +394,11 @@ impl Body {
     }
 }
 
-/// A rustls client connection over a tokio socket: rustls owns the record buffers, this moves
-/// ciphertext between them and the socket.
 struct TlsStream {
     tcp: TcpStream,
     conn: rustls::ClientConnection,
 }
 
-/// The socket as the blocking reader and writer rustls expects, inside one poll: a wait
-/// becomes `WouldBlock`, with the task's waker registered.
 struct Blocking<'a, 'b> {
     tcp: &'a mut TcpStream,
     cx: &'a mut Context<'b>,
@@ -479,7 +444,6 @@ impl TlsStream {
         Poll::Ready(Ok(()))
     }
 
-    /// Reads ciphertext and decrypts it; `Ok(0)` when the server closed the socket.
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut socket = Blocking {
             tcp: &mut self.tcp,
@@ -533,7 +497,6 @@ impl AsyncWrite for TlsStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let n = this.conn.writer().write(buf)?;
-        // The record is queued in rustls; a socket that is full only delays the next poll.
         match this.poll_send(cx) {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             _ => Poll::Ready(Ok(n)),

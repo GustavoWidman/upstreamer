@@ -1,12 +1,3 @@
-//! Files that are stored in slices, for steps with `proxy.cache.slice`.
-//!
-//! The origin is asked for one range of a file at a time, and each is stored as an object of its
-//! own. Under the key of the request is a [`File`]: which version of the file the slices are of,
-//! its length, and the head and the freshness of the whole. All that holds for a stored response
-//! holds for that object, so a file is found, varied, revalidated, invalidated and purged as a
-//! response is. A slice is found only through the name that the file gives it: those of a file that
-//! was replaced or removed are never looked up again, and are the next to make way.
-//!
 //! What makes two ranges parts of one file is a strong ETag that both have (RFC 9110 §15.3.7.3).
 
 use super::answer::{Asker, FOLLOW, Object, abandon, any, part};
@@ -26,14 +17,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use tokio::time::Instant;
 
-/// One version of a file, as it is stored in place of a body. The status in its record is 206, which
-/// no other stored response has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct File {
-    /// Names its slices.
     id: [u8; 16],
     pub len: u64,
-    /// The length of each slice but the last.
     slice: u64,
 }
 
@@ -66,19 +53,16 @@ impl File {
         })
     }
 
-    /// The file that `object` stands for, unless it is a response.
     pub fn of(object: &Object) -> Option<File> {
         if record::status(object.head()) != Some(File::STATUS) {
             return None;
         }
-        // Read by the lookup, as every small body is.
         match object.body() {
             Stored::Bytes(bytes) => File::read(&bytes),
             Stored::File(..) => None,
         }
     }
 
-    /// The slice that has the byte at `at`: its key, and which bytes it is.
     fn slice(&self, at: u64) -> ([u8; 24], Range<u64>) {
         let index = at / self.slice;
         let mut key = [0; 24];
@@ -89,17 +73,13 @@ impl File {
     }
 }
 
-/// What the origin sent of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Part {
     pub range: Range<u64>,
-    /// The length of the file.
     pub len: u64,
 }
 
 impl Part {
-    /// `None` for a response that is none, or that does not tell which part of which file it is. One
-    /// with all of the file needs no ETag for that.
     pub fn of(head: &ResponseHead, body: &Body) -> Option<Part> {
         let fields = &head.fields;
         let mut ranges = fields.live().filter(|(name, ..)| *name == b"content-range");
@@ -114,7 +94,6 @@ impl Part {
         (sound && (strong || part.is_whole())).then_some(part)
     }
 
-    /// Reads a Content-Range: `bytes 0-1048575/9437184`.
     fn read(value: &[u8]) -> Option<Part> {
         let value = std::str::from_utf8(value).ok()?;
         let (unit, value) = value.split_once(' ')?;
@@ -136,53 +115,38 @@ impl Part {
         self.range == (0..self.len)
     }
 
-    /// Whether it is all there is of the file in `slice`.
     pub fn fills(&self, slice: &Range<u64>) -> bool {
         self.range == (slice.start..slice.end.min(self.len))
     }
 }
 
-/// The bytes of a file that one response is of, slice after slice: from the store, or from the
-/// origin where a slice is missing. Each is asked for when the client has what comes before it, by
-/// one of the requests that need it.
 pub(crate) struct Slices {
-    /// What is still to be sent.
     left: Range<u64>,
     current: Option<Current>,
-    /// `None` for a body that is all there is.
     more: Option<More>,
 }
 
-/// The body that `left` starts in.
 struct Current {
     body: Body,
-    /// Bytes that come before `left`.
     before: u64,
-    /// Where it ends in the file.
     end: u64,
 }
 
-/// Where the rest of a file comes from.
 pub(super) struct More {
-    /// `None` for a file that may not be stored: what the client needs of it is asked for at once.
     pub kept: Option<Kept>,
-    /// The length of the file.
     pub len: u64,
     pub etag: Box<[u8]>,
     pub origin: Asker,
 }
 
-/// A file whose slices are stored.
 pub(super) struct Kept {
     pub file: File,
-    /// Of the object that has the file, or of the fill that will store it.
     pub version: u64,
     pub freshness: Freshness,
     pub cache: Rc<CoreCache>,
 }
 
 impl Kept {
-    /// `body`, the slice that has the byte at `at`, with a copy for the store.
     pub fn keep(&self, at: u64, body: UpstreamBody) -> Body {
         let (key, range) = self.file.slice(at);
         let store = &self.cache.shared.store;
@@ -202,7 +166,6 @@ impl Slices {
         }
     }
 
-    /// `range` of a body that has all of `whole`.
     pub fn within(body: Body, whole: Range<u64>, range: Range<u64>) -> Slices {
         Slices {
             current: Some(Current {
@@ -215,7 +178,6 @@ impl Slices {
         }
     }
 
-    /// Goes on with `more` where the body it has ends.
     pub(super) fn and(self, more: More) -> Slices {
         Slices {
             more: Some(more),
@@ -227,12 +189,10 @@ impl Slices {
         self.left.end - self.left.start
     }
 
-    /// The part of the file that is read now, for whoever ends the response before its body.
     pub fn into_current(self) -> Body {
         self.current.map_or(Body::Empty, |current| current.body)
     }
 
-    /// [`Body::next_chunk`], or with `own` [`Body::next_kept_chunk`].
     pub async fn next(
         &mut self,
         core: &Core,
@@ -240,7 +200,6 @@ impl Slices {
     ) -> io::Result<Option<Bytes>> {
         while !self.left.is_empty() {
             let Some(current) = &mut self.current else {
-                // Boxed by itself, so that a piece does not take the memory of a request.
                 Box::pin(self.open()).await?;
                 continue;
             };
@@ -265,7 +224,6 @@ impl Slices {
                 && let Some(mut current) = self.current.take()
             {
                 match self.left.start == current.end {
-                    // Has it end, which needs no more bytes.
                     true => drop(read(&mut current.body, core, &mut own).await),
                     false => abandon(core, current.body, own.and_then(Option::take)),
                 }
@@ -275,7 +233,6 @@ impl Slices {
         Ok(None)
     }
 
-    /// Has the next bytes ready to be read, from the store: false if they are not there.
     pub fn open_stored(&mut self) -> bool {
         if self.current.is_some() || self.left.is_empty() {
             return true;
@@ -289,7 +246,6 @@ impl Slices {
         let name = kept.cache.shared.store.hash(&key);
         while let Some(slice) = local.lookup(name, &key, any) {
             if slice.body_len() as u64 != range.end - range.start {
-                // Of no slice of this file, whatever it is.
                 kept.cache.shared.store.remove(&slice);
             } else if local.read(&slice) {
                 let body = part(&slice, self.left.start - range.start..end - range.start);
@@ -304,8 +260,6 @@ impl Slices {
         false
     }
 
-    /// The same, from the origin where the store does not have them. It fails when the origin does
-    /// and when the file is not the same any more, which is then forgotten.
     pub async fn open(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + FOLLOW;
         let guard = loop {
@@ -336,7 +290,6 @@ impl Slices {
         let slice = |kept: &Kept| kept.file.slice(self.left.start).1;
         let range = match (&more.kept, &guard) {
             (Some(kept), Some(_)) => slice(kept),
-            // One that is not stored is asked for no more than the client needs.
             (Some(kept), None) => self.left.start..slice(kept).end.min(self.left.end),
             (None, _) => self.left.clone(),
         };
@@ -357,7 +310,6 @@ impl Slices {
             Body::Upstream(body) if same => body,
             body => {
                 abandon(&origin.core, body, None);
-                // Any other status is about the request.
                 if matches!(resp.head.status.code(), 200 | 206 | 404 | 410 | 416) {
                     origin.changed(more.kept.as_ref());
                 }
@@ -395,7 +347,6 @@ async fn read(
     }
 }
 
-/// The body of a slice on its way to the client, with a copy for the store.
 fn kept(
     mut guard: FillGuard<Freshness>,
     body: UpstreamBody,

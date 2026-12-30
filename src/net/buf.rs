@@ -1,14 +1,3 @@
-//! Per-core buffer pools. Two size classes: 16 KiB (heads, small bodies) and 64 KiB (bulk
-//! relays, file reads). A buffer is taken when IO starts and returned when the connection goes
-//! idle, so memory follows active requests, not open connections.
-//!
-//! A large buffer can also be lent filled: all of its bytes initialised, for code that writes
-//! through a `&mut [u8]`, such as an AEAD sealing out of place. A filled buffer goes back
-//! filled, so it is zeroed once, when it first leaves the pool filled, not on every loan.
-//!
-//! A [`Lender`] reads into large buffers of a pool of its thread and lends their bytes out as
-//! `Bytes` that own the buffer, for a writer that keeps what it is given after the write.
-
 use crate::spare::Spare;
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -18,8 +7,6 @@ use std::ops::Range;
 pub(crate) const SMALL: usize = 16 * 1024;
 pub(crate) const LARGE: usize = 64 * 1024;
 
-/// Free buffers kept per class: a burst of 1000 connections must not pin 16 MiB afterwards.
-/// What a burst leaves below the cap goes at the next ticks ([`BufPool::trim`]).
 const KEEP_SMALL: usize = 256;
 const KEEP_LARGE: usize = 64;
 
@@ -28,9 +15,6 @@ pub(crate) struct BufPool {
     large: RefCell<Large>,
 }
 
-/// Small buffers a trim leaves: a proxied request holds two at once, the client's reads and
-/// the origin's, a few requests in flight take a few pairs, and the first ones after a quiet
-/// spell must not allocate them.
 const FLOOR_SMALL: usize = 4;
 
 impl Default for BufPool {
@@ -42,13 +26,9 @@ impl Default for BufPool {
     }
 }
 
-/// The free large buffers, in two states that share [`KEEP_LARGE`].
 #[derive(Default)]
 struct Large {
     cleared: Spare<BytesMut>,
-    /// Buffers whose `LARGE` bytes are all initialised (`len() == LARGE`). A cleared loan
-    /// never takes one: clearing loses the record that its bytes are initialised, so a buffer
-    /// passed back and forth between the two kinds of loan would be zeroed on every round.
     filled: Spare<BytesMut>,
 }
 
@@ -59,14 +39,12 @@ impl Large {
 }
 
 impl BufPool {
-    /// Frees the buffers no loan took since the last trim. Returns how many.
     pub fn trim(&self) -> usize {
         let mut large = self.large.borrow_mut();
         self.small.borrow_mut().trim_with(drop)
             + large.cleared.trim_with(drop)
             + large.filled.trim_with(drop)
     }
-    /// How many large buffers are free.
     #[cfg(test)]
     pub fn spare_large(&self) -> usize {
         self.large.borrow().len()
@@ -84,9 +62,6 @@ impl BufPool {
             .pop()
             .unwrap_or_else(|| BytesMut::with_capacity(LARGE))
     }
-    /// A large buffer of `LARGE` initialised bytes, whose contents are unspecified. Taken from
-    /// the filled ones first; a cleared one is zeroed. Give it back with
-    /// [`BufPool::put_filled`] to keep it initialised.
     pub fn take_filled(&self) -> BytesMut {
         let mut large = self.large.borrow_mut();
         if let Some(buf) = large.filled.pop() {
@@ -99,15 +74,11 @@ impl BufPool {
         buf.resize(LARGE, 0);
         buf
     }
-    /// Keeps a buffer from [`BufPool::take_filled`] filled. One whose length changed goes
-    /// to [`BufPool::put`].
     pub fn put_filled(&self, buf: BytesMut) {
         if buf.len() != LARGE {
             return self.put(buf);
         }
         let mut large = self.large.borrow_mut();
-        // A burst of TLS handshakes can fill the pool with cleared buffers. Keep one
-        // ready to seal or each small response can fault in another 64 KiB of pages.
         if large.len() == KEEP_LARGE && large.filled.is_empty() {
             large.cleared.pop();
         }
@@ -115,8 +86,6 @@ impl BufPool {
             large.filled.push(buf);
         }
     }
-    /// Keeps the buffer if it is uniquely owned and of a pool size (cleared); drops it
-    /// otherwise. Caps each free list so a burst does not pin memory.
     pub fn put(&self, mut buf: BytesMut) {
         buf.clear();
         // `try_reclaim(n)` returns at once when `n` bytes are spare past the cursor. Otherwise
@@ -140,7 +109,6 @@ impl BufPool {
             }
             c if c <= 2 * LARGE => {
                 let mut large = self.large.borrow_mut();
-                // A cleared loan cannot use a filled buffer. Displace all but the last.
                 if large.len() == KEEP_LARGE && large.filled.len() > 1 {
                     large.filled.pop();
                 }
@@ -154,38 +122,25 @@ impl BufPool {
 }
 
 thread_local! {
-    /// The large buffers [`Lender`]s read into. Apart from a core's own pool: a lent buffer
-    /// comes back when the last `Bytes` of it drops, inside whoever kept it, and only a
-    /// thread's own state can be reached from there.
     static LENDING: BufPool = BufPool::default();
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Buffers this thread has lent and not had back.
     static LENT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Buffers the calling thread has lent and not had back: one dropped on another thread never
-/// comes back.
 #[cfg(test)]
 pub(crate) fn lent_out() -> usize {
     LENT_OUT.get()
 }
 
-/// A large buffer to read into, whose bytes are lent out with the buffer itself: for a writer
-/// that keeps what it is given after the write, as quinn keeps stream data until the peer
-/// acknowledges it. A slice of a buffer that later reads go into would keep that buffer from
-/// its pool for as long; a lent buffer is the loan's alone, and goes back to this thread's
-/// pool when the last `Bytes` of it drops, while reading goes on in another.
 pub(crate) struct Lender {
     buf: BytesMut,
-    /// Pieces lent and not yet taken, last first.
     lent: SmallVec<Bytes, 4>,
 }
 
 impl Lender {
-    /// A lender with a buffer from this thread's pool, holding `start`.
     pub fn new(start: &[u8]) -> Lender {
         let mut buf = take_lending();
         buf.extend_from_slice(start);
@@ -195,14 +150,10 @@ impl Lender {
         }
     }
 
-    /// The buffer to read into and take bytes from.
     pub fn buf(&mut self) -> &mut BytesMut {
         &mut self.buf
     }
 
-    /// Lends the `data` ranges of the buffer's bytes, each as `Bytes` that own the buffer, to
-    /// be taken in order with [`Lender::next_lent`]. The bytes from `rest` on move to another
-    /// buffer from the pool, which takes the reads from here on.
     pub fn lend(&mut self, data: &[Range<usize>], rest: usize) {
         let mut next = take_lending();
         next.extend_from_slice(&self.buf[rest..]);
@@ -215,7 +166,6 @@ impl Lender {
             .extend(data.iter().rev().map(|range| whole.slice(range.clone())));
     }
 
-    /// The next piece lent and not yet taken.
     pub fn next_lent(&mut self) -> Option<Bytes> {
         self.lent.pop()
     }
@@ -227,7 +177,6 @@ impl Drop for Lender {
     }
 }
 
-/// The buffer behind lent `Bytes`, and the address of the pool it came from.
 struct Lent {
     buf: BytesMut,
     home: usize,
@@ -240,9 +189,6 @@ impl AsRef<[u8]> for Lent {
 }
 
 impl Drop for Lent {
-    /// Back to the pool the buffer came from, when the drop is on its thread and the pool is
-    /// still there; otherwise the buffer is freed, so no thread's pool fills with buffers it
-    /// never takes.
     fn drop(&mut self) {
         #[cfg(test)]
         if LENDING.try_with(home).is_ok_and(|addr| addr == self.home) {
@@ -256,7 +202,6 @@ fn home(pool: &BufPool) -> usize {
     std::ptr::from_ref(pool).addr()
 }
 
-/// Frees the buffers of this thread's lending pool that no loan took since the last trim.
 pub(crate) fn trim_lending() -> usize {
     LENDING.try_with(BufPool::trim).unwrap_or(0)
 }
@@ -267,12 +212,9 @@ fn take_lending() -> BytesMut {
         .unwrap_or_else(|_| BytesMut::with_capacity(LARGE))
 }
 
-/// Puts `buf` in this thread's lending pool, if that is `home` (any, for `None`).
 fn give_back(mut buf: BytesMut, home_pool: Option<usize>) {
     let _ = LENDING.try_with(move |pool| {
         if home_pool.is_none_or(|addr| addr == home(pool)) {
-            // Moves the cursor of a buffer whose front was consumed back to its start, so
-            // `put` sorts it by its whole allocation.
             buf.clear();
             let _ = buf.try_reclaim(LARGE);
             pool.put(buf);
@@ -284,7 +226,6 @@ fn give_back(mut buf: BytesMut, home_pool: Option<usize>) {
 mod tests {
     use super::*;
 
-    /// The large buffers in this thread's lending pool.
     fn lending_pool() -> usize {
         LENDING.with(|pool| pool.large.borrow().len())
     }
@@ -358,7 +299,6 @@ mod tests {
         );
         assert_eq!(lent_out(), 1, "it never comes back");
 
-        // Lent by a thread that is gone, and dropped while that thread's pool is torn down.
         let lent = std::thread::spawn(|| {
             thread_local! {
                 static KEPT: RefCell<Option<Bytes>> = const { RefCell::new(None) };

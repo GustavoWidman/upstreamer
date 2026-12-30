@@ -1,5 +1,3 @@
-//! A connection to an origin and the byte stream under it.
-
 use super::timer::Deadline;
 use super::tls::ClientStream;
 use crate::net::Transport;
@@ -12,41 +10,26 @@ use std::task::{Context, Poll, ready};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Spare capacity a read is given at least.
 const MIN_SPARE: usize = 4096;
 
-/// A connection to an origin. Owned by exactly one request while checked out, by the core's
-/// pool while idle; never shared.
 pub(crate) struct UpstreamConn {
     pub io: UpstreamIo,
-    /// Bytes read from the origin and not yet consumed. Lent from the core's buffer pool
-    /// while checked out; an idle connection holds an empty buffer without an allocation.
     pub buf: BytesMut,
     pub origin: OriginId,
-    /// The `Upstreams` epoch `origin` indexes.
     pub epoch: crate::upstream::Epoch,
-    /// `Some` while a pool target's request holds the connection.
     pub busy: Option<super::pool::Busy>,
     pub idle_since: Instant,
-    /// Whether it has carried a request: its origin may have closed it meanwhile, so a
-    /// request that fails on it may go again on another.
     pub reused: bool,
-    /// Counts it among its core's connections to the origin.
     pub _open: Option<super::pool::Open>,
-    /// Response-header timeout, then tunnel idle timeout.
     pub watch: Deadline,
 }
 
-/// The stream to an origin: cleartext, or TLS driven here through rustls's buffered
-/// connection.
 pub(crate) enum UpstreamIo {
     Plain(Transport),
     Tls(Box<ClientStream>),
 }
 
 impl UpstreamIo {
-    /// Reads into the spare capacity of `buf`. `Ok(0)` is the end of the stream. Dropping the
-    /// future loses no bytes.
     pub async fn read(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
             UpstreamIo::Plain(io) => io.read(buf).await,
@@ -54,8 +37,6 @@ impl UpstreamIo {
         }
     }
 
-    /// [`UpstreamIo::read`] for the head of a response, which may leave its body for
-    /// [`crate::net::queue::Queued::lent`].
     #[cfg(target_os = "epitaph")]
     pub async fn read_head(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self.plain_socket() {
@@ -80,7 +61,6 @@ impl UpstreamIo {
         }
     }
 
-    /// The socket of a cleartext origin, which can be read straight into any buffer.
     pub fn plain_socket(&mut self) -> Option<&mut crate::net::Socket> {
         match self {
             UpstreamIo::Plain(Transport::Plain(sock)) => Some(sock),
@@ -88,8 +68,6 @@ impl UpstreamIo {
         }
     }
 
-    /// Whether the origin closed or sent bytes while the connection was idle, from the
-    /// reactor's readiness: no syscall.
     pub fn hung_up_or_readable(&self) -> bool {
         match self {
             UpstreamIo::Plain(io) => io.socket().hung_up_or_readable(),
@@ -136,7 +114,6 @@ impl AsyncWrite for UpstreamIo {
     }
 }
 
-/// One read into the spare capacity of `buf`, growing it to at least 4 KiB spare.
 pub(crate) fn poll_read_buf<R: AsyncRead + Unpin + ?Sized>(
     io: &mut R,
     cx: &mut Context<'_>,

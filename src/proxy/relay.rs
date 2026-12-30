@@ -1,14 +1,3 @@
-//! Moving bodies between two streams without buffering them whole.
-//!
-//! h1 <-> h1 bodies are relayed as raw framed bytes: a Content-Length body is copied as is, a
-//! chunked body is forwarded chunk syntax and all while a [`Tracker`] follows where it ends.
-//! Every read is written before the next read, so SSE events and DERP frames go out as they
-//! arrive; there is no flush interval because there is no buffering.
-//!
-//! A body that turns out long moves to a 64 KiB buffer, so a megabyte takes about sixteen
-//! reads and writes. When both streams expose a kernel-plaintext descriptor the copy loops
-//! can become splice(2) through a per-core pipe without changing these signatures.
-
 use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
 use super::timer::Deadline;
@@ -30,12 +19,10 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Where a message body ends in the raw bytes that carry it.
 #[derive(Debug)]
 pub(crate) struct Tracker {
     framing: Framing,
     chunked: Chunked,
-    /// `Length` framing: body bytes not yet seen.
     left: u64,
     ended: bool,
 }
@@ -57,13 +44,10 @@ impl Tracker {
         self.framing
     }
 
-    /// Whether every byte of the body has been seen.
     pub fn ended(&self) -> bool {
         self.ended
     }
 
-    /// Body bytes still to come, when the framing says so. Before any byte was seen, that is
-    /// the body's length.
     pub fn remaining(&self) -> Option<u64> {
         match self.framing {
             Framing::None => Some(0),
@@ -72,8 +56,6 @@ impl Tracker {
         }
     }
 
-    /// Takes `input`, the raw bytes that follow those already seen, and returns how many of
-    /// them belong to the body. Fewer than all of them means the body ended there.
     pub fn scan(&mut self, input: &[u8]) -> Result<usize, ParseError> {
         if self.ended {
             return Ok(0);
@@ -97,8 +79,6 @@ impl Tracker {
         }
     }
 
-    /// [`Tracker::scan`] for a reader that wants the data without chunk syntax: the ranges of
-    /// `input` that are body data are appended to `data`.
     pub fn decode(
         &mut self,
         input: &[u8],
@@ -116,8 +96,6 @@ impl Tracker {
         Ok(taken)
     }
 
-    /// The source closed. Returns whether the body is complete: a close-delimited body ends
-    /// here, any other framing must have ended before.
     pub fn close(&mut self) -> bool {
         if self.framing == Framing::UntilClose {
             self.ended = true;
@@ -126,21 +104,13 @@ impl Tracker {
     }
 }
 
-/// How far a request body got on its way to the origin.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sent {
     All,
-    /// The origin answered, or stopped taking bytes, before the body ended. Whatever it sent
-    /// is in the connection's buffer; the rest of the body was not forwarded.
     Interrupted,
-    /// The body ran past its `maxBody` limit. What went over was not forwarded.
     TooLarge,
 }
 
-/// Request body, client -> origin. `head`, already serialised, goes out in one writev with
-/// the body bytes that arrived with the request. The error is the client's: its connection
-/// failed, closed mid-body, sent broken chunk framing, or sent nothing for `idle`.
-/// `allowance` is shown every piece, and says what of it is sent.
 pub(crate) async fn copy_request(
     core: &Core,
     head: &[u8],
@@ -164,7 +134,6 @@ pub(crate) async fn copy_request(
     body.consume(n);
     loop {
         body.prefer_large(core);
-        // The timer is polled, and armed, only when the client's next bytes are not there.
         let chunk = tokio::select! {
             biased;
             chunk = body.raw() => chunk?,
@@ -194,9 +163,6 @@ pub(crate) async fn copy_request(
     }
 }
 
-/// Writes `data` to the origin. `Ok(false)` when the origin sent bytes (now in `answer`) or
-/// closed while it was not taking ours: a response that arrives early must be read, or both
-/// sides wait on full socket buffers forever.
 async fn write_unless_answered(
     io: &mut UpstreamIo,
     answer: &mut BytesMut,
@@ -219,31 +185,19 @@ async fn write_unless_answered(
     .await
 }
 
-/// How an origin's body bytes are written to an h1 client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rewrite {
-    /// As they came: a body with a length, a chunked body with its chunk syntax, or a
-    /// close-delimited body for a client that reads to the close.
     Raw,
-    /// Chunk syntax removed, for an HTTP/1.0 client.
     Unchunk,
-    /// Chunk syntax added to a close-delimited body, so the client's connection outlives it.
     Chunk,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RelayEnd {
-    /// The message ended cleanly; both sides may be reused.
     Complete,
-    /// The source closed early or a side failed; neither side is reusable.
     Broken,
 }
 
-/// Response body, origin -> h1 client. `head` goes out in one writev with the body bytes that
-/// arrived with the origin's head. While it waits for more of the body it watches the client:
-/// when the client closes, the relay ends, so the origin's connection closes too. Bytes the
-/// client sends meanwhile stay in `client_buf`. `sent` counts the bytes written after the head.
-/// With `close`, the write that ends the body ends the client's stream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn copy_response(
     core: &Core,
@@ -257,7 +211,6 @@ pub(crate) async fn copy_response(
 ) -> RelayEnd {
     let UpstreamBody { conn, track, .. } = body;
     let mut data: SmallVec<Range<usize>, 4> = SmallVec::new();
-    // The last read filled every record it was given (see `relay_records`).
     let mut filled_records = false;
     loop {
         let full = filled_records || conn.buf.len() == conn.buf.capacity();
@@ -334,9 +287,6 @@ pub(crate) async fn copy_response(
     }
 }
 
-/// The rest of a response body, between two connections of the core's queue: the client is
-/// sent what the origin sent from where the kernel put it. Bytes after the end of the body go
-/// to `rest`, the origin connection's buffer.
 #[cfg(target_os = "epitaph")]
 async fn pass_on(
     origin: &Queued,
@@ -357,7 +307,6 @@ async fn pass_on(
             Ok(false) if track.close() => return RelayEnd::Complete,
             Ok(false) | Err(_) => return RelayEnd::Broken,
         }
-        // While the client does not read, what arrived stays with the core, which can move it.
         let to = client.socket().queued().expect("the caller looked");
         if to.room().await.is_err() {
             return RelayEnd::Broken;
@@ -378,14 +327,8 @@ async fn pass_on(
     }
 }
 
-/// A relay that cannot go on: a side failed or closed early.
 struct Broken;
 
-/// One read of a response body from a cleartext origin straight into the places of TLS
-/// records to the client, which are sealed there and written: the body is not copied between
-/// the read and the encryption. Returns the body bytes written, and whether the read filled
-/// every record. Bytes after the end of the body go to `rest`, the connection's buffer. With
-/// `close`, the write that ends the body ends the client's stream.
 async fn relay_records(
     sock: &mut Socket,
     mut records: Records,
@@ -395,8 +338,6 @@ async fn relay_records(
     rest: &mut BytesMut,
     close: bool,
 ) -> Result<(u64, bool), Broken> {
-    // As much as the records hold, not only what is left of the body: a read that fills all it
-    // asked for leaves the socket marked readable, and the pool drops a connection that is.
     let mut slots = records.slots(usize::MAX);
     let room = slots.iter().map(|s| s.len()).sum::<usize>();
     let read = tokio::select! {
@@ -432,21 +373,14 @@ async fn relay_records(
     Ok((taken as u64, n == room))
 }
 
-/// One write of a response relay.
 struct Part<'a> {
-    /// The response head, on the first write.
     head: &'a [u8],
-    /// Raw body bytes, as the origin framed them.
     bytes: &'a [u8],
-    /// Ranges of `bytes` that are data, when chunk syntax is being removed.
     data: &'a [Range<usize>],
-    /// The body ends with these bytes.
     last: bool,
 }
 
 impl Part<'_> {
-    /// Returns the bytes written after the head. With `close`, the write that ends the body
-    /// ends the stream ([`Transport::write_last`]).
     async fn write(
         &self,
         rewrite: Rewrite,
@@ -483,9 +417,6 @@ impl Part<'_> {
     }
 }
 
-/// The slices of one write of a body produced in pieces: `head` (empty after the first
-/// write), then `data` as it is or as one chunk, then the last chunk when the body is
-/// `chunked` and this write ends it.
 pub(crate) fn framed<'a>(
     head: &'a [u8],
     data: &'a [u8],
@@ -508,8 +439,6 @@ pub(crate) fn framed<'a>(
     slices
 }
 
-/// Cuts the body bytes at the front of `buf` off it and returns their data, without chunk
-/// syntax. `None` when `buf` holds no data of the body: read more, unless the body ended.
 pub(crate) fn take_data(
     track: &mut Tracker,
     buf: &mut BytesMut,
@@ -534,7 +463,6 @@ pub(crate) fn take_data(
     })
 }
 
-/// A copy of the `data` ranges of `buf`, joined; `None` for no range.
 pub(crate) fn copy_data(buf: &[u8], data: &[Range<usize>]) -> Option<Bytes> {
     match data {
         [] => None,
@@ -549,10 +477,8 @@ pub(crate) fn copy_data(buf: &[u8], data: &[Range<usize>]) -> Option<Bytes> {
     }
 }
 
-/// The end of a chunked body without trailers.
 const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 
-/// The size line of a chunk of `len` bytes: hex digits and CRLF.
 fn chunk_size(len: usize, line: &mut [u8; 18]) -> &[u8] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut start = 16;
@@ -570,9 +496,6 @@ fn chunk_size(len: usize, line: &mut [u8; 18]) -> &[u8] {
     &line[start..]
 }
 
-/// Resolves when the client closes its side or its connection fails. What it sends meanwhile
-/// (a pipelined request) is kept in `buf`, up to 64 KiB; past that the client is no longer
-/// watched.
 pub(crate) async fn closed(client: &mut Transport, buf: &mut BytesMut) {
     while buf.len() < LARGE {
         if !matches!(client.read(buf).await, Ok(n) if n > 0) {
@@ -582,7 +505,6 @@ pub(crate) async fn closed(client: &mut Transport, buf: &mut BytesMut) {
     std::future::pending().await
 }
 
-/// A tunnel's two sockets and the bytes read from each that the other has not been written.
 pub(crate) struct Ends<'a> {
     pub client: &'a mut Transport,
     pub to_origin: &'a mut BytesMut,
@@ -591,7 +513,6 @@ pub(crate) struct Ends<'a> {
 }
 
 impl Ends<'_> {
-    /// The same ends, for a shorter time.
     pub fn reborrow(&mut self) -> Ends<'_> {
         Ends {
             client: self.client,
@@ -602,21 +523,11 @@ impl Ends<'_> {
     }
 }
 
-/// How [`tunnel`] returned.
 pub(crate) enum TunnelEnd<P> {
-    /// Both sides closed, and what each sent was delivered.
     Over,
-    /// `pause` resolved, to this. Both directions were waiting on their sockets and neither
-    /// side has closed: all there is of the tunnel is in its buffers and in the client's
-    /// transport, and it goes on from there, here or anywhere.
     Paused(P),
 }
 
-/// After a 101: bytes both ways until either side closes and what it sent is delivered, or
-/// `watch` passes. The caller arms `watch`; each time bytes move it is set `idle` from then.
-/// Bytes already read from either side go first. `to_client` counts the bytes delivered to
-/// the client. `pause` is polled only while the tunnel has nothing to do, and ends it once it
-/// resolves.
 pub(crate) async fn tunnel<P>(
     ends: Ends<'_>,
     watch: &mut Deadline,
@@ -651,13 +562,10 @@ pub(crate) async fn tunnel<P>(
             }
             match (up, down) {
                 (Poll::Ready(()), Poll::Ready(())) => return Poll::Ready(Ok(TunnelEnd::Over)),
-                // One direction is over: the other delivers what it holds, then ends too.
                 (Poll::Ready(()), Poll::Pending) if !origin_done => origin_done = true,
                 (Poll::Pending, Poll::Ready(())) if !client_done => client_done = true,
                 (up, down) => {
                     if client_done || origin_done {
-                        // A tunnel that is ending is not paused any more, and `pause` may
-                        // hold a place among those that wait for the same thing.
                         pause.set(None);
                     } else if up.is_pending()
                         && down.is_pending()
@@ -676,8 +584,6 @@ pub(crate) async fn tunnel<P>(
     .await
 }
 
-/// Moves bytes one way through `buf`, adding what it writes to `count`. Ready once `done` (the
-/// source ended, or the tunnel is closing) and everything read was written.
 fn pump<R, W>(
     cx: &mut Context<'_>,
     from: &mut R,

@@ -1,15 +1,9 @@
-//! The two facts renewal reads from an issued certificate (RFC 5280 section 4.1): its validity
-//! period and the DNS names of its subjectAltName. A DER walk of only those fields; the
-//! certificate's signature and key are checked where it is loaded, not here.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// What renewal needs to know about a certificate on disk.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Leaf {
     pub not_before: SystemTime,
     pub not_after: SystemTime,
-    /// subjectAltName dNSName entries, lowercased, in certificate order.
     pub names: Vec<Box<str>>,
 }
 
@@ -23,10 +17,8 @@ const GENERALIZED_TIME: u8 = 0x18;
 const VERSION: u8 = 0xa0;
 const EXTENSIONS: u8 = 0xa3;
 const DNS_NAME: u8 = 0x82;
-/// 2.5.29.17
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
-/// The validity and DNS names of a DER certificate; `None` when it does not parse.
 pub(super) fn leaf(der: &[u8]) -> Option<Leaf> {
     let mut input = der;
     let mut cert = expect(&mut input, SEQUENCE)?;
@@ -35,13 +27,13 @@ pub(super) fn leaf(der: &[u8]) -> Option<Leaf> {
         next(&mut tbs)?;
     }
     expect(&mut tbs, INTEGER)?;
-    expect(&mut tbs, SEQUENCE)?; // signature algorithm
-    expect(&mut tbs, SEQUENCE)?; // issuer
+    expect(&mut tbs, SEQUENCE)?;
+    expect(&mut tbs, SEQUENCE)?;
     let mut validity = expect(&mut tbs, SEQUENCE)?;
     let not_before = time(&mut validity)?;
     let not_after = time(&mut validity)?;
-    expect(&mut tbs, SEQUENCE)?; // subject
-    expect(&mut tbs, SEQUENCE)?; // subjectPublicKeyInfo
+    expect(&mut tbs, SEQUENCE)?;
+    expect(&mut tbs, SEQUENCE)?;
     let mut names = Vec::new();
     while let Some((tag, body)) = next(&mut tbs) {
         if tag != EXTENSIONS {
@@ -75,7 +67,6 @@ pub(super) fn leaf(der: &[u8]) -> Option<Leaf> {
     })
 }
 
-/// The next element's tag and contents. Definite lengths only, as DER requires.
 fn next<'a>(input: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&first, mut rest) = rest.split_first()?;
@@ -105,7 +96,6 @@ fn expect<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
     }
 }
 
-/// UTCTime (`YYMMDDHHMMSSZ`, years 1950 to 2049) or GeneralizedTime (`YYYYMMDDHHMMSSZ`).
 fn time(input: &mut &[u8]) -> Option<SystemTime> {
     let (tag, body) = next(input)?;
     let text = std::str::from_utf8(body).ok()?.strip_suffix('Z')?;
@@ -130,7 +120,6 @@ fn time(input: &mut &[u8]) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(secs).ok()?))
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);

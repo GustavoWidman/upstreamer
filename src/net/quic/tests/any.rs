@@ -1,28 +1,17 @@
-//! The driver under clients and handlers that do anything, in any order.
-
 use super::*;
 use proptest::prelude::*;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-/// What a handler does with a stream, by the stream's first byte.
 #[derive(Debug, Clone, Copy)]
 enum Handler {
-    /// Sends back what comes, to the end.
     Echo,
-    /// Drops the stream, unread and unfinished.
     Drop,
-    /// Ends its side without a read.
     Finish,
-    /// Stops the client and resets its own side.
     Abort,
-    /// Sends more than the client's windows take at once.
     Pour,
-    /// Holds the stream until its connection is over.
     Hold,
-    /// Holds the stream for longer than the endpoint lasts.
     Linger,
-    /// Closes the connection.
     Close,
 }
 
@@ -37,48 +26,38 @@ const HANDLERS: [Handler; 8] = [
     Handler::Close,
 ];
 
-/// What a client does with a stream it has written its request to.
 #[derive(Debug, Clone, Copy)]
 enum Ending {
-    /// Finishes its side and reads to the end.
     Read,
-    /// Finishes its side and stops the server's.
     Stop,
     Reset,
-    /// Leaves the stream as it is and reads nothing.
     Leave,
 }
 
 #[derive(Debug, Clone)]
 enum Act {
-    /// Another client connects. It may give up after a few turns.
     Connect {
         patience: Option<u8>,
     },
-    /// A client opens a stream for `handler`, with `length` bytes.
     Open {
         client: usize,
         handler: usize,
         length: usize,
         ending: Ending,
     },
-    /// A client goes on from another port.
     Move {
         client: usize,
     },
     Close {
         client: usize,
     },
-    /// A client is gone without a word.
     Vanish {
         client: usize,
     },
-    /// Something that is no packet of any connection reaches the socket or the inbox.
     Noise {
         bytes: Vec<u8>,
         inbox: bool,
     },
-    /// The core's other tasks run.
     Turns(u8),
     Sleep,
 }
@@ -106,7 +85,6 @@ fn act() -> impl Strategy<Value = Act> {
     ]
 }
 
-/// Connections drain in three probe timeouts, which start from this.
 fn quick(mut transport: TransportConfig) -> TransportConfig {
     transport.initial_rtt(Duration::from_millis(5));
     transport
@@ -154,13 +132,10 @@ async fn handle(
     }
 }
 
-/// Serves every stream of every connection, each in a task of `tasks`. The sender of `over`
-/// goes once the endpoint is gone.
 async fn serve(endpoint: Endpoint, tasks: Rc<RefCell<JoinSet<()>>>, over: watch::Receiver<()>) {
     let mut attempts = 0u8;
     while let Some(incoming) = endpoint.accept().await {
         let (streams, over) = (tasks.clone(), over.clone());
-        // Some are taken up at once and some late.
         attempts = attempts.wrapping_add(37);
         let late = attempts % 64;
         tasks.borrow_mut().spawn_local(async move {
@@ -176,13 +151,11 @@ async fn serve(endpoint: Endpoint, tasks: Rc<RefCell<JoinSet<()>>>, over: watch:
     }
 }
 
-/// A request on a stream of its own for `handler`, and what becomes of the stream.
 async fn request(conn: quinn::Connection, handler: usize, length: usize, ending: Ending) {
     let Ok((mut up, mut down)) = conn.open_bi().await else {
         return;
     };
     let handler = u8::try_from(handler).unwrap();
-    // The server may have ended the stream or the connection at any point.
     let _ = up.write_all(&vec![handler; 1 + length]).await;
     match ending {
         Ending::Read => {
@@ -201,7 +174,6 @@ async fn request(conn: quinn::Connection, handler: usize, length: usize, ending:
     }
 }
 
-/// Whether a new client gets the answer to a request.
 async fn answered(addr: SocketAddr) -> bool {
     let request = vec![0; 5000];
     let exchange = async {
@@ -219,7 +191,6 @@ async fn answered(addr: SocketAddr) -> bool {
 struct Client {
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
-    /// Requests that end while the connection lasts.
     due: JoinSet<()>,
     others: JoinSet<()>,
 }
@@ -285,7 +256,6 @@ async fn run(acts: Vec<Act>) {
             Act::Vanish { client } => {
                 if client < clients.len() {
                     let client = clients.swap_remove(client);
-                    // Nothing the client has to say from here on finds the server.
                     let nowhere = UdpSocket::bind("127.0.0.1:0").unwrap();
                     nowhere.connect("127.0.0.1:9").unwrap();
                     client.endpoint.rebind(nowhere).unwrap();
@@ -319,8 +289,6 @@ async fn run(acts: Vec<Act>) {
     let due = tokio::time::timeout(PATIENCE / 4, due).await;
     assert!(due.is_ok(), "the clients get their answers");
 
-    // The end of a core, with one more client on its way: the connections that are left close,
-    // and the socket goes.
     let last = client();
     let connecting = last.connect(addr, "a.test").unwrap();
     let last = tokio::task::spawn_local(async move { drop(connecting.await) });
@@ -354,7 +322,6 @@ async fn turn(turns: u8) {
     }
 }
 
-/// 64 cases, or as many as `PROPTEST_CASES` says.
 fn config() -> ProptestConfig {
     let mut config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_none() {
@@ -366,8 +333,6 @@ fn config() -> ProptestConfig {
 proptest! {
     #![proptest_config(config())]
 
-    /// Whatever its clients and handlers did, the driver serves the next client, ends every
-    /// connection and lets go of the socket.
     #[test]
     fn the_driver_goes_on_whatever_its_clients_do(acts in prop::collection::vec(act(), 1..40)) {
         on_core(run(acts));

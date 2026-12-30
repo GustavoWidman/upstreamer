@@ -1,11 +1,3 @@
-//! Recycled heap blocks for a future that a long-lived task runs only part of the time.
-//!
-//! A task's state is as large as the largest future it awaits inline, for its whole life. An
-//! HTTP/1.1 connection spends most of its life waiting for the next request, in a few hundred
-//! bytes of state, but the request it then runs (routing, the upstream exchange, the body
-//! relay) needs a few KiB. Running the request in a block from [`Slots`] keeps the idle task
-//! small, and recycling the blocks per core keeps the steady state free of allocations.
-
 use crate::spare::Spare;
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
@@ -15,12 +7,8 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::task::{Context, Poll};
 
-/// Free blocks kept: enough for every in-flight request of a busy core; a burst past it
-/// returns the rest to the allocator.
 const KEEP: usize = 256;
 
-/// Per-core free list of blocks for one future type (the first type run fixes the layout; a
-/// future of another layout gets a block of its own that is not kept).
 #[derive(Default)]
 pub(crate) struct Slots {
     layout: Cell<Option<Layout>>,
@@ -28,8 +16,6 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    /// Moves `fut` into a block. The returned future polls it in place and gives the block back
-    /// when it is dropped, finished or not.
     pub fn run<F: Future>(&self, fut: F) -> InSlot<'_, F> {
         const { assert!(size_of::<F>() > 0, "a future with state") };
         let layout = Layout::new::<F>();
@@ -56,7 +42,6 @@ impl Slots {
         }
     }
 
-    /// Frees the blocks no request took since the last trim. Returns how many.
     pub fn trim(&self) -> usize {
         let Some(layout) = self.layout.get() else {
             return 0;
@@ -89,7 +74,6 @@ impl Drop for Slots {
     }
 }
 
-/// A future running in a block of [`Slots`].
 pub(crate) struct InSlot<'a, F> {
     ptr: NonNull<F>,
     slots: &'a Slots,

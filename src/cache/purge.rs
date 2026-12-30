@@ -1,10 +1,3 @@
-//! What `upstreamer purge` removes: stored responses by the URL that a visitor sees.
-//!
-//! A response is stored by the URL the origin gets, and its key has the scheme besides. Where a
-//! step made that URL out of another, the record says which one the client asked for
-//! ([`record::asked`]). A purge compares with both: the client's host with the client's path, and
-//! with the origin's.
-
 use super::record;
 use super::store::{About, Picks};
 use crate::msg;
@@ -12,13 +5,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-/// Which responses to remove.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Purge {
     all: bool,
-    /// Each as [`write_url`] writes it.
     urls: HashSet<Vec<u8>>,
-    /// The starts of URLs, none of which starts with another.
     prefixes: BTreeSet<Vec<u8>>,
 }
 
@@ -30,8 +20,6 @@ impl Purge {
         }
     }
 
-    /// The responses at `urls`: `[http[s]://]host[:port][/path][?query]`, with a `*` at the end for
-    /// whatever follows there. The error says what is wrong with one.
     pub fn of(urls: &[String]) -> Result<Purge, String> {
         let mut purge = Purge::default();
         for url in urls {
@@ -93,7 +81,6 @@ impl Purge {
         Ok(())
     }
 
-    /// For [`Store::purge`](super::store::Store::purge).
     pub fn picks(self) -> Arc<Picks> {
         Arc::new(move |key, url, about| {
             let asked = match about {
@@ -104,9 +91,6 @@ impl Purge {
         })
     }
 
-    /// Whether the object with this key goes. One whose key is not of a request, such as a
-    /// [compressed copy](super::compressed), goes only with everything: no request leads to it
-    /// once the response it was made from is gone.
     fn takes(&self, key: &[u8], url: usize, asked: &[u8]) -> bool {
         if self.all {
             return true;
@@ -130,15 +114,12 @@ impl Purge {
     }
 
     fn names(&self, url: &[u8]) -> bool {
-        // Of the prefixes up to the URL in order, only the last can be one of it: another between
-        // the two would start with the first.
         let up_to = (Bound::Unbounded, Bound::Included(url));
         let last = self.prefixes.range::<[u8], _>(up_to).next_back();
         self.urls.contains(url) || last.is_some_and(|prefix| url.starts_with(prefix))
     }
 }
 
-/// The scheme in a key: `Step::query` writes the digest of the step and then its flags.
 fn https(key: &[u8], url: usize) -> Option<bool> {
     const FLAGS: usize = 32;
     key.get(FLAGS)
@@ -146,14 +127,11 @@ fn https(key: &[u8], url: usize) -> Option<bool> {
         .map(|flags| flags & 1 != 0)
 }
 
-/// The host and the target of the URL in a key, which begins with the length of the host.
 pub(super) fn split_url(url: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = url.split_first_chunk()?;
     rest.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
-/// Writes a URL in the one form that is compared: the host in lowercase, without a dot at its end,
-/// and with no port that the scheme implies. The target stays as it is.
 fn write_url(https: bool, authority: &[u8], target: &[u8], out: &mut Vec<u8>) {
     let (scheme, implied) = match https {
         true => (&b"https://"[..], &b":443"[..]),
@@ -168,7 +146,6 @@ fn write_url(https: bool, authority: &[u8], target: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(target);
 }
 
-/// A URL in a message, which goes on one line.
 fn shown(url: &str) -> String {
     const MOST: usize = 200;
     match url.char_indices().nth(MOST) {
@@ -186,7 +163,6 @@ mod tests {
         Purge::of(&urls.iter().map(|&url| url.to_owned()).collect::<Vec<_>>()).unwrap()
     }
 
-    /// A key as `Step::query` lays it out, and where its URL starts.
     fn key(https: bool, host: &str, target: &str) -> (Vec<u8>, usize) {
         let mut key = vec![7; 32];
         key.push(u8::from(https) | 2);
@@ -198,7 +174,6 @@ mod tests {
         (key, url)
     }
 
-    /// Whether `purge` takes the response to a request for `target` that no step changed.
     fn takes(purge: &Purge, https: bool, host: &str, target: &str) -> bool {
         let (key, url) = key(https, host, target);
         purge.takes(&key, url, b"")

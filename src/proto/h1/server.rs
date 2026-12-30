@@ -1,44 +1,3 @@
-//! The HTTP/1.1 connection driver: one local task per connection, which does everything for its
-//! requests inline (routing, the upstream exchange, the body relay). No channel, no extra task,
-//! no cross-thread wake between accepting a request and answering it.
-//!
-//! # Keep-alive proxied request, steady state, epoll backend
-//!
-//! | step | syscalls | allocations |
-//! |---|---|---|
-//! | wait for the request (idle connection holds no buffer) | epoll_wait, amortised over all ready sockets | 0 |
-//! | take read buffer + exchange from the core pools | 0 | 0 |
-//! | `read` the request (short read clears readiness, so no EAGAIN read follows) | 1 | 0 |
-//! | parse head (httparse), copy head into the exchange's recycled buffer, route | 0 | 0 |
-//! | check out a pooled upstream connection (core-local LIFO, no lock) | 0 | 0 |
-//! | `writev` request head (+ any body bytes already read) upstream | 1 | 0 |
-//! | wait for the upstream (epoll_wait, amortised) | ~0 | 0 |
-//! | `read` the response into the upstream connection's buffer | 1 | 0 |
-//! | parse response head, finalize headers, serialise into the exchange's `out` | 0 | 0 |
-//! | `writev` [head, body bytes still in the upstream buffer] downstream | 1 | 0 |
-//! | check the upstream connection back in, return buffers and exchange | 0 | 0 |
-//!
-//! Four socket syscalls per request, zero heap allocations. The io_uring backend keeps the
-//! same driver and removes the per-request syscalls into one batched `io_uring_enter` per
-//! loop turn.
-//!
-//! # Timeouts
-//!
-//! One [`Deadline`] per connection covers its waits in turn: keep-alive while idle, the
-//! header timeout once a request head has started and not finished, the header timeout again
-//! while an unread request body is drained. A request whose head arrives in one read never
-//! touches the timer wheel.
-//!
-//! # Where buffers live
-//!
-//! - Downstream read buffer: core `BufPool` (16 KiB), lent while a request is in progress;
-//!   kept across requests only when it holds pipelined bytes.
-//! - Request/response heads, arena, `out`: the `Exchange` (core `ExchangePool`).
-//! - Upstream read buffer: lent from the core `BufPool` while the upstream connection is
-//!   checked out; a connection is pooled only with an empty buffer.
-//! - Body relays: in place in whichever read buffer the bytes arrived in; long bodies and
-//!   tunnels move to a 64 KiB pool buffer (sendfile for files on kernel-plaintext sockets).
-
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange};
 use crate::files::FileBody;
@@ -62,27 +21,14 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-/// An unread request body up to this size is read and dropped to keep the connection;
-/// a longer one closes it.
 const MAX_DRAIN: u64 = 64 * 1024;
-/// How long a connection waits for its next request before it rests: it gives up what it
-/// holds only to go on (under TLS, the expanded keys of its record layer), and takes it back
-/// when the request comes. A connection idle this long is most likely waiting for a client's
-/// next page or poll, seconds or minutes away; taking the keys back costs a few microseconds.
-///
 /// No shorter than the core's tick, which is never further away: the deadline a new
 /// connection sets is then never the core's earliest timer. An earliest timer makes the
 /// runtime wake its own driver when it is set, a write to the driver's eventfd and a spare
 /// `epoll_wait`, two syscalls for each connection that reaches an otherwise quiet core.
 const REST: Duration = crate::runtime::TICK;
-/// How long a closing connection is read from, so the last response reaches a client that
-/// is still sending. Also how long a drain that closes idle connections waits for the first
-/// request of a connection that has carried none.
 const LINGER: Duration = Duration::from_secs(2);
 
-/// Serves one connection until close, error, idle timeout or shutdown. Between requests the
-/// task holds only the idle wait; each request runs in a block recycled by the core, so an idle
-/// connection costs a few hundred bytes of task state, not the size of the request path.
 #[expect(
     clippy::manual_async_fn,
     reason = "an async fn keeps a second copy of its arguments in its state"
@@ -90,7 +36,6 @@ const LINGER: Duration = Duration::from_secs(2);
 pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = ()> {
     async move {
         let core = &conn.core;
-        // Bytes of a pipelined next request that arrived with the previous one.
         let mut carry: Option<BytesMut> = None;
         let mut watch = Deadline::default();
         let drain = core.until_idle_close();
@@ -98,7 +43,6 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
         let mut waits = Waits::default();
         let close = loop {
             if carry.is_none() {
-                // Until the rest, then until the keep-alive timeout ([`poll_idle`]).
                 watch.set(Some(core.snapshot().plan.server.keep_alive.min(REST)));
                 waits.clear(Waits::RESTED);
                 let woken = loop {
@@ -142,15 +86,12 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
         };
         match close {
             Close::Bad(_) | Close::SlowHead | Close::Unread => Box::pin(linger(core, io)).await,
-            // The socket is the successor's: this process says nothing on it.
             Close::Moved => drop(io),
             _ => io.close().await,
         }
     }
 }
 
-/// One request, from its first byte to its response written. `Ok` keeps the connection, with
-/// the bytes of a pipelined next request if any arrived.
 async fn request(
     core: &Core,
     io: &mut Transport,
@@ -158,9 +99,7 @@ async fn request(
     carry: Option<BytesMut>,
     watch: &mut Deadline,
 ) -> Result<Option<BytesMut>, Close> {
-    // Once per request: a reload takes effect on the next request of every connection.
     let snap = core.snapshot();
-    // A client that takes nothing of a response for this long is closed (the slow read).
     io.set_write_stall(snap.plan.server.keep_alive);
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
     let mut buf = carry.unwrap_or_else(|| core.bufs.take());
@@ -175,8 +114,6 @@ async fn request(
         }
     };
 
-    // The connection is lent to the pipeline as the request body; the borrow ends when
-    // `handle` returns, before the response is written on the same connection.
     let mut state = BodyState::new(head.framing, head.expect_continue);
     let mut resp = Response::slot();
     let mut log = pipeline::handle(
@@ -222,18 +159,12 @@ async fn request(
     }
 }
 
-/// What the waits between a connection's requests remember, in one byte. The connection's
-/// task is allocated in steps of 128 bytes, so a byte more of its state can cost a step on
-/// every connection.
 #[derive(Default)]
 struct Waits(u8);
 
 impl Waits {
-    /// The drain signal holds the task's waker.
     const DRAIN_WATCHED: u8 = 1;
-    /// The connection has carried a request.
     const SERVED: u8 = 2;
-    /// This wait is past its rest: its deadline is the keep-alive timeout.
     const RESTED: u8 = 4;
 
     fn has(&self, flag: u8) -> bool {
@@ -249,20 +180,11 @@ impl Waits {
     }
 }
 
-/// How a wait for the next request ends, short of closing the connection.
 enum Woken {
-    /// Bytes arrived.
     Readable,
-    /// The connection has waited [`REST`]: it rests, then waits the rest of its keep-alive
-    /// timeout, this long.
     Rest(Duration),
 }
 
-/// The wait for the next request, the connection's first or a later one: until the connection
-/// is readable, without holding any buffer (idle keep-alive connections cost only their socket
-/// and their task's state). Ends on keep-alive timeout or shutdown, and once on the way, at
-/// [`REST`], for the connection to rest. A poll function rather than an `async fn`, so the
-/// wait adds no state of its own to the connection's task.
 fn poll_idle(
     cx: &mut Context<'_>,
     core: &Core,
@@ -278,9 +200,6 @@ fn poll_idle(
     if let Poll::Ready(ready) = readable.poll(cx) {
         return Poll::Ready(ready.map(|()| Woken::Readable).map_err(|_| Close::Io));
     }
-    // The drain signal is polled once per connection: it keeps this task's waker from then on,
-    // and each later wait reads the flag when it is woken. Polling it per wait would take the
-    // signal's lock per request.
     let closing = core.closing_idle.get()
         || (!waits.has(Waits::DRAIN_WATCHED) && {
             waits.set(Waits::DRAIN_WATCHED);
@@ -297,8 +216,6 @@ fn poll_idle(
         if waits.has(Waits::SERVED) {
             return Poll::Ready(Err(Close::Shutdown));
         }
-        // A closing connection does not rest: its deadline is the keep-alive timeout again,
-        // what is left of it after the wait so far.
         if !waits.has(Waits::RESTED) {
             waits.set(Waits::RESTED);
             let keep_alive = core.snapshot().plan.server.keep_alive;
@@ -324,7 +241,6 @@ fn poll_idle(
     Poll::Ready(Err(Close::Timeout))
 }
 
-/// One read, bounded by the connection's deadline.
 async fn read_some(
     io: &mut Transport,
     buf: &mut BytesMut,
@@ -339,9 +255,6 @@ async fn read_some(
     .await
 }
 
-/// Reads until the head is complete, parses it into `ex.req`, and leaves the body bytes that
-/// arrived with it at the front of `buf`. The header timeout starts when a read leaves the
-/// head incomplete; until then the keep-alive deadline of the idle wait still holds.
 async fn read_head(
     snap: &CoreSnapshot,
     io: &mut Transport,
@@ -387,8 +300,6 @@ async fn read_head(
     }
 }
 
-/// Answers a head that failed to parse (400, 431, 505) or took too long (408). No routing,
-/// and site headers do not apply: there is no trustworthy host.
 async fn answer_bad(core: &Core, io: &mut Transport, ex: &mut Exchange, close: &Close) {
     let status = match close {
         Close::Bad(e) => e.status(),
@@ -410,9 +321,6 @@ async fn answer_bad(core: &Core, io: &mut Transport, ex: &mut Exchange, close: &
     let _ = io.write_all_vectored(&mut [IoSlice::new(&ex.out)]).await;
 }
 
-/// Answers an upgrade and relays the tunnel until it ends here or moves to the process that
-/// replaces this one. True when it moved: `started` is empty then, and the connection is
-/// that process's.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's pieces are borrowed separately"
@@ -474,14 +382,6 @@ async fn tunnel(
     moved
 }
 
-/// Writes the response and its body, choosing the cheapest path for the body kind (see
-/// `body.rs`). `Ok` keeps the connection for the next request. It closes when either side
-/// asked to, when the request matched no site, when the response is delimited by the close,
-/// when the core keeps no connection open (it paused or drains), and when the request body
-/// was neither read nor is short enough to drain. `sent` counts the body bytes written after
-/// the head (for a tunnel, the bytes relayed to the client), whether or not the response got
-/// out whole. `started` is left empty by a tunnel that moved to another process, which
-/// accounts it at its end.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's pieces are borrowed separately"
@@ -512,7 +412,6 @@ async fn write_response(
     }
     if let Some(upgrade) = resp.upgrade.take() {
         let head = resp.take_head();
-        // Boxed: a tunnel's state stays out of the future every request runs in.
         let moved = Box::pin(tunnel(
             core, snap, io, buf, ex, head, upgrade, started, sent,
         ))
@@ -563,8 +462,6 @@ async fn write_response(
     ex.recycle(resp.take_head());
 
     let out = &ex.out[..];
-    // A response the connection closes after ends the stream: over TLS its close_notify
-    // leaves with it.
     let wrote = match body {
         body if head_only => {
             if let Body::Upstream(upstream) = body {
@@ -622,8 +519,6 @@ async fn write_response(
     Ok(())
 }
 
-/// Framing fields of a response that carries no body (HEAD, 204, 304): the length the body
-/// would have. A local body has it; a proxied response keeps what the origin declared.
 fn head_only_framing(local: bool, head: &ResponseHead, body: &Body) -> OutFraming {
     if local {
         return body.len().map_or(OutFraming::Chunked, OutFraming::Length);
@@ -639,8 +534,6 @@ fn head_only_framing(local: bool, head: &ResponseHead, body: &Body) -> OutFramin
     }
 }
 
-/// A file body after `head`: sendfile on a kernel-plaintext socket, read and written
-/// otherwise. `sent` counts the body bytes written.
 async fn send_file(
     core: &Core,
     io: &mut Transport,
@@ -665,7 +558,6 @@ async fn send_file(
     done.and(Err(io::ErrorKind::UnexpectedEof.into()))
 }
 
-/// Writes all of `bufs`; with `last`, as the last bytes of the stream.
 async fn write(io: &mut Transport, bufs: &mut [IoSlice<'_>], last: bool) -> io::Result<()> {
     match last {
         true => io.write_last(bufs).await,
@@ -673,12 +565,6 @@ async fn write(io: &mut Transport, bufs: &mut [IoSlice<'_>], last: bool) -> io::
     }
 }
 
-/// A body read chunk by chunk after `head`, each chunk written before the next is read.
-/// `chunked` frames the chunks; without it the body's length or the close delimits it. `sent`
-/// counts the bytes written after the head, chunk syntax included.
-///
-/// While the origin has no piece ready, the client has the head and is watched: one that leaves
-/// ends the body. What it sends meanwhile is kept in `buf`.
 async fn send_stream(
     core: &Core,
     io: &mut Transport,
@@ -723,8 +609,6 @@ async fn send_stream(
     }
 }
 
-/// Closes a connection whose client may still be sending: half-close, then read and drop
-/// what arrives until the client closes or [`LINGER`] passes.
 async fn linger(core: &Core, mut io: Transport) {
     use tokio::io::AsyncWriteExt;
     if io.shutdown().await.is_err() {
@@ -740,57 +624,36 @@ async fn linger(core: &Core, mut io: Transport) {
     core.bufs.put(buf);
 }
 
-/// Why a connection ends; a client closing is not an error.
 #[derive(Debug)]
 pub(crate) enum Close {
-    /// The client closed.
     Eof,
-    /// Idle past the keep-alive timeout.
     Timeout,
-    /// A request head started and did not finish within the header timeout; answered 408.
     SlowHead,
     Shutdown,
     Io,
-    /// The head did not parse; answered with its status.
     Bad(ParseError),
-    /// The last response announced the close and the client has nothing more on the way.
     Done,
-    /// The connection is a tunnel that went on in the process that replaces this one.
     Moved,
-    /// The last response announced the close while request bytes were unread.
     Unread,
 }
 
-/// Facts the driver keeps from the parsed head.
 pub(crate) struct HeadInfo {
     pub framing: Framing,
     pub keep_alive: bool,
     pub expect_continue: bool,
 }
 
-/// What is left of a request body after its request was answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unread {
     None,
-    /// At most [`MAX_DRAIN`] bytes the client is already sending.
     Short,
-    /// Too much, of unknown length, broken, or held back by the client until a
-    /// `100 Continue` that was never sent.
     Long,
 }
 
-/// Progress through the request body. Owned by the driver (not by the body handed to the
-/// pipeline), so after the handler returns the driver knows whether the body was fully read,
-/// and drains or closes accordingly.
 pub(crate) struct BodyState {
     pub track: Tracker,
-    /// Bytes at the front of the connection's buffer that belong to the body and were not
-    /// consumed yet. Everything behind them in the buffer has not been looked at.
     pending: usize,
-    /// `100 Continue` still owed before the first read.
     pub expect_continue: bool,
-    /// The body could not be read to its end: the client closed, failed, or sent broken
-    /// chunk framing. The connection is closed, without a response unless `malformed`.
     pub failed: bool,
     /// What failed the body was its chunk framing: the request is answered 400 before the
     /// close (RFC 9112 §2.2).
@@ -808,18 +671,15 @@ impl BodyState {
         }
     }
 
-    /// Whether the request has no body at all.
     pub fn is_empty(&self) -> bool {
         matches!(self.track.framing(), Framing::None | Framing::Length(0))
     }
 
-    /// Whether every byte of the body was consumed.
     #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.track.ended() && self.pending == 0
     }
 
-    /// Looks at the bytes of `buf` not seen yet and counts those of the body as pending.
     fn absorb(&mut self, buf: &BytesMut) -> io::Result<()> {
         if self.track.ended() || buf.len() == self.pending {
             return Ok(());
@@ -837,7 +697,6 @@ impl BodyState {
         }
     }
 
-    /// Drops the body bytes `buf` holds and says what is still to come.
     fn discard(&mut self, buf: &mut BytesMut) -> Unread {
         if self.absorb(buf).is_err() {
             return Unread::Long;
@@ -852,8 +711,6 @@ impl BodyState {
     }
 }
 
-/// The request body of an h1 request, read from the connection that the driver lends to the
-/// pipeline. Bytes that arrived with the head are served first, from `buf`.
 pub(crate) struct H1Body<'a> {
     pub io: &'a mut Transport,
     pub buf: &'a mut BytesMut,
@@ -861,15 +718,11 @@ pub(crate) struct H1Body<'a> {
 }
 
 impl H1Body<'_> {
-    /// The raw body bytes that are already here, possibly none. Never reads.
     pub fn buffered(&mut self) -> io::Result<&[u8]> {
         self.state.absorb(self.buf)?;
         Ok(&self.buf[..self.state.pending])
     }
 
-    /// Relay fast path for the proxy: raw framed bytes (a chunked body with its chunk
-    /// syntax) straight from `buf`, refilled from `io` when it holds none. `None` at the end
-    /// of the body. The same bytes come back until they are consumed.
     pub async fn raw(&mut self) -> io::Result<Option<&[u8]>> {
         loop {
             self.state.absorb(self.buf)?;
@@ -883,14 +736,11 @@ impl H1Body<'_> {
         }
     }
 
-    /// Marks `n` raw bytes as forwarded.
     pub fn consume(&mut self, n: usize) {
         self.buf.advance(n);
         self.state.pending -= n;
     }
 
-    /// Generic path: the next piece of body data, without chunk syntax. Not to be mixed
-    /// with [`H1Body::raw`] on one body.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         loop {
             let data = relay::take_data(&mut self.state.track, self.buf);
@@ -906,7 +756,6 @@ impl H1Body<'_> {
         }
     }
 
-    /// Moves a body that has much left to a 64 KiB buffer, once the small one is empty.
     pub fn prefer_large(&mut self, core: &Core) {
         let long = self
             .state
@@ -922,7 +771,6 @@ impl H1Body<'_> {
         }
     }
 
-    /// Reads more of the body, after telling a client that waits for it to go ahead.
     async fn fill(&mut self) -> io::Result<()> {
         let read = async {
             if self.state.expect_continue {
@@ -950,7 +798,6 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
 
-    /// A transport on one end of a socket pair, and the blocking other end as the client.
     fn pair() -> (Transport, UnixStream) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
@@ -966,7 +813,6 @@ mod tests {
             .block_on(test)
     }
 
-    /// Everything `raw` hands out until the body ends, each piece consumed whole.
     async fn drain_raw(body: &mut H1Body<'_>) -> Vec<Vec<u8>> {
         let mut pieces = Vec::new();
         while let Some(piece) = body.raw().await.unwrap() {
@@ -1208,15 +1054,11 @@ mod tests {
             },
         };
         let core = core(&generation);
-        // A stop: draining, keeping no connection open, idle connections closing.
         core.draining.set(true);
         core.keep_alive.set(false);
         core.closing_idle.set(true);
         let answered = block_on(async {
             let (io, mut client) = pair();
-            // Queued before the connection's task first looks, as a listener that accepts only
-            // once the client sent something hands it over: the reactor has not yet seen the
-            // socket readable.
             client
                 .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .unwrap();

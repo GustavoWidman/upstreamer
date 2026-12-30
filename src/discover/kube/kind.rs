@@ -1,11 +1,3 @@
-//! The client against a real API server. Ignored unless `tests/kubernetes/run.sh` provides a
-//! kind cluster and the two kubeconfigs named below; it runs these with `--ignored`.
-//!
-//! The cluster holds Deployment `web` (label `app=web`, port `http` 8080) and Service `web`
-//! (label `upstreamer.example/pool=web`) in namespace `shop`. The source under test
-//! authenticates as the ServiceAccount that only `docs/kubernetes-rbac.yaml` allows; the
-//! test mutates the cluster with admin credentials through `kubectl`.
-
 use super::*;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -29,7 +21,6 @@ fn kubectl(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The pods that should be members: running, Ready, not being deleted.
 fn ready_pods() -> BTreeSet<SocketAddr> {
     let pods: Value = serde_json::from_str(&kubectl(&[
         "-n", "shop", "get", "pods", "-l", "app=web", "-o", "json",
@@ -66,7 +57,6 @@ fn service(name: &str) -> Arc<KubeWatch> {
 
 struct Cluster {
     thread: Thread,
-    /// The last report of each source.
     last: HashMap<SourceKey, Found>,
 }
 
@@ -80,7 +70,6 @@ impl Cluster {
         }
     }
 
-    /// Takes the reports that are already waiting.
     async fn drain(&mut self) {
         while let Ok(Some(found)) =
             tokio::time::timeout(Duration::from_millis(50), self.thread.recv()).await
@@ -89,7 +78,6 @@ impl Cluster {
         }
     }
 
-    /// Reads reports until `done` accepts the latest of `source`, or `within` passes.
     async fn until(
         &mut self,
         source: &Arc<KubeWatch>,
@@ -123,7 +111,6 @@ impl Cluster {
         }
     }
 
-    /// Waits until the cluster has `pods` ready pods and the source's synced set is exactly them.
     async fn converge(
         &mut self,
         source: &Arc<KubeWatch>,

@@ -1,14 +1,3 @@
-//! Lowering of a proxy step's target: `to`, `balance`, `retries`, `failStatuses`, `health`.
-//! `Compiler::proxy` keeps the header and timeout handling and calls [`Compiler::target`] for
-//! the rest.
-//!
-//! A single origin with none of `retries`, `failStatuses` or `health` compiles to
-//! `Target::Origin`, the path with no balancing state. Everything else is a `PoolPlan`, interned
-//! by value, whose static members are interned origins. Every default is applied here, once:
-//! `retries` 1 when the pool can hold two origins (a list of two or more, or a source), else 0;
-//! passive checks on with `maxFails` 3 and `cooldown` 10s; a probe every 10s with a 2s
-//! timeout, passing on 2xx and 3xx, healthy after 2 passes and unhealthy after 3 failures.
-
 use super::{Compiler, DEFAULT_IDLE, Where, fmt_duration, parse_origin};
 use crate::config::{ActiveSpec, BalanceSpec, HealthSpec, Member, Members, ProxyFull, ProxySpec};
 use crate::plan::template::Scope;
@@ -18,22 +7,14 @@ use crate::plan::{
 };
 use std::time::Duration;
 
-/// The interned origins, pools and sources of a compile.
 #[derive(Default)]
 pub(super) struct Upstreams {
-    /// By identity ([`OriginSpec::key`], the one definition of "the same origin"); the index
-    /// is the `OriginId`.
     pub(super) origins: Vec<OriginSpec>,
-    /// Origins that only auth steps have named so far, by index: a proxy step to one of them
-    /// sets its idle timeout.
     asked: Vec<usize>,
-    /// By value; the index is the `PoolId`.
     pub(super) pools: Vec<PoolPlan>,
-    /// By value; the index is the `SourceId`.
     pub(super) sources: Vec<SourceSpec>,
 }
 
-/// The heaviest weight a member may have.
 const MAX_WEIGHT: u16 = 1000;
 const DEFAULT_MAX_FAILS: u8 = 3;
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(10);
@@ -42,7 +23,6 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_HEALTHY_AFTER: u8 = 2;
 const DEFAULT_UNHEALTHY_AFTER: u8 = 3;
 
-/// A step's `health.active`, validated; the request bytes depend on each origin's host.
 struct Probe {
     path: String,
     host: Option<String>,
@@ -73,13 +53,6 @@ impl Probe {
 }
 
 impl Compiler<'_> {
-    /// The target of a proxy step; `at` is the step's `proxy` value.
-    ///
-    /// Errors: an origin URL that does not parse; two steps giving one origin different idle
-    /// timeouts or health checks; a member listed twice; a weight above 1000; every member
-    /// at weight 0; `failStatuses` or `expect` outside 100..=599; a hash key that reads
-    /// `{re.N}` or `{err.*}`; for a Kubernetes source, `service` and `selector` both or
-    /// neither, and `serverName` or `tlsSkipVerify` with `scheme = "http"`.
     pub(super) fn target(
         &mut self,
         spec: &ProxySpec,
@@ -202,8 +175,6 @@ impl Compiler<'_> {
         ok.then_some(set)
     }
 
-    /// Passive checks (`None` inside: off) and the probe, each with its defaults. The outer
-    /// `Option` of the passive half is `None` after an error.
     fn health(
         &mut self,
         spec: Option<&HealthSpec>,
@@ -395,8 +366,6 @@ impl Compiler<'_> {
         None
     }
 
-    /// A Kubernetes source, interned by value. Its origins are the ready endpoints the watch
-    /// reports, labelled for metrics by the source.
     #[cfg(feature = "kubernetes")]
     fn source(
         &mut self,
@@ -525,8 +494,6 @@ impl Compiler<'_> {
         Some(SourceId(index as u16))
     }
 
-    /// The origin of an auth step, whose idle timeout is the one a proxy step gives it, if
-    /// there is such a step.
     pub(super) fn auth_origin(
         &mut self,
         url: &str,
@@ -536,9 +503,6 @@ impl Compiler<'_> {
         self.origin(url, at, skip_verify, None, at, None)
     }
 
-    /// Interns one origin, merging its settings (idle, probe) with an earlier mention: one
-    /// origin has one idle timeout and one health check. `skip_verify` is where
-    /// `tlsSkipVerify` was set, if it was.
     fn origin(
         &mut self,
         url: &str,
@@ -619,7 +583,6 @@ impl Compiler<'_> {
         Some(OriginId(i as u16))
     }
 
-    /// Interns a pool by value.
     fn pool(&mut self, pool: PoolPlan) -> PoolId {
         let pools = &mut self.upstreams.pools;
         let index = pools.iter().position(|p| *p == pool).unwrap_or_else(|| {

@@ -1,21 +1,6 @@
-//! Maglev lookup tables (Eisenbud et al., NSDI 2016), built by the registry when a hash
-//! pool's members change, never on the request path.
-//!
-//! Each member walks its own permutation of the table's slots (an offset and a skip derived
-//! from its identity) and claims the next free slot of it in turn. A member with a larger
-//! weight takes turns proportionally more often (the weighted variant Envoy uses). Removing
-//! one member frees only its slots, which the others claim along their own permutations, so
-//! keys owned by the remaining members mostly stay; adding one takes about 1/n of the slots.
-
-/// The largest table: a prime above 2^16, so indices still fit the slots of 65536 members.
 const MAX_SIZE: usize = 65537;
-/// The smallest table: about 1% balance for up to 20 members.
 const MIN_SIZE: usize = 2048;
 
-/// Table size for `n` members: the smallest prime at or above 100 x n rounded up to a power
-/// of two (at least 2048), at most 65537. The size is part of every key's slot, so it only
-/// changes when the member count crosses a power-of-two band: adding or removing a member
-/// inside a band moves only the keys Maglev must move.
 pub(super) fn size(n: usize) -> usize {
     let mut candidate = n
         .saturating_mul(100)
@@ -43,10 +28,6 @@ fn is_prime(n: usize) -> bool {
     true
 }
 
-/// The table: slot -> index into the member list. Member identity (not position) seeds each
-/// member's permutation and orders the turns, so replicas with the same members in another
-/// order build the same table, slot for slot, up to the index renaming. Members of weight 0
-/// own no slot; with no member of weight above 0 the table is empty.
 pub(super) fn build(member_keys: &[u64], weights: &[u16], size: usize) -> Box<[u16]> {
     debug_assert_eq!(member_keys.len(), weights.len());
     let mut order: Vec<usize> = (0..member_keys.len()).filter(|&i| weights[i] > 0).collect();
@@ -77,8 +58,6 @@ pub(super) fn build(member_keys: &[u64], weights: &[u16], size: usize) -> Box<[u
     while filled < size {
         round += 1;
         for (k, &member) in order.iter().enumerate() {
-            // A member takes a turn while its share of the slots, round * w / max_w, is ahead
-            // of what it holds: equal weights alternate, as in the paper.
             if placed[k] * max_weight >= round * u64::from(weights[member]) {
                 continue;
             }
@@ -101,8 +80,6 @@ pub(super) fn build(member_keys: &[u64], weights: &[u16], size: usize) -> Box<[u
     table.into()
 }
 
-/// The 64-bit finaliser of MurmurHash3: spreads every input bit over every output bit, so
-/// identity hashes that differ in a few low bits get unrelated walks and keys unrelated slots.
 #[inline]
 pub(crate) fn mix(mut x: u64) -> u64 {
     x ^= x >> 33;
@@ -120,7 +97,6 @@ mod tests {
         (0..n).map(|i| mix(i + 1000)).collect()
     }
 
-    /// The member each of 100k request keys lands on, by member key.
     fn owners(member_keys: &[u64], weights: &[u16]) -> Vec<u64> {
         let table = build(member_keys, weights, size(member_keys.len()));
         (0..100_000u64)

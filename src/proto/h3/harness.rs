@@ -1,24 +1,3 @@
-//! The HTTP/3 layer on an in-memory transport, for the fuzz target.
-//!
-//! One connection per input. The input names the streams a client opens and the bytes it
-//! sends on each, as records of a kind byte, a length byte and that many bytes:
-//!
-//! - bit 7 of the kind: a unidirectional stream (control, QPACK, any other type the bytes
-//!   start with); clear, a request stream;
-//! - bits 0 to 2: which of the eight streams of that direction the bytes are appended to,
-//!   each record as one read;
-//! - bits 4 and 5, of the stream's last record: 2 ends the stream in a reset, 1 leaves a
-//!   request stream open and ends a unidirectional one; otherwise a request stream ends and
-//!   a unidirectional one stays open, as a client's critical streams do.
-//!
-//! The streams reach a [`Connection`] with the limits [`serve`](super::serve) gives it,
-//! through a transport that holds their bytes in memory with no QUIC underneath and keeps
-//! what the server does to each stream. Every request stream is treated as
-//! [`stream`](super::stream) treats it up to the pipeline: its head within the header
-//! timeout, the verdict on it, its body read to the end, a response.
-//!
-//! The runtime's clock is paused, so the header timeout and the idle timeout pass at once.
-
 use super::conn::Connection;
 use super::frame::{self, Reader, Step, Take};
 use super::quic::{Code, Gone, Quic, RecvStream, SendStream};
@@ -43,13 +22,9 @@ const SERVER: ServerParams = ServerParams {
     max_streams: 8,
     max_body: None,
 };
-/// Longer than every wait of a connection: one still open after it never ends.
 const HANG: Duration = Duration::from_secs(3600);
-/// More than the server sends for eight requests: its settings, and a short response each.
 const MAX_OUTPUT: u64 = 64 * 1024;
 
-/// A stream of the connection: the client's, by the order of their first records among
-/// those of their direction, or one the server opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
     Request(usize),
@@ -57,7 +32,6 @@ enum Id {
     ServerUni(usize),
 }
 
-/// Something the server did to the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Did {
     Wrote(Id, Bytes),
@@ -67,20 +41,13 @@ enum Did {
     Closed(Code),
 }
 
-/// What became of a connection.
 #[derive(Default)]
 struct Seen {
-    /// Heads accepted for the pipeline.
     run: Cell<u32>,
-    /// Heads found malformed or answered without routing.
     refused: Cell<u32>,
-    /// Heads that did not arrive within the header timeout.
     late: Cell<u32>,
-    /// Bytes of request bodies.
     body: Cell<u64>,
-    /// Streams the server opened.
     opened: Cell<usize>,
-    /// What the server did, in order.
     did: RefCell<Vec<Did>>,
 }
 
@@ -89,7 +56,6 @@ impl Seen {
         self.did.borrow_mut().push(did);
     }
 
-    /// The bytes the server wrote on `stream`.
     fn wrote(&self, stream: Id) -> Vec<u8> {
         let did = self.did.borrow();
         let wrote = did.iter().filter_map(|did| match did {
@@ -104,11 +70,9 @@ fn count(cell: &Cell<u32>) {
     cell.set(cell.get() + 1);
 }
 
-/// How a stream ends once its bytes are read.
 #[derive(Clone, Copy)]
 enum End {
     Fin,
-    /// The client sends nothing more and nothing wakes the reader: a timeout ends the wait.
     Open,
     Reset,
 }
@@ -164,19 +128,15 @@ impl SendStream for Send {
     }
 }
 
-/// The client's side of a connection: the streams of one input, all open from the start.
 struct Client {
     uni: RefCell<VecDeque<Recv>>,
     bidi: RefCell<VecDeque<(Send, Recv)>>,
     seen: Rc<Seen>,
     closed: Cell<bool>,
-    /// Wakes those who wait for a stream once the connection closes: none comes after the
-    /// input's.
     closing: Notify,
 }
 
 impl Client {
-    /// The next stream of `streams`, or the end of the connection once none is left.
     async fn accept<T>(&self, streams: &RefCell<VecDeque<T>>) -> Result<T, Gone> {
         if self.closed.get() {
             return Err(Gone);
@@ -225,9 +185,7 @@ impl Quic for Client {
     }
 }
 
-/// The streams of an input in the order their first records come.
 fn streams(mut data: &[u8], seen: &Rc<Seen>) -> Client {
-    // Bit 7 and bits 0 to 2 of a kind name the stream.
     let mut opened: Vec<(u8, VecDeque<Bytes>, u8)> = Vec::new();
     while let [kind, len, rest @ ..] = data {
         let (bytes, rest) = rest.split_at(usize::from(*len).min(rest.len()));
@@ -298,11 +256,6 @@ thread_local! {
         .unwrap();
 }
 
-/// Serves the connection `data` describes and checks what must hold of it: it ends, no head
-/// the layer accepts is larger than the limit it was given, an accepted head is one the
-/// routes and an origin can take, no more body arrives than the client sent, a body is of
-/// the length its head declared, the server sends a bounded number of bytes, and a response
-/// it ends is whole frames in the order of a response.
 #[cfg(feature = "internals")]
 pub fn input(data: &[u8]) {
     serve(data);
@@ -324,8 +277,6 @@ async fn connection(data: &[u8], seen: &Rc<Seen>) {
             return;
         };
         let mut requests = tokio::task::JoinSet::new();
-        // Nothing comes after the input, so a wait as long as `keepAlive` is the one QUIC's
-        // idle timeout ends.
         while let Ok(Some(request)) = tokio::time::timeout(SERVER.keep_alive, conn.accept()).await {
             requests.spawn_local(serve_request(request, seen.clone()));
         }
@@ -360,8 +311,6 @@ async fn connection(data: &[u8], seen: &Rc<Seen>) {
     assert!(sent <= MAX_OUTPUT, "the server sent {sent} bytes");
 }
 
-/// Whether `bytes` are the frames of a response (RFC 9114 section 4.1): a HEADERS frame,
-/// then DATA frames, each whole.
 fn is_response(bytes: &[u8]) -> bool {
     let mut reader = Reader::new();
     reader.feed(Bytes::copy_from_slice(bytes));
@@ -381,8 +330,6 @@ fn is_response(bytes: &[u8]) -> bool {
     }
 }
 
-/// One request stream, as [`stream`](super::stream) treats it up to the pipeline: the head
-/// within the header timeout, the verdict on it, the body, a response.
 async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
     let Request { mut recv, mut send } = request;
     let mut ex = Exchange::new(info(), 0);
@@ -415,7 +362,6 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
         Verdict::Run { length } => length,
     };
     routable(&ex.req);
-    // RFC 9114 section 4.2.2: each field counts its name, its value and 32 bytes.
     let size: usize = (ex.req.fields.live())
         .map(|(name, value, _)| name.len() + value.len() + 32)
         .sum();
@@ -425,7 +371,6 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
         limits.size
     );
     count(&seen.run);
-    // The body to its end, or `None` when its reading ends before.
     let body = async {
         let mut received = 0;
         if let Some(mut body) = recv.body(length).await.ok()? {
@@ -438,7 +383,6 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
     };
     let received = tokio::time::timeout(SERVER.keep_alive, body).await;
     match received {
-        // An origin promised a length gets a body of it.
         Ok(Some(received)) => {
             assert!(
                 length.is_none_or(|length| length == received),
@@ -450,9 +394,7 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
             recv.stop(Code::MessageError);
             send.reset(Code::MessageError);
         }
-        // The client reset the stream, or the connection closed for an error.
         Ok(None) => send.reset(Code::RequestIncomplete),
-        // The rest of the body never came.
         Err(_) => {}
     }
 }
@@ -470,9 +412,6 @@ async fn respond(send: &mut Outgoing<Client>, status: u16) {
     }
 }
 
-/// What the routes and an HTTP/1.1 origin rely on in a head the driver accepted: a target
-/// that is one token of a request line and has no fragment, a host and field names without
-/// separators, and field values that end no line.
 fn routable(req: &RequestHead) {
     assert_eq!(req.path().as_bytes().first(), Some(&b'/'));
     let mut target = Vec::new();
@@ -528,7 +467,6 @@ mod tests {
         [&[kind, bytes.len() as u8], bytes].concat()
     }
 
-    /// `bytes` on one stream, in as many records as their length takes.
     fn records(kind: u8, bytes: &[u8]) -> Vec<u8> {
         bytes
             .chunks(255)
@@ -540,8 +478,6 @@ mod tests {
         [&[kind, payload.len() as u8], payload].concat()
     }
 
-    /// A HEADERS frame: `:method` and `:scheme https` from QPACK's static table, `:path /`,
-    /// `:authority example.com`, then `more` field lines.
     fn head(method: u8, more: &[u8]) -> Vec<u8> {
         let fields = [
             &[0, 0, method, 0xD7, 0xC1, 0x50, 11][..],
@@ -551,7 +487,6 @@ mod tests {
         frame(0x01, &fields.concat())
     }
 
-    /// A field line with a literal name of seven bytes or more and a literal value.
     fn line(name: &str, value: &str) -> Vec<u8> {
         let lengths = [0x27, name.len() as u8 - 7];
         [
@@ -565,21 +500,15 @@ mod tests {
 
     const GET: u8 = 0xD1;
     const POST: u8 = 0xD4;
-    /// A request stream left open at the end of its bytes.
     const OPEN: u8 = 0x10;
-    /// A stream the client resets after its bytes.
     const RESET: u8 = 0x20;
-    /// A unidirectional stream.
     const UNI: u8 = 0x80;
-    /// A unidirectional stream the client ends after its bytes.
     const ENDED: u8 = 0x10;
 
-    /// The control stream with empty SETTINGS, then `streams`.
     fn client(streams: &[Vec<u8>]) -> Vec<u8> {
         [record(UNI, &[0x00, 0x04, 0x00]), streams.concat()].concat()
     }
 
-    /// What the server did to `stream`, in order.
     fn on(seen: &Seen, stream: Id) -> Vec<Did> {
         let did = seen.did.borrow();
         let on = did.iter().filter(|did| match did {
@@ -591,7 +520,6 @@ mod tests {
         on.cloned().collect()
     }
 
-    /// The code the server closed the connection with.
     fn closed(seen: &Seen) -> Option<Code> {
         let did = seen.did.borrow();
         did.iter().find_map(|did| match did {
@@ -600,13 +528,10 @@ mod tests {
         })
     }
 
-    /// The code the connection closes with once the client has sent `streams`.
     fn closes(streams: &[Vec<u8>]) -> Option<Code> {
         closed(&serve(&client(streams)))
     }
 
-    /// The response the harness gives a request it ran or answered `status`: a HEADERS
-    /// frame, the header of a DATA frame of five bytes, then the body and the end.
     fn response(stream: Id, status: &[u8]) -> Vec<Did> {
         let section = [&[0, 0][..], status].concat();
         let head = [&frame(0x01, &section)[..], &[0x00, 0x05]].concat();
@@ -617,9 +542,7 @@ mod tests {
         ]
     }
 
-    /// `:status 200`, static entry 25.
     const OK: &[u8] = &[0xc0 | 25];
-    /// `:status` by the name of static entry 24, then three digits.
     const STATUS_408: &[u8] = &[0x5f, 24 - 15, 3, b'4', b'0', b'8'];
     const STATUS_431: &[u8] = &[0x5f, 24 - 15, 3, b'4', b'3', b'1'];
 
@@ -627,7 +550,6 @@ mod tests {
     fn a_request_reaches_the_driver_with_its_body() {
         let seen = serve(&client(&[
             record(0, &head(GET, &[])),
-            // content-length: 5, and the body in two reads.
             record(1, &head(POST, &[0x54, 1, b'5'])),
             record(1, &frame(0x00, b"hel")),
             record(1, &frame(0x00, b"lo")),
@@ -638,7 +560,6 @@ mod tests {
 
     #[test]
     fn a_malformed_head_is_refused_and_a_late_one_times_out() {
-        // te: gzip, a connection-specific field.
         let te = [&[0x22][..], b"te", &[4], b"gzip"].concat();
         let seen = serve(&client(&[
             record(0, &head(GET, &te)),
@@ -648,8 +569,6 @@ mod tests {
             (seen.run.get(), seen.refused.get(), seen.late.get()),
             (0, 1, 1)
         );
-        // RFC 9114 section 4.1.2: a malformed request ends both directions of its stream
-        // with H3_MESSAGE_ERROR.
         assert_eq!(
             on(&seen, Id::Request(0)),
             [
@@ -657,8 +576,6 @@ mod tests {
                 Did::Reset(Id::Request(0), Code::MessageError),
             ]
         );
-        // The late one is stopped with H3_NO_ERROR before it is answered 408: nothing more
-        // of it is read.
         let late = Id::Request(1);
         let answered = [
             vec![Did::Stopped(late, Code::NoError)],
@@ -669,7 +586,6 @@ mod tests {
 
     #[test]
     fn a_head_with_a_field_name_that_is_no_token_is_refused() {
-        // x-": b, a name with a byte that is no token character.
         let quoted = [&[0x23][..], b"x-\"", &[1], b"b"].concat();
         let seen = serve(&client(&[
             record(0, &head(GET, &quoted)),
@@ -678,13 +594,9 @@ mod tests {
         assert_eq!((seen.run.get(), seen.refused.get()), (1, 1));
     }
 
-    /// RFC 9114 sections 6.2.1 and 7.2.4, RFC 9204 section 4.2: the server's control stream
-    /// starts with its SETTINGS, its QPACK streams carry their types alone, and none of the
-    /// three ends before the connection, which closes with H3_NO_ERROR.
     #[test]
     fn the_server_opens_its_streams_with_its_settings_and_ends_none() {
         let seen = serve(&client(&[]));
-        // SETTINGS_MAX_FIELD_SECTION_SIZE 8192, and a reserved setting to be ignored.
         let settings = [0x06, 0x60, 0x00, 0x21, 0x00];
         let control = [&[0x00][..], &frame(0x04, &settings)].concat();
         assert_eq!(
@@ -698,21 +610,17 @@ mod tests {
         assert_eq!(closed(&seen), Some(Code::NoError));
     }
 
-    /// A response head and the header of the DATA frame that holds its whole body leave in
-    /// one write, and the body follows as it is.
     #[test]
     fn a_response_is_a_headers_frame_and_one_data_frame_for_its_body() {
         let seen = serve(&client(&[record(0, &head(GET, &[]))]));
         assert_eq!(on(&seen, Id::Request(0)), response(Id::Request(0), OK));
     }
 
-    /// RFC 9114 section 4.1.1: a stream that ends, or is reset, short of a request.
     #[test]
     fn a_stream_that_ends_short_of_a_request_is_reset_as_incomplete() {
         let seen = serve(&client(&[
             record(0, &[]),
             record(1 | RESET, &head(GET, &[])[..9]),
-            // An unknown frame, then the end.
             record(2, &frame(0x21, b"ignored")),
         ]));
         for stream in (0..3).map(Id::Request) {
@@ -726,12 +634,9 @@ mod tests {
         assert_eq!(closed(&seen), Some(Code::NoError));
     }
 
-    /// A HEADERS frame that declares more than a head may hold is answered 431 from its
-    /// length, with none of its payload read; one byte less is waited for.
     #[test]
     fn a_head_frame_longer_than_the_limit_is_answered_431_from_its_length() {
         let seen = serve(&client(&[
-            // 8193 bytes declared, and 8192.
             record(OPEN, &[0x01, 0x60, 0x01]),
             record(1 | OPEN, &[0x01, 0x60, 0x00]),
         ]));
@@ -749,12 +654,8 @@ mod tests {
         assert_eq!(on(&seen, fits), late.concat());
     }
 
-    /// RFC 9114 section 4.2.2: a head whose frame is within the limit and whose fields
-    /// decode to more is answered 431 all the same. The frame arrives over many reads.
     #[test]
     fn a_head_that_decodes_to_more_than_the_limit_is_answered_431() {
-        // `etag` by the name of static entry 7, with a value of 280 bytes: 284 bytes on the
-        // wire, and 4 + 280 + 32 against the limit. 26 of them are 7384 and 8216.
         let field = [&[0x57, 0x7f, 0x99, 0x01][..], &[b'v'; 280]].concat();
         let section = [
             &[0, 0, GET, 0xD7, 0xC1, 0x50, 11][..],
@@ -762,7 +663,6 @@ mod tests {
             &field.repeat(26),
         ]
         .concat();
-        // The frame's length, 7402, as a two-byte integer.
         assert_eq!(section.len(), 7402);
         let head = [&[0x01, 0x40 | 0x1c, 0xea][..], &section].concat();
         let seen = serve(&client(&[records(0, &head)]));
@@ -773,15 +673,12 @@ mod tests {
             response(stream, STATUS_431),
         ];
         assert_eq!(on(&seen, stream), refused.concat());
-        // One field less fits: 7118 bytes.
         let section = &section[..section.len() - field.len()];
         let head = [&[0x01, 0x40 | 0x1b, 0xce][..], section].concat();
         let seen = serve(&client(&[records(0, &head)]));
         assert_eq!((seen.run.get(), seen.refused.get()), (1, 0));
     }
 
-    /// RFC 9114 section 4.1: a request may end with a HEADERS frame of trailers. They are
-    /// checked like a head and dropped.
     #[test]
     fn a_request_with_trailers_is_run_and_malformed_trailers_reset_it() {
         let post = |trailers: &[u8]| {
@@ -796,7 +693,6 @@ mod tests {
             record(0, &post(&line("x-checksum", "abc"))),
             record(1, &post(&line("X-Checksum", "abc"))),
             record(2, &post(&line("connection", "close"))),
-            // A frame of an unknown type after the trailers is skipped like any other.
             record(3, &[post(&[]), frame(0x21, b"ignored")].concat()),
         ]));
         assert_eq!(seen.run.get(), 4);
@@ -816,9 +712,6 @@ mod tests {
         assert_eq!(closed(&seen), Some(Code::NoError));
     }
 
-    /// RFC 9114 section 4.1: "Receipt of an invalid sequence of frames MUST be treated as a
-    /// connection error of type H3_FRAME_UNEXPECTED", and sections 7.2.3 to 7.2.8 for the
-    /// frames a request stream never carries.
     #[test]
     fn a_frame_out_of_the_order_of_a_request_closes_the_connection() {
         let trailers = frame(0x01, &[0, 0]);
@@ -852,8 +745,6 @@ mod tests {
         }
     }
 
-    /// RFC 9114 section 7.1: a stream that ends inside a frame closes the connection with
-    /// H3_FRAME_ERROR, whichever frame it is.
     #[test]
     fn a_stream_that_ends_inside_a_frame_closes_the_connection() {
         let cut = |stream: Vec<u8>| stream[..stream.len() - 1].to_vec();
@@ -878,7 +769,6 @@ mod tests {
         }
     }
 
-    /// RFC 9114 section 4.1.2: a body of another length than its content-length.
     #[test]
     fn a_body_of_another_length_than_declared_resets_the_request() {
         let post = |length: u8, body: &[u8]| {
@@ -888,12 +778,9 @@ mod tests {
         let seen = serve(&client(&[
             record(0, &post(b'9', b"short")),
             record(1, &post(b'2', b"too long")),
-            // A length, and no body at all.
             record(2, &head(POST, &[0x54, 1, b'3'])),
             record(3, &post(b'5', b"right")),
         ]));
-        // A body that ends short is known at the end of its stream, with nothing left to
-        // stop; one that runs long, at the bytes past its length.
         for stream in [Id::Request(0), Id::Request(2)] {
             assert_eq!(
                 on(&seen, stream),
@@ -911,7 +798,6 @@ mod tests {
         assert_eq!(on(&seen, Id::Request(3)), response(Id::Request(3), OK));
     }
 
-    /// RFC 9114 section 6.2 and RFC 9204 section 4.2: the client's unidirectional streams.
     #[test]
     fn the_clients_streams_are_held_to_their_types() {
         let request = record(0, &head(GET, &[]));
@@ -967,8 +853,6 @@ mod tests {
                 "a head of no bytes",
             ),
             (
-                // The control stream's type alone, a QPACK stream that says what a table of
-                // capacity 0 allows, a stream that ends before its type, and a request.
                 &[
                     record(UNI | 1, &[0x02, 0x20]),
                     record(UNI | 2, &[0x03, 0x41]),
@@ -1030,8 +914,6 @@ mod tests {
         );
     }
 
-    /// RFC 9114 section 6.2.3: a stream of an unknown type is stopped, and the connection
-    /// goes on. Section 9: so does it past a frame of an unknown type on the control stream.
     #[test]
     fn what_the_client_sends_of_unknown_types_is_passed_over() {
         let seen = serve(
@@ -1040,7 +922,6 @@ mod tests {
                     UNI,
                     &[0x00, 0x04, 0x00, 0x21, 0x03, 1, 2, 3, 0x0d, 0x01, 0x05],
                 ),
-                // A stream type of two bytes, in two reads.
                 record(UNI | 1, &[0x40]),
                 record(UNI | 1, &[0x21, 0xff, 0xff]),
                 record(0, &head(GET, &[])),
@@ -1055,8 +936,6 @@ mod tests {
         assert_eq!(closed(&seen), Some(Code::NoError));
     }
 
-    /// RFC 9114 section 5.2: a GOAWAY carries the id of the first request stream that is
-    /// not processed, one past the last accepted.
     #[test]
     fn a_goaway_names_the_first_request_stream_not_accepted() {
         let requests = [record(0, &head(GET, &[])), record(1, &head(GET, &[]))];
@@ -1072,7 +951,6 @@ mod tests {
                         held.push(conn.accept().await.unwrap());
                     }
                     conn.goaway();
-                    // The frame is written by a task of the connection's.
                     tokio::task::yield_now().await;
                 }));
             });

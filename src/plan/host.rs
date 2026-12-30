@@ -1,30 +1,20 @@
-//! Host -> site, per listener: exact names by binary search, then `*.suffix` wildcards
-//! (one label, longest suffix first), then `*`. The request head stores its host lowercased
-//! without port or trailing dot, so a lookup compares bytes and allocates nothing.
-
 use super::SiteId;
 
 #[derive(Debug, Default)]
 pub(crate) struct HostIndex {
-    /// Sorted by name.
     exact: Box<[(Box<[u8]>, SiteId)]>,
-    /// `.suffix` with its leading dot, longest first.
     suffixes: Box<[(Box<[u8]>, SiteId)]>,
     any: Option<SiteId>,
 }
 
-/// One host pattern of a site, as the compiler validated it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostPattern {
     Exact(Box<[u8]>),
-    /// `*.example.com`, stored as `.example.com`.
     Suffix(Box<[u8]>),
     Any,
 }
 
 impl HostPattern {
-    /// Lowercases and validates a configured host name. `None` for an empty name, a port, a
-    /// `*` anywhere but a whole first label, or a byte that cannot be in a host.
     pub fn parse(name: &str) -> Option<HostPattern> {
         let lower = name.to_ascii_lowercase();
         if lower == "*" {
@@ -64,7 +54,6 @@ impl std::fmt::Display for HostPattern {
 }
 
 impl HostIndex {
-    /// Builds the index from patterns the compiler has made unique per listener.
     pub fn new(patterns: impl IntoIterator<Item = (HostPattern, SiteId)>) -> HostIndex {
         let mut exact: Vec<(Box<[u8]>, SiteId)> = Vec::new();
         let mut suffixes: Vec<(Box<[u8]>, SiteId)> = Vec::new();
@@ -85,7 +74,6 @@ impl HostIndex {
         }
     }
 
-    /// `host` is lowercase, without port or trailing dot (as `RequestHead::host` keeps it).
     pub fn lookup(&self, host: &[u8]) -> Option<SiteId> {
         if let Ok(i) = self.exact.binary_search_by(|(k, _)| (**k).cmp(host)) {
             return Some(self.exact[i].1);
