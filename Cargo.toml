@@ -65,7 +65,7 @@ rustc-hash = "2.1"
 
 # Kubernetes discovery (feature `kubernetes`): kubeconfig files are YAML. Nothing else is added:
 # the API client is our own HTTP/1.1 over rustls and tokio, with httparse and serde_json above.
-saphyr = { version = "0.3.4", optional = true, default-features = false }
+saphyr = { version = "0.5.0", optional = true, default-features = false }
 
 # Dynamic compression.
 zstd = { version = "0.14.4", default-features = false }
