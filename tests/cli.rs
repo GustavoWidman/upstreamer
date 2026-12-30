@@ -1,5 +1,3 @@
-//! The `upstreamer` command line: exit codes and where its output goes.
-
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -286,8 +284,6 @@ fn convert_turns_json_into_a_toml_that_means_the_same() {
         "{}\n{toml}",
         String::from_utf8_lossy(&check.stderr)
     );
-    // And back: the JSON of that TOML is the original, with `null` as `false` in header maps
-    // and left out elsewhere.
     let back = upstreamer(&["convert", &path]);
     assert_eq!(back.status.code(), Some(0));
     let back: serde_json::Value = serde_json::from_slice(&back.stdout).unwrap();
@@ -296,7 +292,6 @@ fn convert_turns_json_into_a_toml_that_means_the_same() {
     assert_eq!(back, spell_without_null(original, ""));
 }
 
-/// What TOML can say of `value`: a header removal as `false`, any other `null` as no key.
 fn spell_without_null(value: serde_json::Value, key: &str) -> serde_json::Value {
     use serde_json::Value;
     match value {
@@ -426,8 +421,6 @@ fn purge_usage_errors_exit_2_and_say_what_is_wrong() {
     }
 }
 
-/// Runs `upstreamer reload` against a server that greets its one client with `greeting` and
-/// then closes the connection. `main_pid` is the variable systemd sets for a reload command.
 fn reload_greeted_with(greeting: &'static str, main_pid: Option<&str>) -> Output {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();

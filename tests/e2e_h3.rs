@@ -1,7 +1,3 @@
-//! HTTP/3 through the real binary: curl (when it is built with HTTP/3) and an h3 client on
-//! quinn, against TLS sites whose certificate files do not exist, so the proxy answers with a
-//! self-signed certificate per name and the clients accept any certificate.
-
 mod support;
 
 use bytes::{Buf, Bytes};
@@ -15,7 +11,6 @@ use support::{Origin, Proxy, Reserved, ok, payload, sha256};
 
 const HOST: &str = "h3.test";
 
-/// A TLS site for `host` on `addr` with its own (missing) certificate files.
 fn tls_site(host: &str, addr: SocketAddr, http3: bool, routes: Value) -> Value {
     json!({
         "name": host,
@@ -31,14 +26,12 @@ fn tls_site(host: &str, addr: SocketAddr, http3: bool, routes: Value) -> Value {
     })
 }
 
-/// The proxy serving one HTTP/3 site made of `routes`.
 fn h3_proxy(routes: Value) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let proxy = Proxy::start(json!([tls_site(HOST, port.addr, true, routes)]));
     (proxy, port)
 }
 
-/// Serves 1 MiB on GET and answers any other request with the SHA-256 of its body.
 fn transfer_origin(blob: Arc<Vec<u8>>) -> Origin {
     Origin::answering(move |request| {
         if request.line().starts_with("GET ") || request.line().starts_with("HEAD ") {
@@ -57,8 +50,6 @@ fn transfer_origin(blob: Arc<Vec<u8>>) -> Origin {
     })
 }
 
-/// An h3 connection on a UDP socket of its own. Clones open their requests on the same
-/// connection.
 #[derive(Clone)]
 struct H3 {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -66,7 +57,6 @@ struct H3 {
     authority: String,
 }
 
-/// Resolves with the error that ended the connection.
 type Closed = tokio::task::JoinHandle<h3::error::ConnectionError>;
 
 struct Reply {
@@ -99,7 +89,6 @@ impl H3 {
         self.request("GET", path, &[], None).await.unwrap()
     }
 
-    /// One request; `body` goes out in 64 KiB DATA frames.
     async fn request(
         &mut self,
         method: &str,
@@ -146,8 +135,6 @@ impl H3 {
         })
     }
 
-    /// What became of one request: its status, or the code the proxy reset the response
-    /// with. A stop or reset that cuts the request short is not an error of the request.
     async fn outcome(
         &mut self,
         method: &str,
@@ -184,22 +171,16 @@ impl H3 {
     }
 }
 
-/// A NAT between a client and `server`. What the client sends to `addr` goes on from a port
-/// of the NAT's, and what the server answers there comes back from `addr`.
 struct Nat {
     addr: SocketAddr,
     rebind: tokio::sync::mpsc::UnboundedSender<Rebind>,
 }
 
-/// When a [`Nat`] forgets its mapping. Each one tells its sender once it is done.
 enum Rebind {
     Now(tokio::sync::oneshot::Sender<()>),
-    /// As the bytes going up since this was asked pass each mark, after the datagram that
-    /// passes it.
     Going(Vec<usize>, tokio::sync::oneshot::Sender<()>),
 }
 
-/// Which way a datagram crosses a [`Nat`]: up to the server, or down to the client.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
     Up,
@@ -211,7 +192,6 @@ impl Nat {
         Nat::carrying(server, |_, _| true).await
     }
 
-    /// A NAT on a path that loses every datagram `carries` is false for.
     async fn carrying(
         server: SocketAddr,
         mut carries: impl FnMut(Way, &[u8]) -> bool + Send + 'static,
@@ -224,7 +204,6 @@ impl Nat {
             let mut outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut client = None;
             let (mut up, mut down) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-            // The marks still to pass, counted in bytes gone up, and who waits for them.
             let mut gone_up = 0;
             let mut marks = std::collections::VecDeque::new();
             let mut marked: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -272,17 +251,12 @@ impl Nat {
         Nat { addr, rebind }
     }
 
-    /// Forgets the mapping, as a NAT does for a flow that was quiet too long: the client's
-    /// next datagram reaches the server from a new port, and nothing sent to the old one
-    /// arrives.
     async fn rebind(&self) {
         let (rebound, done) = tokio::sync::oneshot::channel();
         self.rebind.send(Rebind::Now(rebound)).unwrap();
         done.await.unwrap();
     }
 
-    /// Forgets the mapping each time the bytes the client sends from now on pass one of
-    /// `marks`. The future resolves once they passed the last.
     fn rebind_going_up(&self, marks: &[usize]) -> impl Future<Output = ()> + use<> {
         let (rebound, done) = tokio::sync::oneshot::channel();
         self.rebind
@@ -292,13 +266,10 @@ impl Nat {
     }
 }
 
-/// A QUIC connection with ALPN h3 to `addr`, from a UDP socket of its own, that accepts any
-/// certificate.
 async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
     quic_with(addr, quinn::TransportConfig::default()).await
 }
 
-/// [`quic`] with the client's transport settings.
 async fn quic_with(
     addr: SocketAddr,
     transport: quinn::TransportConfig,
@@ -362,8 +333,6 @@ fn get_section(authority: &str, ages: usize) -> Vec<u8> {
     block
 }
 
-/// What the proxy did with a request stream that carried `request` and ended: the bytes of
-/// its response, or the code it reset the response with.
 async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>, u64> {
     let (mut send, mut recv) = quic.open_bi().await.unwrap();
     send.write_all(request).await.unwrap();
@@ -378,7 +347,6 @@ async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>
     }
 }
 
-/// Resolves once the proxy's GOAWAY frame has arrived on its control stream.
 async fn goaway(quic: &quinn::Connection) {
     loop {
         let mut stream = quic.accept_uni().await.unwrap();
@@ -404,13 +372,10 @@ async fn goaway(quic: &quinn::Connection) {
     }
 }
 
-/// The code the proxy closes a new connection with once it carries a unidirectional stream
-/// with each of `streams` on it, all left open.
 async fn closed_with(addr: SocketAddr, streams: &[&[u8]]) -> u64 {
     closed_after(addr, streams, false).await
 }
 
-/// Like [`closed_with`], with each stream ended after its bytes when `end` holds.
 async fn closed_after(addr: SocketAddr, streams: &[&[u8]], end: bool) -> u64 {
     let (_endpoint, quic) = quic(addr).await;
     let mut open = Vec::new();
@@ -431,7 +396,6 @@ async fn closed_after(addr: SocketAddr, streams: &[&[u8]], end: bool) -> u64 {
     }
 }
 
-/// The payloads of the HEADERS frames on a response stream that carried `bytes`.
 fn headers_frames(mut bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     while let (Some(ty), Some(len)) = (take_varint(&mut bytes), take_varint(&mut bytes)) {
@@ -483,8 +447,6 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
     }
 }
 
-/// curl with `args` against the site on `addr`; `None` (the test skips) when this curl has no
-/// HTTP/3.
 fn curl(addr: SocketAddr, args: &[&str]) -> Option<std::process::Output> {
     let version = support::curl(&["--version"])?;
     if !String::from_utf8_lossy(&version.stdout).contains("HTTP3") {
@@ -654,7 +616,6 @@ fn each_address_of_an_http3_site_advertises_its_own_port() {
     }
 }
 
-/// Read the server's control and QPACK streams even with a small receive window.
 fn read_critical_streams(quic: &quinn::Connection) {
     let peer = quic.clone();
     tokio::spawn(async move {
@@ -666,8 +627,6 @@ fn read_critical_streams(quic: &quinn::Connection) {
     });
 }
 
-/// The first flow-control window can end inside the head, inside the body or past both.
-/// The response must carry every byte exactly once in all three cases.
 #[tokio::test]
 async fn a_buffered_response_across_stream_windows() {
     let blob = Arc::new(payload(1024));
@@ -730,7 +689,6 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
     });
     let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
     let mut h3 = H3::connect(port.addr).await;
-    /// What the request is, its fields, its body.
     type Case = (
         &'static str,
         &'static [(&'static str, &'static str)],
@@ -987,8 +945,6 @@ async fn a_data_frame_cut_short_by_the_end_of_the_stream_closes_with_h3_frame_er
     varint(10, &mut request);
     request.extend_from_slice(b"short");
     send.write_all(&request).await.unwrap();
-    // The stream ends only once the proxy has taken what the DATA frame carried and gone to
-    // the origin, so the end comes while 5 of its 10 bytes are still owed.
     tokio::time::timeout(support::PATIENCE, async {
         while origin.connections() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1022,7 +978,6 @@ fn literal_line(name: &str, value: &str) -> Vec<u8> {
     line
 }
 
-/// A POST of `hello` with no content-length, then a HEADERS frame of `trailers`.
 fn post_with_trailers(authority: &str, trailers: &[u8]) -> Vec<u8> {
     let mut section = get_section(authority, 0);
     section[2] = 0xc0 | 20;
@@ -1145,7 +1100,6 @@ async fn settings_repeated_or_past_any_use_close_the_connection() {
         Code::H3_SETTINGS_ERROR.value(),
         "a setting twice"
     );
-    // A SETTINGS frame declared 1025 bytes long, none of them sent.
     assert_eq!(
         closed_with(port.addr, &[&[0x00, 0x04, 0x44, 0x01]]).await,
         Code::H3_EXCESSIVE_LOAD.value(),
@@ -1194,9 +1148,6 @@ async fn events_arrive_one_by_one() {
     assert_eq!(rest, b"data: second\n\n");
 }
 
-/// A client that wants no response any more, or that is gone, holds no request open at the
-/// origin, whether the origin's head came before or not. The access log has the requests that
-/// were answered, with what was sent of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_given_up_by_its_client_ends_at_its_origin() {
     let (left, mut lefts) = tokio::sync::mpsc::unbounded_channel();
@@ -1373,8 +1324,6 @@ async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
     })
     .await;
 
-    // The client sends its first flight again and again, and each time the proxy may send
-    // three times as much of what it still holds.
     let attempt = tokio::spawn(async move { quic(nat.addr).await });
     let deadline = tokio::time::Instant::now() + support::PATIENCE;
     while !held.load(Ordering::Relaxed) {
@@ -1590,7 +1539,6 @@ async fn drain_sends_goaway_and_finishes_open_requests() {
     assert!(closed.is_h3_no_error(), "closed with H3_NO_ERROR: {closed}");
 }
 
-/// A proxy with an HTTP/3 site before `origin`, and a longer time to stop than any test takes.
 fn patient_proxy(origin: &Origin) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let sites = json!([tls_site(
@@ -1603,8 +1551,6 @@ fn patient_proxy(origin: &Origin) -> (Proxy, Reserved) {
     (Proxy::start_with(sites, top), port)
 }
 
-/// A client on a path that carries nothing more, either way, from the moment 30 kB of a
-/// response have come down it, until the test says so.
 async fn cut_off(port: &Reserved) -> (Nat, H3, Arc<AtomicBool>) {
     let dark = Arc::new(AtomicBool::new(false));
     let nat = Nat::carrying(port.addr, {
@@ -1626,8 +1572,6 @@ async fn cut_off(port: &Reserved) -> (Nat, H3, Arc<AtomicBool>) {
     (nat, h3, dark)
 }
 
-/// What the proxy handed to QUIC is not at the client yet, and on a path that is quiet for a
-/// while it can neither arrive nor be acknowledged. A drain waits for that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_delivers_responses_over_a_path_that_goes_quiet() {
     let blob = Arc::new(payload(300_000));
@@ -1653,7 +1597,6 @@ async fn a_drain_delivers_responses_over_a_path_that_goes_quiet() {
     }
 }
 
-/// A client that has gone does not keep the process for all of `timeouts.shutdown`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_gives_up_on_a_client_that_has_gone() {
     let origin = transfer_origin(Arc::new(payload(300_000)));
@@ -1704,7 +1647,6 @@ async fn a_request_past_the_goaway_is_reset_with_h3_request_rejected() {
         "a request opened after the GOAWAY"
     );
     let answered = in_flight.await.unwrap().expect("the request in flight");
-    // Its DATA frame, after the HEADERS frame.
     let data = frame(0x00, b"slow");
     assert!(
         answered.windows(data.len()).any(|bytes| bytes == data),
@@ -1744,8 +1686,6 @@ async fn a_body_left_unread_while_more_is_coming_leaves_the_core_serving() {
     assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
 }
 
-/// HTTP/1.1 and HTTP/2 refuse an authority with userinfo, which would pick a site by the
-/// text before its first `:` while the origin reads the whole Host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_with_userinfo_is_refused_before_it_picks_a_site() {
     let origin = Origin::answering(|request| ok(&request.head));
@@ -1801,8 +1741,6 @@ async fn a_head_of_many_thousand_fields_is_refused_and_the_proxy_goes_on() {
     assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
 }
 
-/// Writes `total` bytes of zeros on `send` and returns how many it took before the proxy
-/// stopped the stream or the connection, or before 10 seconds went by.
 async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
     let chunk = vec![0u8; 1 << 20];
     let mut sent = 0;
@@ -1815,7 +1753,6 @@ async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
     sent
 }
 
-/// The proxy's resident memory, where the system tells it.
 #[cfg(not(target_os = "macos"))]
 fn resident(proxy: &Proxy) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).ok()?;
@@ -1824,7 +1761,6 @@ fn resident(proxy: &Proxy) -> Option<u64> {
     Some(kib << 10)
 }
 
-/// The proxy's resident memory, where the system tells it.
 #[cfg(target_os = "macos")]
 fn resident(proxy: &Proxy) -> Option<u64> {
     // SAFETY: a zeroed proc_taskinfo is a valid value of the plain C struct.
@@ -1867,8 +1803,6 @@ fn footprint(proxy: &Proxy) -> Option<u64> {
     (read == 0).then_some(info.ri_phys_footprint)
 }
 
-/// The proxy's [`footprint`] once what was sent to it has arrived: two readings 200 ms
-/// apart within 256 KiB of each other, or the last of 20.
 async fn settled(proxy: &Proxy) -> Option<u64> {
     let mut last = footprint(proxy)?;
     for _ in 0..20 {
@@ -1977,7 +1911,6 @@ async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
     const LONG: usize = 64 << 20;
     let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
-    // Long enough a header timeout for the head to come after the frame.
     let proxy = Proxy::start_with(
         json!([tls_site(HOST, port.addr, true, routes)]),
         json!({ "timeouts": { "header": "120s" } }),
@@ -2024,7 +1957,6 @@ async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
     );
 }
 
-/// Whether a GET on a new stream of `quic` is answered 200.
 async fn served(quic: &quinn::Connection, port: &Reserved) -> bool {
     let (mut send, mut recv) = quic.open_bi().await.unwrap();
     let authority = format!("{HOST}:{}", port.addr.port());
@@ -2041,12 +1973,6 @@ async fn served(quic: &quinn::Connection, port: &Reserved) -> bool {
     headers_frames(&response).first().map(|h| h[2]) == Some(0xc0 | 25)
 }
 
-/// As many streams as `limits.maxStreams` lets a connection open, each declaring a HEADERS
-/// frame of `limits.maxHeadBytes` and fed a byte per packet.
-/// The proxy holds what arrived, not the packets it came in, so a connection's heads cost at
-/// most the bytes its limits let it send; and a head that has not arrived whole by the header
-/// timeout is answered 408 however long the client keeps sending, as on h1, while the
-/// connection goes on serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_timeout() {
     const STREAMS: usize = 512;
@@ -2075,11 +2001,6 @@ async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_tim
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = resident(&proxy);
 
-    // The first KiB of every head, cut short on a machine too slow to send it in half the
-    // header timeout so that every head is still held when the memory is read. That is a
-    // sixteenth of what the limits allow, and the heads hold at most twice what arrived; the
-    // rest of the bound is for what the transport and the allocator hold while the packets
-    // arrive, which grows when the machine is busy.
     let mut sent = 0;
     while sent < 1024 && opened.elapsed() < TIMEOUT / 2 {
         for (send, _) in &mut streams {
@@ -2143,10 +2064,6 @@ async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_tim
     );
 }
 
-/// A client that reads nothing of a stream holds its 408 back for as long as it keeps the
-/// connection, since QUIC flow control lets the proxy write no more than the client takes.
-/// The part of the head the 408 answers is released when the 408 is decided, and each 408
-/// arrives once its stream is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     const STREAMS: usize = 128;
@@ -2170,13 +2087,10 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
         }),
         &[("MIMALLOC_PURGE_DELAY", "0".as_ref())],
     );
-    // Each stream the client opens grants 8 bytes until the client reads it, short of any
-    // HEADERS frame. The proxy's control and QPACK streams are read as they come.
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(8u32.into());
     let (_endpoint, quic) = quic_with(port.addr, transport).await;
     read_critical_streams(&quic);
-    // A HEADERS frame of maxHeadBytes, three quarters of which is sent.
     let mut part = Vec::new();
     varint(0x01, &mut part);
     varint(HEAD as u64, &mut part);
@@ -2190,9 +2104,6 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
         streams.push((send, recv));
     }
     let held = settled(&proxy).await;
-    // The proxy decides a 408 when the head's stream has been open for the header timeout,
-    // and asks the client to stop sending as it releases the head. Every head has been
-    // released before the memory is read again, however late the proxy took up its stream.
     for (i, (send, _)) in streams.iter_mut().enumerate() {
         let stopped = tokio::time::timeout(TIMEOUT + support::PATIENCE, send.stopped()).await;
         assert!(

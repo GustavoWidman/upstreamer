@@ -1,15 +1,3 @@
-//! Differential tests: each fleet host served by Caddy from the Caddyfile it runs today and by
-//! upstreamer from the config the NixOS module emits for it, both over plain HTTP on loopback,
-//! with the same fixture origins and static trees. Every probe of `differential/corpus/` goes
-//! to both, and the normalised answers (status, headers, body, what each origin read) must be
-//! equal, or differ exactly as `differential/known.json` records.
-//!
-//! A difference that `known.json` does not record fails the test, and so does a recorded one
-//! that no longer happens. The failure writes the unrecorded differences, in `known.json`'s
-//! shape, to `differential-<host>.json` in Cargo's test temporary directory.
-//!
-//! The tests skip when no `caddy` is on PATH (`nix shell nixpkgs#caddy`).
-
 mod support;
 
 #[path = "differential/compare.rs"]
@@ -24,8 +12,6 @@ use harness::{Host, Side};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// Runs every probe of `host` against both servers; returns every difference. Both sides'
-/// observations go to `differential-<name>-observed.txt` in Cargo's test temporary directory.
 fn run(name: &str, host: &Host, edit: &(dyn Fn(&mut Value) + Sync)) -> Vec<Difference> {
     let (caddy, ours) = std::thread::scope(|scope| {
         let caddy = scope.spawn(|| harness::observe(host, Side::Caddy, &|_| {}));
@@ -140,27 +126,21 @@ fn check(name: &str) {
     );
 }
 
-/// heimdall, the binary cache and its S3 endpoint.
 #[test]
 fn edge() {
     check("edge");
 }
 
-/// The portfolio's main and blog hosts, DNS-over-HTTPS, the DERP relay, the game panel, the
-/// file share, webmail and the tailnet admin.
 #[test]
 fn apps() {
     check("apps");
 }
 
-/// The desktop host's noVNC catch-all.
 #[test]
 fn desktop() {
     check("desktop");
 }
 
-/// The comparison notices a broken route: with heimdall's API route moved off `/api/*` in a
-/// copy of the emitted config, the API probes differ in ways `known.json` does not record.
 #[test]
 fn a_broken_route_differs() {
     if !harness::caddy_available() {

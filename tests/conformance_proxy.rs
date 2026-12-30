@@ -1,8 +1,3 @@
-//! upstreamer as a gateway between a client and an origin, held to what RFC 9110, RFC 9112,
-//! RFC 9113 and RFC 9114 ask of an intermediary. Each test is the evidence for rows of
-//! `docs/conformance/proxy.md`: one upstreamer process, origins that are threads in the test,
-//! and clients that read what crossed the wire.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -16,12 +11,10 @@ use support::{Client, Origin, PATIENCE, Proxy, Reserved, closed_addr, ok, site};
 
 const HOST: &str = "conformance.test";
 
-/// An origin that answers each request with the head it received.
 fn echo() -> Origin {
     Origin::answering(|request| ok(&request.head))
 }
 
-/// Every value of the field lines named `name` (any case) in `head`, in order.
 fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
     head.lines()
         .skip(1)
@@ -31,7 +24,6 @@ fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Every value of `name` in an HTTP/2 or HTTP/3 response, in order.
 fn header_values<'a>(fetched: &'a Fetched, name: &str) -> Vec<&'a str> {
     fetched
         .headers
@@ -41,8 +33,6 @@ fn header_values<'a>(fetched: &'a Fetched, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// A TLS site for [`HOST`] on `port`, served over HTTP/1.1, HTTP/2 and HTTP/3. Its certificate
-/// files do not exist, so it answers with a self-signed certificate.
 fn tls_site(port: SocketAddr, routes: Value) -> Value {
     json!([{
         "name": "tls",
@@ -58,7 +48,6 @@ fn tls_site(port: SocketAddr, routes: Value) -> Value {
     }])
 }
 
-/// The proxy with one TLS site proxying to `origin`, and the port it serves it on.
 fn tls_proxy_to(origin: &Origin) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let proxy = Proxy::start(tls_site(port.addr, json!([{ "proxy": origin.url() }])));
@@ -131,8 +120,6 @@ fn end_to_end_request_fields_pass_in_order() {
     assert_eq!(values(&seen, "authorization"), ["Bearer abc.def"], "{seen}");
 }
 
-/// Fields that name the client's address, as a client could forge them. CF-Connecting-IP
-/// comes twice.
 const FORGED: [(&str, &str); 11] = [
     ("x-real-ip", "192.0.2.1"),
     ("cf-connecting-ip", "192.0.2.2"),
@@ -147,7 +134,6 @@ const FORGED: [(&str, &str); 11] = [
     ("forwarded", "for=192.0.2.11;proto=https"),
 ];
 
-/// The client address fields other than X-Real-IP and Forwarded.
 const REPLACED: [&str; 8] = [
     "cf-connecting-ip",
     "true-client-ip",
@@ -159,7 +145,6 @@ const REPLACED: [&str; 8] = [
     "forwarded-for",
 ];
 
-/// The request head an HTTP/1.1 client sends for `/`, with `fields`.
 fn request_with(fields: &[(&str, &str)]) -> String {
     let mut request = String::from("GET / HTTP/1.1\r\nHost: test\r\n");
     for (name, value) in fields {
@@ -168,8 +153,6 @@ fn request_with(fields: &[(&str, &str)]) -> String {
     request + "\r\n"
 }
 
-/// What the origin read for a request carrying `fields`, sent over HTTP/1.1, HTTP/2 and
-/// HTTP/3 in turn to a site whose only route is `proxy`.
 async fn seen_over_each_protocol(proxy: Value, fields: &[(&str, &str)]) -> [String; 3] {
     let port = reserve_udp();
     let _tls = Proxy::start(tls_site(port.addr, json!([{ "proxy": proxy.clone() }])));
@@ -205,8 +188,6 @@ async fn forged_client_address_fields_reach_the_origin_as_the_clients_address() 
     }
 }
 
-/// Underscore spellings of the fields a proxy step writes. A server that hands fields to its
-/// application as CGI variables reads `X_Forwarded_For` and `X-Forwarded-For` as one name.
 const UNDERSCORED: [(&str, &str); 14] = [
     ("x_forwarded_for", "192.0.2.1"),
     ("x-forwarded_for", "192.0.2.2"),
@@ -244,9 +225,6 @@ async fn underscore_spellings_of_forwarding_fields_do_not_reach_the_origin() {
     }
 }
 
-/// A spelling follows its field: with `clientAddressHeaders` off the client address fields
-/// pass as the client sent them, underscored or not, and the X-Forwarded fields the step
-/// still writes are still the only ones of their names.
 #[test]
 fn underscore_spellings_pass_with_the_fields_a_step_does_not_write() {
     let origin = echo();
@@ -262,7 +240,6 @@ fn underscore_spellings_pass_with_the_fields_a_step_does_not_write() {
     }
 }
 
-/// X-Real-IP is always set; the other client address fields are replaced, never added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_x_real_ip_is_added_to_a_request_without_client_address_fields() {
     let origin = echo();
@@ -275,8 +252,6 @@ async fn only_x_real_ip_is_added_to_a_request_without_client_address_fields() {
     }
 }
 
-/// A client address field the step's `headers` names is left to that edit, which reads what
-/// the client sent; the fields it does not name are still replaced.
 #[test]
 fn a_steps_headers_override_the_client_address_fields() {
     let origin = echo();
@@ -302,8 +277,6 @@ fn a_steps_headers_override_the_client_address_fields() {
     assert_eq!(values(&seen, "client-ip"), ["127.0.0.1"], "{seen}");
 }
 
-/// `clientAddressHeaders = false` leaves the client address fields as the client sent them
-/// and adds no X-Real-IP; X-Forwarded-For is still the gateway's.
 #[test]
 fn client_address_headers_off_passes_the_clients_fields_unchanged() {
     let origin = echo();
@@ -328,8 +301,6 @@ fn client_address_headers_off_passes_the_clients_fields_unchanged() {
     assert!(values(&seen, "x-real-ip").is_empty(), "{seen}");
 }
 
-/// An origin's answer that carries fields for its own hop: the Connection it names, the
-/// fields known to be for one hop, and end-to-end fields that must pass unchanged.
 const HOP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
     Connection: X-Hop\r\n\
     X-Hop: for this hop\r\n\
@@ -871,18 +842,14 @@ fn an_origins_early_hints_are_not_forwarded() {
     assert_eq!(response.text(), "ok");
 }
 
-/// A 103 Early Hints with two Link fields (RFC 8297 section 2).
 const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\
     Link: </style.css>; rel=preload; as=style\r\n\
     Link: </app.js>; rel=preload; as=script\r\n\r\n";
 
-/// A 103 whose only Link is `</{name}>`.
 fn hint(name: &str) -> Vec<u8> {
     format!("HTTP/1.1 103 Early Hints\r\nLink: </{name}>; rel=preload\r\n\r\n").into_bytes()
 }
 
-/// An origin that answers a request with a 103 for `name` and closes the connection, with
-/// no final response.
 fn hint_then_close(name: &'static str) -> Origin {
     Origin::start(move |stream, _| {
         let mut conn = Client::over(stream);
@@ -892,13 +859,10 @@ fn hint_then_close(name: &'static str) -> Origin {
     })
 }
 
-/// An origin that answers each request with `interim`, its 1xx heads, then 200 and `ok`.
 fn hinting(interim: Vec<u8>) -> Origin {
     Origin::answering(move |_| [&interim[..], &ok("ok")].concat())
 }
 
-/// The proxy with one TLS site whose routes are `routes` then a step proxying to `origin`
-/// with `earlyHints`, and more top-level keys from `top`.
 fn hints_proxy(origin: &Origin, routes: Value, top: Value) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let mut routes = routes.as_array().unwrap().clone();
@@ -907,15 +871,12 @@ fn hints_proxy(origin: &Origin, routes: Value, top: Value) -> (Proxy, Reserved) 
     (proxy, port)
 }
 
-/// The status and Link values of an interim response.
 fn links(parts: &http::response::Parts) -> (u16, Vec<String>) {
     let links = parts.headers.get_all("link").iter();
     let links = links.map(|v| v.to_str().unwrap().to_owned()).collect();
     (parts.status.as_u16(), links)
 }
 
-/// A GET of `path` over HTTP/2 and over HTTP/3 to the proxy on `port`: for each, the interim
-/// responses ahead of the final one, and the final one.
 async fn interim_over_h2_and_h3(
     port: &Reserved,
     path: &str,
@@ -1041,7 +1002,6 @@ async fn a_103_passed_on_loses_the_fields_for_one_hop() {
 /// larger than `limits.maxHeadBytes`. The rest are dropped and counted on the origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_passes_on_eight_103s_each_within_max_head_bytes() {
-    // 150 fields take 1.3 KiB on the wire, and a field section of 150 times 37 bytes.
     let large: String = (0..150).map(|i| format!("x{i:03}: v\r\n")).collect();
     let mut interim = format!("HTTP/1.1 103 Early Hints\r\n{large}\r\n").into_bytes();
     for i in 0..10 {
@@ -1058,7 +1018,6 @@ async fn a_request_passes_on_eight_103s_each_within_max_head_bytes() {
         assert_eq!(early.iter().map(links).collect::<Vec<_>>(), eight);
         assert_eq!((last.status, last.text()), (200, "ok".into()));
     }
-    // A request is counted once its response is sent, which its client may see first.
     let label = format!("origin=\"{}\"", origin.addr);
     let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
     let started = Instant::now();
@@ -1081,8 +1040,6 @@ async fn a_request_passes_on_eight_103s_each_within_max_head_bytes() {
     );
 }
 
-/// An origin's bytes past its final response are not a response: a 103 there reaches no
-/// client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_103_after_the_final_response_is_dropped() {
     let origin = Origin::answering(|_| [hint("early.css"), ok("ok"), hint("late.css")].concat());
@@ -1094,8 +1051,6 @@ async fn a_103_after_the_final_response_is_dropped() {
     }
 }
 
-/// Site headers, a `headers` step and compression edit the final response only: a 103 goes
-/// on as the origin sent it, but for the fields for one hop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_steps_that_edit_a_response_leave_its_103s_alone() {
     let page = "<p>the same paragraph, again</p>\n".repeat(200);
@@ -1137,8 +1092,6 @@ async fn the_steps_that_edit_a_response_leave_its_103s_alone() {
     assert_eq!(header_values(&last, "content-encoding"), ["gzip"]);
 }
 
-/// An error route answers with a final response only. The 103 the failed step passed on
-/// stays with the client, and a 103 from the error route's own origin goes no further.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_route_answers_after_the_103_of_the_step_that_failed() {
     let failing = hint_then_close("first.css");
@@ -1161,9 +1114,6 @@ async fn an_error_route_answers_after_the_103_of_the_step_that_failed() {
     assert_eq!((last.status, last.text()), (200, "error page".into()));
 }
 
-/// A client holds the hints of the origin that sent them, so a request that passed a 103 on
-/// is not moved to another origin when that one fails: the failure is answered. A request
-/// that passed none moves as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_passed_a_103_on_stays_on_its_origin() {
     let failing = hint_then_close("failing.css");

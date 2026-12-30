@@ -1,6 +1,3 @@
-//! `limit::Limiters::admit`, uncontended and with four cores on one bucket. Every request is
-//! admitted, which is the path that writes: a refusal only reads.
-
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::sync::Barrier;

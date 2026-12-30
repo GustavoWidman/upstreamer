@@ -1,6 +1,3 @@
-//! The `basicAuth` step through the real binary: which logins pass, what the origin and the
-//! client get to see, and what becomes of everyone else while passwords are hashed.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -10,13 +7,9 @@ use support::auth::{HOST, Noting, answer, ask, everywhere, get, hash, login, val
 use support::clients::{H2, H3};
 use support::{Client, PATIENCE, Proxy, base64, eventually, site};
 
-/// As little work as a hash may be.
 const QUICK: u32 = 4;
-/// As much as one may be: seconds.
 const SLOW: u32 = 15;
 
-/// A `basicAuth` step that knows `alice` with the password `a` and `bob` with `b`, and has `more`
-/// keys.
 fn auth(more: Value) -> Value {
     let mut step = json!({ "users": { "alice": hash(QUICK, "a"), "bob": hash(QUICK, "b") } });
     let more = more.as_object().unwrap().clone();
@@ -24,15 +17,11 @@ fn auth(more: Value) -> Value {
     json!({ "basicAuth": step })
 }
 
-/// What a site with the default realm asks for.
 const CHALLENGE: &str = "Basic realm=\"restricted\", charset=\"UTF-8\"";
 
-/// How many threads hash.
 fn threads() -> usize {
     (std::thread::available_parallelism().unwrap().get() / 2).clamp(1, 4)
 }
-
-// ---- Answers ----
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_passes_and_the_origin_is_told_the_name_alone() {
@@ -45,7 +34,6 @@ async fn a_user_passes_and_the_origin_is_told_the_name_alone() {
         ]),
         json!([]),
     );
-    // The second round is of remembered logins.
     for _ in 0..2 {
         for (name, password) in [("alice", "a"), ("bob", "b")] {
             let lines = format!("{}\nRemote_User: root", login(name, password));
@@ -75,7 +63,6 @@ async fn whoever_is_no_user_gets_a_401_and_the_origin_nothing() {
         "Authorization: Basic",
         "Authorization: Bearer YWxpY2U6YQ==",
         "Authorization: YWxpY2U6YQ==",
-        // Without its padding.
         "Authorization: Basic YWxpY2U6YQ",
         &login("alice", "b"),
         &login("alice", ""),
@@ -97,7 +84,6 @@ async fn whoever_is_no_user_gets_a_401_and_the_origin_nothing() {
     assert_eq!(origin.count(), 0);
 }
 
-/// No user of the config is in the way of a password that is longer than bcrypt reads.
 #[test]
 fn the_start_of_a_password_is_not_the_password() {
     let long = "x".repeat(72);
@@ -126,7 +112,6 @@ async fn a_refusal_goes_through_the_error_routes_without_the_password() {
     for (path, status) in [("/app/x", 302), ("/plain", 401), ("/x", 200)] {
         for reply in all.fetch("GET", path, &lines).await {
             assert_eq!(reply.status, status, "{path}");
-            // A challenge belongs to a 401 alone.
             let challenge = reply.headers.get("www-authenticate");
             let want = (status == 401).then_some(CHALLENGE);
             assert_eq!(challenge.map(|c| c.to_str().unwrap()), want, "{path}");
@@ -144,7 +129,6 @@ async fn a_refusal_goes_through_the_error_routes_without_the_password() {
     assert_eq!((origin.count(), sorry.count()), (0, 3));
 }
 
-/// Whatever fails a request, before the check or after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_error_route_sends_the_password_on() {
     let sorry = Noting::echo();
@@ -158,7 +142,6 @@ async fn no_error_route_sends_the_password_on() {
               "forwardAuth": { "to": deny.url(), "denied": "errors" } },
             auth(json!({ "forwardAuthorization": true, "userHeader": "Remote-User" })),
             { "when": { "path": "/own" }, "requestHeaders": { "Authorization": "Bearer own" } },
-            // Nothing listens there.
             { "proxy": "http://127.0.0.1:1" },
         ]),
         json!([
@@ -193,7 +176,6 @@ async fn no_error_route_sends_the_password_on() {
     }
 }
 
-/// A login that no step here asks for is between the client and the origins.
 #[test]
 fn a_site_without_the_step_leaves_a_password_alone() {
     let origin = Noting::echo();
@@ -219,8 +201,6 @@ fn the_password_goes_on_only_when_the_step_says_so() {
             auth(forward),
             { "when": { "path": "/denied" },
               "forwardAuth": { "to": deny.url(), "denied": "errors" } },
-            // Both have to let a request pass, and only the first one here is asked for a user
-            // that the second knows as well.
             { "when": { "path": "/bob" }, "basicAuth": { "users": { "bob": hash(QUICK, "b") } } },
             { "proxy": origin.url() },
         ],
@@ -232,7 +212,6 @@ fn the_password_goes_on_only_when_the_step_says_so() {
     assert_eq!(values(&head, "authorization"), [sent]);
     assert_eq!(values(&head, "x-user"), ["alice"]);
 
-    // A later step that refuses the request leaves nothing of either for the error route.
     let head = get(&proxy, "/denied", &alice).text();
     assert!(values(&head, "authorization").is_empty(), "{head}");
     assert!(values(&head, "x-user").is_empty(), "{head}");
@@ -306,9 +285,6 @@ async fn a_body_waits_for_the_pass() {
     assert_eq!(origin.count(), 1);
 }
 
-// ---- Users that change ----
-
-/// One request on a connection that stays open.
 fn status(client: &mut Client, lines: &str) -> u16 {
     let request = format!("GET / HTTP/1.1\r\nHost: test\r\n{lines}\r\n\r\n");
     client.send(request.as_bytes()).unwrap();
@@ -326,7 +302,6 @@ fn a_reload_ends_the_access_of_a_user_whose_hash_changed_or_went() {
     write(&[("alice", "a"), ("bob", "b"), ("carol", "c")]);
     let sites = site(json!([{ "basicAuth": { "usersFile": file } }, { "respond": {} }]));
     let proxy = Proxy::start_with(sites, json!({ "workers": 4 }));
-    // Enough connections for every core to have some, which they stay with.
     let mut clients: Vec<Client> = (0..64).map(|_| proxy.client()).collect();
     let mut all = |who: [(&str, &str); 4], want: [u16; 4]| {
         for client in &mut clients {
@@ -343,7 +318,6 @@ fn a_reload_ends_the_access_of_a_user_whose_hash_changed_or_went() {
     assert!(status.starts_with("serving generation 2"), "{status}");
     all(old, [401, 401, 200, 200]);
 
-    // A file that is wrong, or gone, changes nothing.
     std::fs::write(&file, "alice:z\n").unwrap();
     let status = proxy.reload();
     assert!(!status.starts_with("serving generation 3"), "{status}");
@@ -351,16 +325,12 @@ fn a_reload_ends_the_access_of_a_user_whose_hash_changed_or_went() {
     proxy.reload();
     all(old, [401, 401, 200, 200]);
 
-    // Nor does the last user keep the access.
     write(&[]);
     let status = proxy.reload();
     assert!(status.starts_with("serving generation 5"), "{status}");
     all(old, [401; 4]);
 }
 
-// ---- While passwords are hashed ----
-
-/// Sends a request for `path` and leaves the answer for later.
 fn start(proxy: &Proxy, path: &str, lines: &str) -> Client {
     let mut client = proxy.client();
     let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n{lines}\r\n\r\n");
@@ -368,7 +338,6 @@ fn start(proxy: &Proxy, path: &str, lines: &str) -> Client {
     client
 }
 
-/// Whether the proxy has sent `client` nothing yet.
 fn waits(client: &Client) -> bool {
     let stream = client.stream();
     stream.set_nonblocking(true).unwrap();
@@ -377,12 +346,10 @@ fn waits(client: &Client) -> bool {
     matches!(peeked, Err(e) if e.kind() == ErrorKind::WouldBlock)
 }
 
-/// Keeps every thread busy for the seconds that follow. Returns the clients that wait for them.
 fn busy(proxy: &Proxy) -> Vec<Client> {
     let login = |n| login("slow", &format!("busy {n}"));
     let clients = (0..threads()).map(|n| start(proxy, "/busy", &login(n)));
     let clients = clients.collect();
-    // Until the threads have taken them, they have the places of others in the queue.
     std::thread::sleep(Duration::from_millis(300));
     clients
 }
@@ -412,7 +379,6 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
     let mut queued: Vec<Client> = (0..8)
         .map(|n| start(&proxy, "/queued", &wrong(n)))
         .collect();
-    // The same login again takes no place.
     queued.push(start(&proxy, "/queued", &wrong(7)));
     std::thread::sleep(Duration::from_millis(200));
     for name in ["slow", "alice", "nobody"] {
@@ -421,7 +387,6 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
         assert_eq!(reply.header("retry-after"), Some("1"));
         assert_eq!(reply.text(), "again in 1");
     }
-    // Whoever needs no thread is served, on every core and by every connection.
     for _ in 0..32 {
         let mut client = proxy.client();
         assert_eq!(status(&mut client, &login("alice", "a")), 200);
@@ -430,8 +395,6 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
     }
     assert!(busy.iter().chain(&queued).all(waits), "no hash is done yet");
 
-    // Clients that leave take their logins with them: no check of theirs comes to an end. One
-    // that only says that it sends no more has left too, and gets no answer.
     let mut half = queued.pop().unwrap();
     half.stream().shutdown(std::net::Shutdown::Write).unwrap();
     drop(queued);
@@ -447,7 +410,6 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
     assert!(lines().iter().all(|line| line["auth"].is_null()));
 }
 
-/// Whoever has one IPv6 address has the other 2^64 of its network.
 #[test]
 fn the_addresses_of_one_network_share_its_places_in_the_queue() {
     let sites = site(json!([auth(slow_user()), { "respond": {} }]));
@@ -478,11 +440,9 @@ fn the_addresses_of_one_network_share_its_places_in_the_queue() {
 fn a_page_with_thirty_requests_costs_one_hash() {
     let proxy = Proxy::start(site(json!([auth(slow_user()), { "respond": {} }])));
     let _busy = busy(&proxy);
-    // More than may wait, if each had to on its own.
     let mut page: Vec<Client> = (0..30)
         .map(|_| start(&proxy, "/", &login("slow", "s")))
         .collect();
-    // What the client sends after it is not lost to whoever watches the connection.
     let next = format!(
         "GET /next HTTP/1.1\r\nHost: test\r\n{}\r\n\r\n",
         login("slow", "s")
@@ -499,11 +459,9 @@ fn a_page_with_thirty_requests_costs_one_hash() {
     assert_eq!(page[0].response(false).unwrap().status, 200);
 }
 
-/// A check that cannot be made says nothing about the password.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hash_without_memory_is_a_503() {
-    // 256 MiB.
     let costly =
         "$argon2id$v=19$m=262144,t=1,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
     let users = json!({ "users": { "alice": hash(QUICK, "a"), "eve": costly } });
@@ -534,7 +492,6 @@ fn a_hash_without_memory_is_a_503() {
     assert_eq!(get(&proxy, "/", &login("alice", "a")).status, 200);
 }
 
-/// The threads and the resident memory of the proxy, in MiB.
 #[cfg(target_os = "macos")]
 fn footprint(proxy: &Proxy) -> (usize, usize) {
     // SAFETY: all of the struct is numbers, for which zeros are fine, and the call writes no more
@@ -552,7 +509,6 @@ fn footprint(proxy: &Proxy) -> (usize, usize) {
     (info.pti_threadnum as usize, mib as usize)
 }
 
-/// The threads and the resident memory of the proxy, in MiB.
 #[cfg(not(target_os = "macos"))]
 fn footprint(proxy: &Proxy) -> (usize, usize) {
     let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).unwrap();
@@ -564,11 +520,8 @@ fn footprint(proxy: &Proxy) -> (usize, usize) {
     (field("Threads:"), field("VmRSS:") / 1024)
 }
 
-/// A client that resets its streams frees no thread and no memory early, and gets no more of
-/// either than one that waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
-    // 32 MiB each.
     let costly =
         "$argon2id$v=19$m=32768,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
     let users = json!({ "users": { "alice": hash(QUICK, "a"), "eve": costly } });
@@ -579,7 +532,6 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
 
     let mut most = 0;
     for round in 0..40 {
-        // A connection with many resets is closed (`docs/conformance/http2.md`).
         let mut flood = H2::connect(all.port.addr, HOST).await.unwrap();
         let mut streams = Vec::new();
         for n in 0..50 {
@@ -594,7 +546,6 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
                 .unwrap();
             streams.push(flood.send.send_request(request, true).unwrap());
         }
-        // The connection's task sends them, and then their resets.
         tokio::time::sleep(Duration::from_millis(5)).await;
         drop(streams);
         assert_eq!(get(&all.proxy, "/", &login("alice", "a")).status, 200);
@@ -602,17 +553,14 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
         assert_eq!(threads, threads_before);
         most = most.max(memory);
     }
-    // What each thread hashes in, and room for all else.
     let bound = memory_before + 32 * threads() + 32;
     assert!(most <= bound, "{most} MiB, from {memory_before}");
 
-    // Nothing of it is left in the queue.
     let mut h3 = H3::connect(all.port.addr, HOST).await.unwrap();
     assert_eq!(h3.get("/").await.unwrap().status, 401);
     eventually("the end of the flood", || {
         get(&all.proxy, "/", &login("eve", "last")).status == 401
     });
-    // And threads that wait hold no memory.
     eventually("the memory of the flood is given back", || {
         footprint(&all.proxy).1 <= memory_before + 32
     });
@@ -621,18 +569,14 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
 #[test]
 fn a_stop_does_not_wait_for_a_hash() {
     let mut proxy = Proxy::start(site(json!([auth(slow_user()), { "respond": {} }])));
-    // More work than there is time for.
     let _busy = busy(&proxy);
     let _more: Vec<Client> = (0..8)
         .map(|n| start(&proxy, "/", &login("slow", &n.to_string())))
         .collect();
     proxy.signal(libc::SIGTERM);
-    // Requests get a second (`timeouts.shutdown`), and the threads that work for them no more.
     let status = proxy.exit_within(Duration::from_secs(4));
     assert_eq!(status.and_then(|status| status.code()), Some(0));
 }
-
-// ---- With the response cache ----
 
 #[test]
 fn users_with_a_name_of_their_own_share_no_stored_page_and_every_hit_has_passed() {
@@ -685,8 +629,6 @@ fn a_page_is_stored_as_the_origin_was_asked_for_it() {
     }
 }
 
-// ---- What is written down ----
-
 #[test]
 fn the_log_and_the_metrics_have_what_came_of_each_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -721,7 +663,6 @@ fn the_log_and_the_metrics_have_what_came_of_each_check() {
             ["/none", "denied", null],
             ["/open", null, null],
             ["/passed", "passed", "alice"],
-            // Someone may have typed a password into the wrong field.
             ["/unknown", "denied", null],
             ["/wrong", "denied", "alice"],
         ])
@@ -737,8 +678,6 @@ fn the_log_and_the_metrics_have_what_came_of_each_check() {
     }
 }
 
-/// Everything that can go wrong or right with a password, with debug messages on, and nothing in
-/// the messages, the access log, the metrics or the answers that has one, or a hash.
 #[test]
 fn no_message_has_a_password_or_a_hash() {
     let dir = tempfile::tempdir().unwrap();
@@ -783,7 +722,6 @@ fn no_message_has_a_password_or_a_hash() {
     seen.push_str(&get(&proxy, "/metrics", "").text());
     seen.push_str(&read(&log));
     let said = read(&messages);
-    // Messages there are: of the origins that are down, and of the files that are wrong.
     assert!(said.contains("<7>") && said.contains("<3>"), "{said}");
     assert!(said.contains("the password of user \"alice\""), "{said}");
     seen.push_str(&said);

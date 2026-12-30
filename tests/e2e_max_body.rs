@@ -1,7 +1,3 @@
-//! Request body limits (`limits.maxBody` and `maxBody` steps) through the real binary: what a
-//! client is answered and what its origin sees, over HTTP/1.1, HTTP/2 and HTTP/3, for bodies
-//! that declare their length and bodies that do not.
-
 mod support;
 
 use bytes::Bytes;
@@ -15,7 +11,6 @@ use support::{Client, Origin, PATIENCE, Proxy, Reserved, dechunk, eventually, ok
 const HOST: &str = "upload.test";
 const LIMIT: usize = 1000;
 
-/// An origin that answers with the number of body bytes it got.
 fn counting_origin() -> Origin {
     Origin::answering(|request| {
         let len = match request.header("transfer-encoding") {
@@ -26,7 +21,6 @@ fn counting_origin() -> Origin {
     })
 }
 
-/// The proxy serving one site over HTTPS and HTTP/3, on one worker.
 fn tls_proxy(routes: Value, errors: Value) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let sites = json!([{
@@ -52,7 +46,6 @@ fn post_with_length(path: &str, len: usize) -> String {
     )
 }
 
-/// The body in chunks of at most 300 bytes, one with an extension.
 fn post_chunked(path: &str, len: usize) -> String {
     let mut request =
         format!("POST {path} HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n");
@@ -65,8 +58,6 @@ fn post_chunked(path: &str, len: usize) -> String {
     request + "0\r\n\r\n"
 }
 
-/// The bytes an origin reads of a connection until it closes, handed over at the close, and
-/// each read as it happens.
 fn recording_origin() -> (Origin, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
     let (read, reads) = mpsc::channel();
     let (closed, closes) = mpsc::channel();
@@ -82,7 +73,6 @@ fn recording_origin() -> (Origin, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8
     (origin, reads, closes)
 }
 
-/// The data of a chunked request cut short: the bytes `x` after its head.
 fn data_sent(raw: &[u8]) -> usize {
     let head = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     raw[head..].iter().filter(|&&b| b == b'x').count()
@@ -223,7 +213,6 @@ async fn an_http2_body_that_grows_past_its_limit_closes_its_origins_connection_o
     assert_eq!((next.status, next.text().as_str()), (200, "4"));
 }
 
-/// The answer to an HTTP/2 upload that goes over its limit after its origin has sent `early`.
 async fn answer_after(early: &'static [u8]) -> (u16, Duration) {
     let (sent, early_sent) = mpsc::channel();
     let origin = Origin::start(move |stream, _| {
@@ -244,7 +233,6 @@ async fn answer_after(early: &'static [u8]) -> (u16, Duration) {
     tokio::task::spawn_blocking(move || early_sent.recv_timeout(PATIENCE).unwrap())
         .await
         .unwrap();
-    // Loopback delivers the origin's bytes long before this passes.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let over = Instant::now();
     send.send_data(Bytes::from(vec![b'x'; 600]), false).unwrap();
@@ -361,7 +349,6 @@ async fn an_error_route_answers_a_body_that_is_too_large() {
     }
 }
 
-/// The sum of the samples of `family` whose labels contain `label`.
 fn sum(text: &str, family: &str, label: &str) -> f64 {
     text.lines()
         .filter(|line| line.starts_with(&format!("{family}{{")) && line.contains(label))
@@ -379,7 +366,6 @@ fn a_body_that_is_too_large_says_nothing_about_its_origin() {
             while let Some(head) = conn.head() {
                 if head.starts_with("PUT ") {
                     uploads.fetch_add(1, Ordering::SeqCst);
-                    // The proxy cuts the body short.
                     conn.rest();
                     return;
                 }

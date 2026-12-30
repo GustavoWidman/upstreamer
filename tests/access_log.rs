@@ -1,7 +1,3 @@
-//! Access logs through the real binary: one JSON line per request on HTTP/1.1, HTTP/2 and
-//! HTTP/3 and per WebSocket tunnel, nothing for a site without a log, a new file after a
-//! rename and a reload, and only whole lines when every core writes at once.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -11,7 +7,6 @@ use std::path::{Path, PathBuf};
 use support::clients::{H2, H3, reserve_udp};
 use support::{Client, Origin, Proxy, eventually, ok};
 
-/// A plain site for `host` that logs to `log` (when given) and runs `routes`.
 fn site(host: &str, log: Option<&Path>, routes: Value) -> Value {
     let mut site = json!({ "name": host, "hosts": [host], "routes": routes });
     if let Some(log) = log {
@@ -24,7 +19,6 @@ fn hello() -> Value {
     json!([{ "respond": { "body": "hello" } }])
 }
 
-/// The log's lines, each parsed. Every line must be a whole JSON object.
 fn lines(path: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -40,7 +34,6 @@ fn lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Waits until the log has `n` lines (the cores write at least once a second) and returns them.
 fn wait_lines(path: &Path, n: usize) -> Vec<Value> {
     eventually(&format!("{n} lines in {}", path.display()), || {
         lines(path).len() >= n
@@ -50,7 +43,6 @@ fn wait_lines(path: &Path, n: usize) -> Vec<Value> {
     lines
 }
 
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 fn is_timestamp(ts: &Value) -> bool {
     let Some(ts) = ts.as_str() else { return false };
     let shape = b"dddd-dd-ddTdd:dd:dd.dddZ";
@@ -335,8 +327,6 @@ fn a_burst_from_every_core_writes_only_whole_lines() {
         json!({ "workers": 4 }),
     );
     let addr: SocketAddr = proxy.addr;
-    // Long lines fill a core's buffer every four requests, so the cores write often and, where
-    // the kernel spreads connections over SO_REUSEPORT sockets (Linux), at the same time.
     let agent = "a".repeat(8000);
     let (clients, requests) = (32, 200);
     let threads: Vec<_> = (0..clients)

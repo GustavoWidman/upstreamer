@@ -1,6 +1,3 @@
-//! Load balancing, health checks and retries through the real binary: pools of origins that
-//! are threads in the test, one worker so every request sees the same per-core state.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -9,12 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use support::{Origin, Proxy, closed_addr, eventually, ok, site};
 
-/// One worker: round robin cursors and passive failure counts are per core.
 fn one_worker(routes: Value) -> Proxy {
     Proxy::start_with(site(routes), json!({ "workers": 1 }))
 }
 
-/// An origin that answers every request with `name`, counting what it served.
 fn named(name: &'static str) -> (Origin, Arc<AtomicUsize>) {
     let served = Arc::new(AtomicUsize::new(0));
     let origin = Origin::answering({
@@ -171,7 +166,6 @@ fn passive_checks_eject_a_refusing_origin_and_readmit_it_after_the_cooldown() {
     assert!(served.load(Ordering::SeqCst) >= 32);
 }
 
-/// An origin answering `name`, whose `/health` passes while `healthy` is set.
 fn probed(name: &'static str, healthy: Arc<AtomicBool>) -> Origin {
     Origin::answering(move |request| {
         if request.line().starts_with("GET /health ") {

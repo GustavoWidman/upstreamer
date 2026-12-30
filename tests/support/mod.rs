@@ -1,7 +1,3 @@
-//! Shared by the end-to-end tests: the real `upstreamer` binary serving a JSON config on a
-//! loopback port, origins that are threads with blocking sockets, and a raw HTTP/1.1 client
-//! that shows the bytes on the wire.
-
 #![allow(dead_code)]
 
 pub mod auth;
@@ -18,60 +14,47 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long a test waits for anything before it fails.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
-/// A running `upstreamer run`, stopped with SIGTERM when dropped.
 pub struct Proxy {
     child: Child,
     pub addr: SocketAddr,
-    /// The notification that said the proxy was ready.
     pub ready: String,
     config: PathBuf,
-    /// The socket the proxy is asked to reload on (`upstreamer reload --reload-socket`).
     pub reload_socket: PathBuf,
     notify: UnixDatagram,
     _port: Reserved,
     _dir: tempfile::TempDir,
 }
 
-/// One site for every host, made of `routes`.
 pub fn site(routes: Value) -> Value {
     json!([{ "name": "test", "hosts": ["*"], "routes": routes }])
 }
 
 impl Proxy {
-    /// Starts the proxy with `sites` on a free loopback port, two cores.
     pub fn start(sites: Value) -> Proxy {
         Proxy::start_with(sites, json!({}))
     }
 
-    /// Like [`Proxy::start`], with more top-level config keys (`timeouts`, `limits`,
-    /// `workers`).
     pub fn start_with(sites: Value, top: Value) -> Proxy {
         Proxy::start_program(env!("CARGO_BIN_EXE_upstreamer").as_ref(), sites, top)
     }
 
-    /// Like [`Proxy::start_with`], running the program file at `binary`.
     pub fn start_program(binary: &std::path::Path, sites: Value, top: Value) -> Proxy {
         Proxy::start_program_in(&[], binary, sites, top, &[])
     }
 
-    /// Like [`Proxy::start_with`], where the process may have `soft` files open, and may raise that
-    /// to `hard`.
     pub fn start_limited(soft: usize, hard: usize, sites: Value, top: Value) -> Proxy {
         let limit = format!("ulimit -Sn {soft} && ulimit -Hn {hard} && exec \"$0\" \"$@\"");
         let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
         Proxy::start_program_in(&["sh", "-c", &limit], binary, sites, top, &[])
     }
 
-    /// Like [`Proxy::start_with`], with `env` added to the proxy's environment.
     pub fn start_in(sites: Value, top: Value, env: &[(&str, &std::path::Path)]) -> Proxy {
         let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
         Proxy::start_program_in(&[], binary, sites, top, env)
     }
 
-    /// Like [`Proxy::start_with`], with debug messages on and all messages written to `log`.
     pub fn start_debug(sites: Value, top: Value, log: &std::path::Path) -> Proxy {
         let to = format!("exec \"$0\" \"$@\" 2>'{}'", log.display());
         let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
@@ -79,7 +62,6 @@ impl Proxy {
         Proxy::start_program_in(&["sh", "-c", &to], binary, sites, top, &env)
     }
 
-    /// `under` is a program that runs it, with its arguments.
     fn start_program_in(
         under: &[&str],
         binary: &std::path::Path,
@@ -99,7 +81,6 @@ impl Proxy {
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
 
-        // `UPSTREAMER_WRAP="strace -f -c -o counts"` runs the proxy under another program.
         // The proxy gets a process group of its own, so signals reach it through a wrapper.
         let wrap = std::env::var("UPSTREAMER_WRAP").unwrap_or_default();
         let mut words = wrap
@@ -145,14 +126,12 @@ impl Proxy {
         }
     }
 
-    /// The next systemd notification the proxy sent.
     pub fn notification(&self) -> String {
         let mut buf = [0u8; 4096];
         let n = self.notify.recv(&mut buf).expect("a notification");
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
-    /// Sends SIGHUP and waits for the reload to finish; returns its `STATUS=`.
     pub fn reload(&self) -> String {
         self.signal(libc::SIGHUP);
         let reloading = self.notification();
@@ -162,24 +141,20 @@ impl Proxy {
         status.to_owned()
     }
 
-    /// Replaces the config file's sites; takes effect at the next [`Proxy::reload`].
     pub fn rewrite(&self, sites: Value) {
         self.rewrite_with(sites, json!({}));
     }
 
-    /// Replaces the config file's sites and top-level keys, as [`Proxy::start_with`] takes them.
     pub fn rewrite_with(&self, sites: Value, top: Value) {
         self.rewrite_raw(document(self.addr, sites, top).to_string().as_bytes());
     }
 
-    /// Replaces the config file with `bytes`, as an atomic rename.
     pub fn rewrite_raw(&self, bytes: &[u8]) {
         let temp = self.config.with_extension("new");
         std::fs::write(&temp, bytes).unwrap();
         std::fs::rename(temp, &self.config).unwrap();
     }
 
-    /// Waits up to `limit` for the proxy to exit; `None` if it is still running.
     pub fn exit_within(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + limit;
         loop {
@@ -193,7 +168,6 @@ impl Proxy {
         }
     }
 
-    /// The process id of the proxy as it was started.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -253,7 +227,6 @@ fn document(addr: SocketAddr, sites: Value, top: Value) -> Value {
 pub struct Reserved {
     pub addr: SocketAddr,
     _socket: socket2::Socket,
-    /// The same port held for UDP, by [`clients::reserve_udp`].
     udp: Option<socket2::Socket>,
 }
 
@@ -301,14 +274,12 @@ pub fn closed_addr() -> SocketAddr {
     }
 }
 
-/// An origin server: every accepted connection gets its own thread running `serve`.
 pub struct Origin {
     pub addr: SocketAddr,
     accepted: Arc<AtomicUsize>,
 }
 
 impl Origin {
-    /// `serve` gets the connection and its index, counted from 0 in accept order.
     pub fn start(serve: impl Fn(TcpStream, usize) + Send + Sync + 'static) -> Origin {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -329,7 +300,6 @@ impl Origin {
         Origin { addr, accepted }
     }
 
-    /// An origin that answers every request with what `answer` returns, keep-alive.
     pub fn answering(answer: impl Fn(&Request) -> Vec<u8> + Send + Sync + 'static) -> Origin {
         Origin::start(move |stream, _| {
             let mut conn = Client::over(stream);
@@ -345,18 +315,14 @@ impl Origin {
         format!("http://{}", self.addr)
     }
 
-    /// Connections accepted so far.
     pub fn connections(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
 }
 
-/// A request as an origin read it.
 #[derive(Debug, Clone)]
 pub struct Request {
-    /// Request line and fields, with the empty line.
     pub head: String,
-    /// The body as it was on the wire: chunk syntax included for a chunked body.
     pub body: Vec<u8>,
 }
 
@@ -369,13 +335,10 @@ impl Request {
     }
 }
 
-/// A response as a client read it.
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
-    /// Status line and fields, with the empty line.
     pub head: String,
-    /// The body's data: chunk syntax removed from a chunked body.
     pub body: Vec<u8>,
 }
 
@@ -388,7 +351,6 @@ impl Response {
     }
 }
 
-/// The first field named `name` (any case) of a head.
 pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
         let (field, value) = line.split_once(':')?;
@@ -396,7 +358,6 @@ pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// One end of an HTTP/1.1 connection over a blocking socket, for tests' clients and origins.
 pub struct Client {
     reader: BufReader<TcpStream>,
 }
@@ -423,20 +384,16 @@ impl Client {
         self.reader.get_mut().write_all(bytes)
     }
 
-    /// Sends a request and reads its response.
     pub fn roundtrip(&mut self, request: &str) -> Response {
         self.send(request.as_bytes()).unwrap();
         let head_only = request.starts_with("HEAD ");
         self.response(head_only).expect("a response")
     }
 
-    /// `GET path` with `Host: test`, keep-alive.
     pub fn get(&mut self, path: &str) -> Response {
         self.roundtrip(&format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n"))
     }
 
-    /// Reads a head: everything up to and including the empty line. `None` when the peer
-    /// closed before sending any byte.
     pub fn head(&mut self) -> Option<String> {
         let mut head = String::new();
         loop {
@@ -457,14 +414,12 @@ impl Client {
         }
     }
 
-    /// Reads one line, with its line end.
     pub fn head_line(&mut self) -> String {
         let mut line = String::new();
         self.reader.read_line(&mut line).expect("a line arrives");
         line
     }
 
-    /// Reads exactly `n` bytes.
     pub fn bytes(&mut self, n: usize) -> Vec<u8> {
         let mut bytes = vec![0; n];
         self.reader
@@ -473,7 +428,6 @@ impl Client {
         bytes
     }
 
-    /// Reads to the end of the stream.
     pub fn rest(&mut self) -> Vec<u8> {
         let mut bytes = Vec::new();
         match self.reader.read_to_end(&mut bytes) {
@@ -483,7 +437,6 @@ impl Client {
         }
     }
 
-    /// Whether the peer closed: the next read returns end of stream (or a reset).
     pub fn closed(&mut self) -> bool {
         let mut byte = [0u8; 1];
         match self.reader.read(&mut byte) {
@@ -493,7 +446,6 @@ impl Client {
         }
     }
 
-    /// Reads a chunked body to its end and returns it as it was on the wire.
     pub fn chunked_raw(&mut self) -> Vec<u8> {
         let mut raw = Vec::new();
         loop {
@@ -518,7 +470,6 @@ impl Client {
         }
     }
 
-    /// Reads one response. `head_only`: the request was a HEAD.
     pub fn response(&mut self, head_only: bool) -> Option<Response> {
         let head = self.head()?;
         let status: u16 = head
@@ -539,7 +490,6 @@ impl Client {
         Some(Response { status, head, body })
     }
 
-    /// Reads one request, as an origin. `None` when the peer closed between requests.
     pub fn request(&mut self) -> Option<Request> {
         let head = self.head()?;
         let body = if let Some(length) = header(&head, "content-length") {
@@ -553,7 +503,6 @@ impl Client {
     }
 }
 
-/// The data of a chunked body.
 pub fn dechunk(raw: &[u8]) -> Vec<u8> {
     let mut data = Vec::new();
     let mut rest = raw;
@@ -570,7 +519,6 @@ pub fn dechunk(raw: &[u8]) -> Vec<u8> {
     }
 }
 
-/// A response with a body and a Content-Length, keep-alive.
 pub fn ok(body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -579,13 +527,11 @@ pub fn ok(body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Lowercase hex SHA-256.
 pub fn sha256(bytes: &[u8]) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `len` bytes that do not repeat with a short period.
 pub fn payload(len: usize) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     (0..len)
@@ -598,7 +544,6 @@ pub fn payload(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Runs `curl` with `args`. `None` when no curl is installed: the caller skips its test.
 pub fn curl(args: &[&str]) -> Option<Output> {
     match Command::new("curl")
         .args(["--silent", "--show-error", "--max-time", "20"])
@@ -614,7 +559,6 @@ pub fn curl(args: &[&str]) -> Option<Output> {
     }
 }
 
-/// Polls `condition` until it holds; panics with `what` after [`PATIENCE`].
 pub fn eventually(what: &str, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !condition() {
@@ -623,7 +567,6 @@ pub fn eventually(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-/// The `Sec-WebSocket-Accept` value for a client's `Sec-WebSocket-Key` (RFC 6455 §4.2.2).
 pub fn websocket_accept(key: &str) -> String {
     let mut input = key.as_bytes().to_vec();
     input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
@@ -650,7 +593,6 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A WebSocket frame with the FIN bit, masked when `mask` is given (clients mask).
 pub fn websocket_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
     assert!(payload.len() < 126, "short frames only");
     let mut frame = vec![
@@ -667,7 +609,6 @@ pub fn websocket_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec
     frame
 }
 
-/// Reads one short WebSocket frame: (opcode, unmasked payload).
 pub fn read_websocket_frame(conn: &mut Client) -> (u8, Vec<u8>) {
     let header = conn.bytes(2);
     let len = usize::from(header[1] & 0x7f);

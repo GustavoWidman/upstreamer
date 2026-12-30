@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Runs upstreamer's Kubernetes discovery against a throwaway kind cluster, with the credentials
-# of the ServiceAccount that docs/kubernetes-rbac.yaml allows, and nothing else.
-#
-#   tests/kubernetes/run.sh client   the client's tests against the real API server (default)
-#   tests/kubernetes/run.sh proxy    the proxy serving a Kubernetes-discovered pool: a rollout
-#                                    restart under load, and the API server going away
-#
-# Needs docker and nix, which builds the tests and the proxy; from the repository root:
-#
-#   nix shell nixpkgs#kind nixpkgs#kubectl --command tests/kubernetes/run.sh
-#
-# The cluster is named upstreamer-e2e, or $KIND_CLUSTER_NAME, and is deleted on exit.
 set -euo pipefail
 
 stage=${1:-client}
@@ -28,7 +16,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# What the stage runs builds while the cluster starts.
 case $stage in
   client) build=kind ;;
   proxy) build=kubernetes-image ;;
@@ -48,7 +35,6 @@ kubectl apply -f "$here/workload.yaml"
 kubectl apply -f "$root/docs/kubernetes-rbac.yaml"
 kubectl -n shop rollout status deploy/web --timeout=300s
 
-# A kubeconfig for the ServiceAccount: its token and the cluster's CA and address.
 server=$(kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.server}')
 ca=$(kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
 token=$(kubectl -n shop create token upstreamer --duration=2h)

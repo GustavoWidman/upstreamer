@@ -1,5 +1,3 @@
-//! Request heads: whatever the codec accepts is forwarded as bytes that parse back to the same
-//! request. One parser state is reused across inputs, as a connection reuses its exchange.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

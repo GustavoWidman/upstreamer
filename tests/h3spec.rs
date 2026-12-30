@@ -1,9 +1,3 @@
-//! h3spec (kazu-yamamoto/h3spec), the QUIC and HTTP/3 conformance suite, against the real
-//! binary: every case, on a site the proxy answers itself.
-//!
-//! h3spec is taken from `H3SPEC`, else from `PATH`. Without it the test skips, unless
-//! `UPSTREAMER_REQUIRE_H3SPEC` is set, as CI sets it where h3spec is packaged.
-
 mod support;
 
 use serde_json::json;
@@ -11,25 +5,17 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Command, Stdio};
 use support::{Proxy, Reserved};
 
-/// Cases (by title, as h3spec prints them) that may fail, each with what the proxy does
-/// instead and why. A listed case that passes fails the test, so the list holds only what
-/// still differs.
 const EXCLUDED: &[(&str, &str)] = &[(
     "MUST send missing_extension TLS alert if only the draft quic_transport_parameters extension (0xffa5) is included [TLS 8.2]",
     "rustls reads the transport parameters from the draft codepoint when the RFC 9001 one \
          is absent, whatever the QUIC version; quinn validates them as usual",
 )];
 
-/// Cases h3spec cannot run against the proxy, and why. A listed case that runs fails the
-/// test.
 const PENDING: &[(&str, &str)] = &[(
     "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]",
     "the proxy's session tickets allow no early data, so no client can send 0-RTT",
 )];
 
-/// Cases h3spec's own client fails now and then against a correct server, each with why. One
-/// that fails runs again on its own, up to [`RERUNS`] times, and fails the test only if it
-/// fails every time.
 const UNRELIABLE: &[(&str, &str)] = &[(
     "MUST ignore a frame of unknown type, however long [HTTP/3 7.2.8]",
     "quinn updates the 1-RTT keys once it has sent a random 10 to 1000 packets, as RFC 9001 \
@@ -45,7 +31,6 @@ const UNRELIABLE: &[(&str, &str)] = &[(
 /// in six million runs.
 const RERUNS: usize = 2;
 
-/// h3spec waits this long for each expected error before it fails the case.
 const CASE_TIMEOUT_MS: &str = "3000";
 
 fn h3spec() -> Option<String> {
@@ -68,7 +53,6 @@ enum Outcome {
     Pending,
 }
 
-/// One case from h3spec's report.
 #[derive(Debug, PartialEq, Eq)]
 struct Case {
     title: String,
@@ -142,8 +126,6 @@ Failures:
     );
 }
 
-/// Runs h3spec against `localhost` on `port`, every case or those `args` select, and returns
-/// its report.
 fn run(h3spec: &str, port: u16, args: &[&str]) -> String {
     let output = Command::new(h3spec)
         .args(["localhost", &port.to_string()])
@@ -161,12 +143,10 @@ fn run(h3spec: &str, port: u16, args: &[&str]) -> String {
     log
 }
 
-/// Whether `list` names the case titled `title`.
 fn listed(list: &[(&str, &str)], title: &str) -> bool {
     list.iter().any(|(t, _)| *t == title)
 }
 
-/// The cases whose outcome differs from [`EXCLUDED`] and [`PENDING`].
 fn unexpected(cases: &[Case]) -> Vec<String> {
     let mut found: Vec<_> = cases
         .iter()
@@ -222,7 +202,6 @@ fn h3spec_passes() {
         return;
     };
     let (port, addrs) = reserve();
-    // h3spec sends `localhost` as the SNI; the proxy refuses a handshake without one.
     let sites = json!([{
         "name": "h3spec",
         "hosts": ["localhost"],

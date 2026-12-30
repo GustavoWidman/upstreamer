@@ -1,20 +1,3 @@
-//! In-process ACME through the real binary.
-//!
-//! Without a CA: what a site with `tls.acme` serves before any issuance (a self-signed
-//! certificate, the HTTP->HTTPS redirect, 404 for unknown tokens).
-//!
-//! Against pebble, the ACME test server, with its DNS server (pebble-challtestsrv) resolving
-//! every name to 127.0.0.1: HTTP-01 and TLS-ALPN-01 issuance, the issued chain served without
-//! a restart, a name whose validation fails beside them, the state directory kept across a
-//! restart, and renewal two thirds into a certificate's life. Pebble rejects a tenth of the
-//! nonces, so the client's `badNonce` retry runs too. These tests look for `pebble` and
-//! `pebble-challtestsrv` in `$PEBBLE` (a directory) or on `PATH`, and say they skipped when
-//! neither has them: `PEBBLE=$(nix build --print-out-paths nixpkgs#pebble)/bin cargo test
-//! --test e2e_acme`.
-//!
-//! Against a scripted CA that answers finalize with an order still processing: the client
-//! fetches the order again no sooner than the CA's `Retry-After`.
-
 mod support;
 
 use rustls::RootCertStore;
@@ -35,24 +18,18 @@ use std::time::{Duration, Instant, SystemTime};
 use support::clients::{h1_tls_get, served_chain};
 use support::{PATIENCE, Reserved};
 
-/// How long issuance may take: pebble validates at once, and a failed order is retried a minute later.
 const ISSUANCE: Duration = Duration::from_secs(90);
 
-/// A running `upstreamer run` with its own http and https addresses, stopped when dropped.
 struct Upstreamer {
     child: Child,
-    /// Kept open so the proxy's notifications have a receiver.
     _notify: UnixDatagram,
     http: SocketAddr,
     https: SocketAddr,
     ports: Option<(Reserved, Reserved)>,
-    /// The lines the proxy logged, which are also passed on to the test's stderr.
     logged: Arc<Mutex<Vec<String>>>,
 }
 
 impl Upstreamer {
-    /// `sites` on fresh loopback ports, with the state directory `state`; `trust` is the CA
-    /// bundle the ACME client verifies the CA's server with.
     fn start(
         sites: Value,
         state: &Path,
@@ -114,7 +91,6 @@ impl Upstreamer {
         }
     }
 
-    /// Stops the process and hands back its ports, for a restart on the same addresses.
     fn stop(mut self) -> (Reserved, Reserved) {
         self.terminate();
         self.ports.take().unwrap()
@@ -126,17 +102,14 @@ impl Upstreamer {
         let _ = self.child.wait();
     }
 
-    /// The leaf certificate served for `name`.
     fn leaf(&self, name: &str) -> CertificateDer<'static> {
         served_chain(self.https, name).remove(0)
     }
 
-    /// The lines the proxy logged so far.
     fn logged(&self) -> Vec<String> {
         self.logged.lock().unwrap().clone()
     }
 
-    /// Waits until the proxy logs a line that contains `text`.
     fn wait_log(&self, text: &str) {
         let deadline = Instant::now() + PATIENCE;
         while !self.logged.lock().unwrap().iter().any(|l| l.contains(text)) {
@@ -163,7 +136,6 @@ fn site(name: &str, hosts: &[&str], acme: Value) -> Value {
     })
 }
 
-/// A raw HTTP/1.1 request on the http address; the status line and the whole response.
 fn http_get(addr: SocketAddr, host: &str, path: &str) -> String {
     let mut sock = TcpStream::connect(addr).unwrap();
     sock.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -180,7 +152,6 @@ fn is_self_signed(leaf: &CertificateDer<'_>) -> bool {
     issuer == subject
 }
 
-/// The next DER element of `input`, taken off it: its tag, its contents, and the whole element.
 fn next<'a>(input: &mut &'a [u8]) -> (u8, &'a [u8], &'a [u8]) {
     let tag = input[0];
     let (len, header) = match input[1] {
@@ -199,7 +170,6 @@ fn next<'a>(input: &mut &'a [u8]) -> (u8, &'a [u8], &'a [u8]) {
     (tag, body, whole)
 }
 
-/// The issuer and subject Names of a DER certificate (RFC 5280 section 4.1).
 fn issuer_and_subject(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut input = der;
     let (_, mut cert, _) = next(&mut input);
@@ -215,7 +185,6 @@ fn issuer_and_subject(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (issuer.to_vec(), subject.to_vec())
 }
 
-/// A PEM block (RFC 7468).
 fn pem(label: &str, der: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut body = String::new();
@@ -251,7 +220,6 @@ fn roots(certs: &[CertificateDer<'static>]) -> RootCertStore {
 #[test]
 fn before_issuance_a_site_serves_a_self_signed_certificate_and_the_redirect() {
     let state = tempfile::tempdir().unwrap();
-    // A CA that never answers: issuance fails and is retried a minute later.
     let unreachable = support::closed_addr();
     let acme =
         json!({ "email": "ops@example.com", "directory": format!("https://{unreachable}/dir") });
@@ -339,8 +307,6 @@ fn acme_tls_1_is_negotiated_only_for_a_pending_validation() {
     assert_eq!((reply.status, reply.text()), (200, "site a".to_owned()));
 }
 
-/// The HTTPS identity of a CA under test: a fresh root, written to `root` for the proxy to
-/// trust, and a certificate it signs for `localhost` and 127.0.0.1.
 struct FrontEnd {
     root: PathBuf,
     issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
@@ -373,20 +339,15 @@ impl FrontEnd {
     }
 }
 
-/// pebble and pebble-challtestsrv, killed when dropped.
 struct Pebble {
     children: Vec<Child>,
-    /// The ACME directory URL.
     directory: String,
-    /// The root that signs pebble's own HTTPS certificate, which the proxy must trust.
     wfe_root: PathBuf,
-    /// The root that signs the certificates pebble issues.
     issuer_root: CertificateDer<'static>,
     dns_management: SocketAddr,
     _dir: tempfile::TempDir,
 }
 
-/// The directory holding `pebble` and `pebble-challtestsrv`, if any.
 fn pebble_bin() -> Option<PathBuf> {
     let dirs = std::env::var_os("PEBBLE")
         .into_iter()
@@ -405,8 +366,6 @@ fn free_ports<const N: usize>() -> [SocketAddr; N] {
     std::array::from_fn(|i| listeners[i].local_addr().unwrap())
 }
 
-/// A GET over TLS from `client`; `None` when nothing holding a certificate it trusts answers at
-/// `addr`.
 fn https_get(client: &Arc<rustls::ClientConfig>, addr: SocketAddr, path: &str) -> Option<String> {
     let mut sock = TcpStream::connect(addr).ok()?;
     sock.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -426,13 +385,9 @@ fn https_get(client: &Arc<rustls::ClientConfig>, addr: SocketAddr, path: &str) -
     Some(body.to_owned())
 }
 
-/// How many times a test starts pebble and its DNS server on fresh ports before it gives up.
 const STARTS: usize = 5;
 
 impl Pebble {
-    /// Validates on the proxy's `http` and `https` ports and issues certificates valid for
-    /// `validity` seconds. `None` when pebble is not installed.
-    ///
     /// Both programs bind ports chosen a moment before they start, and another program, or a
     /// [`Reserved`] port of a test alongside, can take one in between: pebble then exits, and
     /// pebble-challtestsrv goes on without that listener. Both say "address already in use",
@@ -452,8 +407,6 @@ impl Pebble {
         panic!("a port pebble was given was taken at each of {STARTS} starts:\n{output}");
     }
 
-    /// Starts both programs and waits until all four of their listeners accept connections,
-    /// pebble's with its own certificate; `Err` with what they printed when one could not bind.
     fn launch(
         bin: &Path,
         http: SocketAddr,
@@ -560,7 +513,6 @@ impl Pebble {
         }
     }
 
-    /// Makes the DNS server answer `name` with an address nothing listens on.
     fn misdirect(&self, name: &str) {
         let body = json!({ "host": format!("{name}."), "addresses": ["127.0.0.2"] }).to_string();
         let mut sock = TcpStream::connect(self.dns_management).unwrap();
@@ -578,7 +530,6 @@ impl Pebble {
         json!({ "email": "ops@example.com", "directory": self.directory, "challenge": challenge })
     }
 
-    /// Whether `leaf` (served for `name`) chains to the root pebble issues under.
     fn issued(&self, name: &str, chain: &[CertificateDer<'static>]) -> bool {
         let verifier = WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots(std::slice::from_ref(&self.issuer_root))),
@@ -597,7 +548,6 @@ impl Pebble {
             .is_ok()
     }
 
-    /// Waits until `proxy` serves `name` a chain pebble issued, other than `not`.
     fn wait_issued(
         &self,
         proxy: &Upstreamer,
@@ -718,27 +668,15 @@ fn a_certificate_is_renewed_two_thirds_into_its_life() {
     assert_ne!(first, second);
 }
 
-/// How the scripted CA departs from issuing at once for an account already authorized.
 #[derive(Default)]
 struct Script {
-    /// The authorization starts pending with an http-01 challenge, which the CA validates
-    /// [`VALIDATION_DELAY`] after the client answers it, by fetching the token from this
-    /// address (the proxy's http listener) and comparing the body with the key authorization.
     validate_http01: Option<SocketAddr>,
-    /// The same with a tls-alpn-01 challenge, validated by a handshake with this address (the
-    /// proxy's https listener).
     validate_tls_alpn01: Option<SocketAddr>,
-    /// How long an order stays processing after finalize.
     issuing: Duration,
-    /// The Retry-After of a processing order; by default the seconds of `issuing`.
     retry_after: Option<String>,
-    /// How long an issued certificate is valid from the moment it is issued; by default a year.
     validity: Option<Duration>,
-    /// Appended to the chain the CA serves.
     chain_extra: String,
-    /// Answers to newOrder before the CA accepts one, in order.
     order_refusals: Vec<Refusal>,
-    /// The Replay-Nonce of the newAccount response, in place of a fresh one.
     account_nonce: Option<&'static str>,
 }
 
@@ -752,7 +690,6 @@ impl Script {
     }
 }
 
-/// How the scripted CA validates the authorization, and at which address.
 #[derive(Clone, Copy)]
 enum Validation {
     Http01(SocketAddr),
@@ -760,8 +697,6 @@ enum Validation {
 }
 
 impl Validation {
-    /// Validates `name` for the key authorization `expected`: whether it holds, and what the
-    /// CA saw.
     fn run(self, name: &str, expected: &str) -> (bool, String) {
         match self {
             Validation::Http01(addr) => {
@@ -815,7 +750,6 @@ impl Validation {
                         _ => {}
                     }
                 }
-                // The proxy closes at once: two seconds is long enough to tell.
                 sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut byte = [0u8; 1];
                 let closed = match rustls::Stream::new(&mut tls, &mut sock).read(&mut byte) {
@@ -879,8 +813,6 @@ impl ServerCertVerifier for NoCheck {
     }
 }
 
-/// The extensions of a DER certificate (RFC 5280 section 4.1): the OID, whether critical, and
-/// the extnValue's contents of each.
 fn extensions(der: &[u8]) -> Vec<(Vec<u8>, bool, Vec<u8>)> {
     let mut input = der;
     let (_, mut cert, _) = next(&mut input);
@@ -906,7 +838,6 @@ fn extensions(der: &[u8]) -> Vec<(Vec<u8>, bool, Vec<u8>)> {
     found
 }
 
-/// An error answer: status line, extra fields, the problem type, and the Replay-Nonce.
 struct Refusal {
     status: &'static str,
     fields: String,
@@ -914,43 +845,28 @@ struct Refusal {
     nonce: Option<&'static str>,
 }
 
-/// How long after the client answers the challenge the CA fetches the token.
 const VALIDATION_DELAY: Duration = Duration::from_secs(2);
-/// The token of the scripted CA's http-01 challenge.
 const TOKEN: &str = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0";
 
-/// A scripted ACME CA for one name, over HTTPS on `localhost`: an account, orders numbered
-/// from 1, one authorization for the name, finalize, and the chain of the certificate it signs
-/// for the request's key, each as [`Script`] says.
 struct ScriptedCa {
     name: &'static str,
-    /// The `challenge` of the sites that get certificates from it.
     challenge: &'static str,
     directory: String,
-    /// The root of its HTTPS certificate, which the proxy must trust.
     root: PathBuf,
-    /// The root of the certificates it issues.
     issuer: CertificateDer<'static>,
     log: Arc<Mutex<CaLog>>,
     _dir: tempfile::TempDir,
 }
 
-/// What the scripted CA saw and did.
 #[derive(Default)]
 struct CaLog {
     requests: Vec<Seen>,
-    /// The Replay-Nonce of every answer, in order.
     nonces: Vec<String>,
     orders: Vec<OrderLog>,
-    /// The account's public JWK, from the newAccount request.
     jwk: Option<Value>,
     authorization: Authz,
-    /// When the client answered the challenge.
     answered: Option<Instant>,
-    /// When the CA asked for the answer (the token, or the validation handshake), and what it
-    /// saw.
     validations: Vec<(Instant, String)>,
-    /// Chains served.
     downloads: usize,
 }
 
@@ -963,8 +879,6 @@ enum Authz {
     Invalid,
 }
 
-/// One request as the CA read it: when, the request line's method and path, the head, and
-/// the protected header and payload of its JWS (POST only).
 struct Seen {
     at: Instant,
     method: String,
@@ -977,14 +891,11 @@ struct Seen {
 #[derive(Default)]
 struct OrderLog {
     finalized: Option<Instant>,
-    /// Every fetch of the order after finalize.
     fetched: Vec<Instant>,
     issued: Option<CertificateDer<'static>>,
-    /// The public key of the finalize request's CSR.
     key: Vec<u8>,
 }
 
-/// The scripted CA's answers, shared by its connections.
 struct Ca {
     base: String,
     name: &'static str,
@@ -994,7 +905,6 @@ struct Ca {
     log: Arc<Mutex<CaLog>>,
 }
 
-/// An answer: status line, extra fields, body, and the Replay-Nonce when not a fresh one.
 struct Reply {
     status: &'static str,
     fields: String,
@@ -1079,12 +989,10 @@ impl ScriptedCa {
         })
     }
 
-    /// The certificate of order `n` (from 1), once the CA has issued it.
     fn issued(&self, n: usize) -> Option<CertificateDer<'static>> {
         self.log().orders.get(n - 1)?.issued.clone()
     }
 
-    /// Waits until `proxy` serves the certificate of order `n`.
     fn wait_served(&self, proxy: &Upstreamer, n: usize) {
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -1102,7 +1010,6 @@ impl ScriptedCa {
         }
     }
 
-    /// The directory the proxy keeps this CA's account and certificates in, under `state`.
     fn state(&self, state: &Path) -> PathBuf {
         let port = self
             .directory
@@ -1115,7 +1022,6 @@ impl ScriptedCa {
 }
 
 impl Ca {
-    /// Answers the one request of a connection (the proxy closes each after one) and closes it.
     fn serve(&self, sock: TcpStream, tls: Arc<rustls::ServerConfig>) {
         sock.set_read_timeout(Some(PATIENCE)).unwrap();
         let conn = rustls::ServerConnection::new(tls).unwrap();
@@ -1341,8 +1247,6 @@ impl Ca {
         }
     }
 
-    /// A certificate for the name and the key of `csr`, a PKCS #10 request (RFC 2986) for a
-    /// P-256 key, which is what the proxy sends; and that key's point.
     fn issue(&self, csr: &[u8]) -> (CertificateDer<'static>, Vec<u8>) {
         let mut input = csr;
         let (_, mut request, _) = next(&mut input);
@@ -1364,9 +1268,6 @@ impl Ca {
     }
 }
 
-/// The key authorization of [`TOKEN`] for the account whose public key is `jwk` (RFC 8555
-/// section 8.1): the token, a dot, and the base64url SHA-256 of the key's canonical JWK (RFC
-/// 7638).
 fn key_authorization(jwk: &Value) -> String {
     let canonical = format!(
         r#"{{"crv":"{}","kty":"{}","x":"{}","y":"{}"}}"#,
@@ -1379,7 +1280,6 @@ fn key_authorization(jwk: &Value) -> String {
     format!("{TOKEN}.{}", base64url_encode(digest.as_ref()))
 }
 
-/// A P-256 public key: the point of its SubjectPublicKeyInfo.
 struct P256(Vec<u8>);
 
 impl rcgen::PublicKeyData for P256 {
@@ -1391,13 +1291,11 @@ impl rcgen::PublicKeyData for P256 {
     }
 }
 
-/// The CSR of a finalize request's payload: its `csr` (RFC 8555 section 7.4).
 fn csr_of(payload: &[u8]) -> Vec<u8> {
     let payload: Value = serde_json::from_slice(payload).unwrap();
     base64url(payload["csr"].as_str().unwrap())
 }
 
-/// Decodes unpadded base64url (RFC 4648 section 5).
 fn base64url(text: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     let (mut bits, mut held) = (0u32, 0);
@@ -1420,7 +1318,6 @@ fn base64url(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Unpadded base64url (RFC 4648 section 5).
 fn base64url_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -1436,7 +1333,6 @@ fn base64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// The proxy with one site for `a.test` that gets its certificate from `ca`.
 fn proxy_of(ca: &ScriptedCa, state: &Path, ports: Option<(Reserved, Reserved)>) -> Upstreamer {
     Upstreamer::start(
         json!([site("a", &["a.test"], ca.acme())]),
@@ -1759,7 +1655,6 @@ fn a_retry_after_given_as_a_date_is_followed() {
     assert!((7000..=7200).contains(&wait), "{line}");
 }
 
-/// An IMF-fixdate (RFC 9110 §5.6.7).
 fn http_date(at: SystemTime) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
@@ -1916,9 +1811,6 @@ fn the_downloaded_chain_is_served_whole_and_the_keys_kept_private() {
     }
 }
 
-/// A renewal whose chain cannot be written leaves the pair on disk as it was, so the restarted
-/// proxy serves the certificate the site had rather than a self-signed one: the new key is not
-/// put in place before its chain can be.
 #[test]
 fn a_renewal_that_cannot_write_its_chain_leaves_the_pair_on_disk_whole() {
     let ca = ScriptedCa::start(
@@ -1933,7 +1825,6 @@ fn a_renewal_that_cannot_write_its_chain_leaves_the_pair_on_disk_whole() {
     ca.wait_served(&proxy, 1);
     let first = ca.issued(1).unwrap();
     let pair = ca.state(state.path()).join("certificates/a.test");
-    // The chain's temporary file cannot be made where a directory stands.
     std::fs::create_dir(pair.join(".fullchain.pem.new")).unwrap();
     let deadline = Instant::now() + PATIENCE;
     while ca.log().downloads < 2 {

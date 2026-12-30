@@ -1,17 +1,3 @@
-//! Fixture origins: one blocking server per upstream address of a fleet host, recording every
-//! request it reads. What an origin answers depends only on the request, so both proxies meet
-//! the same behaviour:
-//!
-//! - an `Upgrade` request: 101, then every byte read is echoed back;
-//! - a path ending in `/live`: an event stream that sends one event, waits for the test to see
-//!   it arrive (or 5s), then a second one;
-//! - a path containing `/slow`: the answer comes after [`SLOW`];
-//! - a path containing `/status/<code>`: that status;
-//! - a path containing `/origin-headers`: fields a site also sets or removes;
-//! - a path containing `/large`: a 4 KiB compressible body;
-//! - otherwise 200 with `<origin>: <request line>` as the body, and `ETag: "o1"`, which an
-//!   `If-None-Match: "o1"` turns into a 304.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,25 +5,18 @@ use std::time::Duration;
 
 use super::support;
 
-/// The ETag of every answer of an origin.
 pub const ETAG: &str = "\"o1\"";
 
-/// Longer than the shortest response header timeout of the fleet (15s), shorter than the next
-/// (60s).
 pub const SLOW: Duration = Duration::from_secs(16);
 
-/// A request as an origin read it. Header names are lowercase.
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub origin: String,
     pub line: String,
     pub headers: Vec<(String, String)>,
-    /// The body's data, chunk syntax removed.
     pub body: Vec<u8>,
 }
 
-/// What every origin of one proxy shares: the requests they read, and the event stream's
-/// release.
 #[derive(Default)]
 pub struct Shared {
     seen: Mutex<Vec<Seen>>,
@@ -46,7 +25,6 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// Takes the requests read since the last call.
     pub fn take(&self) -> Vec<Seen> {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
@@ -69,7 +47,6 @@ impl Shared {
     }
 }
 
-/// Starts an origin named `name`; it speaks TLS (with a self-signed certificate) when `tls`.
 pub fn start(name: &str, tls: bool, shared: Arc<Shared>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

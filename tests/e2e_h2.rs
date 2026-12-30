@@ -1,7 +1,3 @@
-//! HTTP/2 through the real binary over TLS: an `h2` crate client on a rustls connection that
-//! offers ALPN h2, against sites served on an HTTPS listener (self-signed certificates, since
-//! the configured pairs do not exist).
-
 mod support;
 
 use bytes::Bytes;
@@ -19,8 +15,6 @@ use std::time::{Duration, Instant};
 use support::{Client, Origin, PATIENCE, Proxy, Reserved, dechunk, ok, payload, sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// The proxy with `sites` behind an HTTPS listener (and the cleartext one the harness always
-/// has). `http3` is off so only TCP is served.
 struct Tls {
     proxy: Proxy,
     addr: SocketAddr,
@@ -46,8 +40,6 @@ impl Tls {
     }
 }
 
-/// The proxy with `sites` behind an HTTPS listener on `addr`, which another proxy may share
-/// (the listeners set SO_REUSEPORT).
 fn https_proxy(mut sites: Value, mut top: Value, addr: SocketAddr) -> Proxy {
     for site in sites.as_array_mut().unwrap() {
         site["tls"] = json!({
@@ -72,7 +64,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// An h2 client connection; its connection task runs on the test's runtime.
 struct H2 {
     send: h2::client::SendRequest<Bytes>,
     host: String,
@@ -98,7 +89,6 @@ impl H2 {
             .uri(format!("https://{}{path}", self.host))
     }
 
-    /// Sends `req` with `body` (none when empty) and reads the whole response.
     async fn fetch(&mut self, req: http::Request<()>, body: &[u8]) -> Fetched {
         let exchange = async {
             let (response, stream) = self.start(req, body).await;
@@ -110,7 +100,6 @@ impl H2 {
             .expect("the exchange finishes in time")
     }
 
-    /// Sends `req` and its `body`; the request's stream stays open for a reset.
     async fn start(
         &mut self,
         req: http::Request<()>,
@@ -129,7 +118,6 @@ impl H2 {
     }
 }
 
-/// Sends `data` and ends the stream, waiting for window capacity as the server grants it.
 async fn send_all(stream: &mut h2::SendStream<Bytes>, mut data: Bytes) {
     stream.reserve_capacity(data.len());
     while !data.is_empty() {
@@ -146,7 +134,6 @@ struct Fetched {
     status: u16,
     headers: http::HeaderMap,
     body: Vec<u8>,
-    /// DATA payload sizes in arrival order.
     frames: Vec<usize>,
 }
 
@@ -174,8 +161,6 @@ async fn read_response(response: http::Response<h2::RecvStream>) -> Fetched {
     }
 }
 
-/// One HTTP/1.1 request over TLS with ALPN http/1.1, read to the close: (status, fields,
-/// body without chunk syntax).
 fn h1_over_tls(
     addr: SocketAddr,
     host: &str,
@@ -299,8 +284,6 @@ fn a_proxied_response_without_a_date_is_forwarded_with_one() {
     assert_eq!(dated.header("date"), Some("Sun, 06 Nov 1994 08:49:37 GMT"));
 }
 
-/// An origin that answers `POST /sha` with the SHA-256 of the body it got, `GET /big` with
-/// 1 MiB of payload, and anything else with its request line.
 fn hashing_origin() -> Origin {
     Origin::answering(|request| {
         let body = if request.header("transfer-encoding").is_some() {
@@ -321,7 +304,6 @@ fn hashing_origin() -> Origin {
                 ok(&format!("{} {framing}", sha256(&body)))
             }
             "GET /big HTTP/1.1" => {
-                // A request that ended with its HEADERS has no body upstream either.
                 let framed = ["content-length", "transfer-encoding"];
                 if framed.iter().any(|name| request.header(name).is_some()) {
                     return ok("a GET with framing fields");
@@ -364,8 +346,6 @@ fn one_mebibyte_bodies_cross_both_ways_under_flow_control() {
         );
     }
 
-    // 1 MiB fits the 1 MiB stream window; 3 MiB gets through only if the proxy hands the
-    // bytes it forwarded back to the client's window.
     let large = payload(3 << 20);
     for (i, body) in [&file, &file, &large, &large].into_iter().enumerate() {
         let declared = i % 2 == 0;
@@ -388,7 +368,6 @@ fn one_mebibyte_bodies_cross_both_ways_under_flow_control() {
     }
 }
 
-/// A gate the test opens for threads that wait on it.
 #[derive(Clone, Default)]
 struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -419,7 +398,6 @@ fn a_hundred_streams_run_at_once_on_one_connection() {
                 if arrived.fetch_add(1, Ordering::SeqCst) + 1 == STREAMS {
                     all_in.open();
                 }
-                // Nothing is answered before every stream reached the origin.
                 all_in.wait();
                 let n: usize = request.line().split(' ').nth(1).unwrap()[1..]
                     .parse()
@@ -482,7 +460,6 @@ fn connect_is_not_implemented() {
     assert_eq!(origin.connections(), 0);
 }
 
-/// Whether the peer closed `conn`: end of stream or a reset, not a read timeout.
 fn peer_closed(conn: &Client) -> bool {
     let mut byte = [0u8; 1];
     match conn.stream().read(&mut byte) {
@@ -525,7 +502,6 @@ fn rst_stream_cancels_the_upstream_request() {
             .await
             .unwrap();
 
-        // The connection carries on.
         let req = h2.request("GET", "/fast").body(()).unwrap();
         let fast = h2.fetch(req, b"").await;
         assert_eq!((fast.status, &fast.body[..]), (200, &b"fast"[..]));
@@ -550,7 +526,6 @@ fn an_event_stream_flows_event_by_event_and_a_reset_closes_its_origin() {
             next.wait();
             conn.send(b"b\r\ndata: two\n\n\r\n").unwrap();
             if request.line().starts_with("GET /cut ") {
-                // The client resets after the second event: the proxy closes this side.
                 if peer_closed(&conn) {
                     origin_closed.open();
                 }
@@ -642,7 +617,6 @@ fn sigterm_sends_goaway_and_lets_open_streams_finish() {
             .unwrap();
         tls.proxy.signal(libc::SIGTERM);
 
-        // New streams are refused once the GOAWAY arrives.
         let deadline = Instant::now() + PATIENCE;
         let refusal = loop {
             assert!(Instant::now() < deadline, "no GOAWAY arrived");
@@ -679,8 +653,6 @@ fn sigterm_sends_goaway_and_lets_open_streams_finish() {
     );
 }
 
-/// A Python interpreter that has httpx and h2: `UPSTREAMER_PYTHON`, or `python3`. Without
-/// one the test that needs it skips, unless `UPSTREAMER_REQUIRE_PYTHON_H2` is set.
 fn python_h2() -> Option<String> {
     let python = std::env::var("UPSTREAMER_PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let found = Command::new(&python)
@@ -754,7 +726,6 @@ fn a_python_h2_client_loses_no_request_across_a_drain() {
     );
     old.signal(libc::SIGTERM);
     assert_eq!(old.notification(), "STOPPING=1");
-    // The cores start to drain just after the notification.
     std::thread::sleep(Duration::from_millis(200));
     release.open();
     writeln!(stdin).unwrap();
@@ -807,7 +778,6 @@ fn an_idle_connection_closes_and_an_open_stream_keeps_it() {
     );
 }
 
-/// The frames the proxy sends on `io` until it closes the connection, as (type, payload).
 fn frames_to_the_end(io: &mut TlsStream<TcpStream>) -> Vec<(u8, Vec<u8>)> {
     let mut bytes = Vec::new();
     // A close without close_notify is an error, after which `bytes` holds what came before.
@@ -825,7 +795,6 @@ fn frames_to_the_end(io: &mut TlsStream<TcpStream>) -> Vec<(u8, Vec<u8>)> {
     frames
 }
 
-/// The error code of the last GOAWAY in `frames`, if there is one.
 fn goaway_code(frames: &[(u8, Vec<u8>)]) -> Option<u32> {
     frames
         .iter()
@@ -867,9 +836,6 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-/// Replays the HTTPS cases of a routing table over HTTP/1.1 and over HTTP/2 against one
-/// proxy, and returns the cases whose answers differ: status, body, and every response field
-/// except Date and the HTTP/1.1 connection fields.
 fn h1_and_h2_differences(table: &str) -> (usize, Vec<String>) {
     let routing = fixtures().join("routing");
     let table: Value =
@@ -940,8 +906,6 @@ fn h1_and_h2_differences(table: &str) -> (usize, Vec<String>) {
             request.push_str("Content-Length: 0\r\n");
         }
         request.push_str("\r\n");
-        // A name without a certificate gets no handshake: such a case asks for its host
-        // under a name the proxy has, which the pipeline answers 421 or routes by Host.
         let bare = host.split(':').next().unwrap().to_ascii_lowercase();
         let sni = if names.contains(&bare) {
             bare
@@ -1010,8 +974,6 @@ fn portfolio_answers_the_same_over_h2_as_over_h1() {
     assert!(differences.is_empty(), "{differences:#?}");
 }
 
-/// A rustls client connection over a TCP socket: blocking for HTTP/1.1, and through tokio's
-/// traits for the `h2` client. Certificates are not verified (the proxy's are self-signed).
 struct TlsStream<S> {
     sock: S,
     tls: rustls::ClientConnection,
@@ -1058,7 +1020,6 @@ impl Write for TlsStream<TcpStream> {
 }
 
 impl TlsStream<tokio::net::TcpStream> {
-    /// Handshakes blocking, then hands the socket to tokio.
     fn connect(addr: SocketAddr, host: &str, alpn: &[&[u8]]) -> TlsStream<tokio::net::TcpStream> {
         let TlsStream { sock, tls } = TlsStream::connect_blocking(addr, host, alpn);
         sock.set_nonblocking(true).unwrap();
@@ -1068,7 +1029,6 @@ impl TlsStream<tokio::net::TcpStream> {
         }
     }
 
-    /// Writes out every record rustls has ready.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tls.wants_write() {
             let mut io = Polled {
@@ -1085,7 +1045,6 @@ impl TlsStream<tokio::net::TcpStream> {
     }
 }
 
-/// A tokio socket as `Read + Write` for rustls, inside a poll: not ready is `WouldBlock`.
 struct Polled<'a, 'b> {
     sock: &'a mut tokio::net::TcpStream,
     cx: &'a mut Context<'b>,

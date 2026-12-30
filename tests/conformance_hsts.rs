@@ -1,6 +1,3 @@
-//! HTTP Strict Transport Security (RFC 6797) through the binary over a socket: the evidence for
-//! `docs/conformance/hsts.md`. Each test names the sections it holds the server to.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -13,8 +10,6 @@ const HOST: &str = "hsts.test";
 const STS: &str = "strict-transport-security";
 const YEAR: &str = "max-age=31536000";
 
-/// An origin that answers `/sts` with a Strict-Transport-Security of its own, and anything
-/// else with a plain 200.
 fn origin() -> Origin {
     Origin::answering(|request| {
         if request.head.starts_with("GET /sts ") {
@@ -27,9 +22,6 @@ fn origin() -> Origin {
     })
 }
 
-/// The routes every site here serves: `/ok` answers 200 itself, `/step` and `/unset` set and
-/// remove the field with a `headers` step, `/proxied` and `/sts` go to `origin`, and anything
-/// else is 404.
 fn routes(origin: &Origin) -> Value {
     json!([
         { "when": { "path": "/step" }, "headers": { "Strict-Transport-Security": "max-age=5" } },
@@ -39,8 +31,6 @@ fn routes(origin: &Origin) -> Value {
     ])
 }
 
-/// A TLS site for [`HOST`] on the default addresses, whose plain HTTP is redirected: plain
-/// HTTP on `http`, HTTPS and HTTP/3 on `https`.
 struct Redirected {
     http: Reserved,
     https: Reserved,
@@ -76,7 +66,6 @@ impl Redirected {
     }
 }
 
-/// Every value of the field lines named `name` (any case) in an HTTP/1.1 `head`.
 fn values(head: &str, name: &str) -> Vec<String> {
     head.lines()
         .skip(1)
@@ -86,7 +75,6 @@ fn values(head: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The status line and fields of a `GET path` over HTTP/1.1 on TLS.
 fn h1_tls_head(addr: SocketAddr, path: &str) -> String {
     let mut io = TlsStream::connect_blocking(addr, HOST, &[b"http/1.1"]);
     let request = format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
@@ -116,8 +104,6 @@ fn fetched(response: &Fetched) -> (u16, Vec<String>) {
     (response.status, values)
 }
 
-/// For each path, its status and Strict-Transport-Security values over HTTP/1.1 on TLS, over
-/// HTTP/2 and over HTTP/3.
 async fn over_each_protocol(addr: SocketAddr, paths: &[&str]) -> Vec<[(u16, Vec<String>); 3]> {
     let mut h2 = H2::connect(addr, HOST).await.unwrap();
     let mut h3 = H3::connect(addr, HOST).await.unwrap();
@@ -163,8 +149,6 @@ fn the_plain_http_redirect_carries_no_hsts() {
     assert_eq!(values(&response.head, STS), Vec::<String>::new());
 }
 
-/// A field from the origin is passed on as it came, alone; a `headers` step sets or removes
-/// the field after both, over HTTP/1.1, HTTP/2 and HTTP/3 alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_origins_hsts_is_kept_and_a_headers_step_has_the_last_word() {
     let site = Redirected::start(json!({}));
@@ -178,7 +162,6 @@ async fn an_origins_hsts_is_kept_and_a_headers_step_has_the_last_word() {
     }
 }
 
-/// The site's policy, as written, replaces the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_site_policy_is_sent_as_written() {
     let policy = json!({ "maxAge": 63072000, "includeSubDomains": true, "preload": true });

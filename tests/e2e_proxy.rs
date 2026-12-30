@@ -1,6 +1,3 @@
-//! The reverse proxy through the real binary: one upstreamer process per test, origins that
-//! are threads in the test, and clients that read the bytes on the wire.
-
 mod support;
 
 use serde_json::json;
@@ -12,7 +9,6 @@ use support::{
     Client, Origin, PATIENCE, Proxy, closed_addr, eventually, ok, payload, sha256, site,
 };
 
-/// A proxy with one site that forwards everything to `origin`.
 fn proxy_to(origin: &Origin) -> Proxy {
     Proxy::start(site(json!([{ "proxy": origin.url() }])))
 }
@@ -32,7 +28,6 @@ fn a_thousand_requests_reuse_one_upstream_connection() {
     assert_eq!(origin.connections(), 1, "one upstream connection");
 }
 
-/// Sends a request over each client before any is answered, then reads the answers.
 fn burst(clients: &mut [Client]) {
     for client in &mut *clients {
         client.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
@@ -84,7 +79,6 @@ fn idle_origin_connections_give_their_descriptors_to_clients() {
     let open = std::fs::read_dir(format!("/proc/{}/fd", proxy.pid()))
         .unwrap()
         .count() as u64;
-    // Room for the burst's clients and origin connections, and for half as many clients more.
     let limit = open + 2 * BURST as u64 + BURST as u64 / 2;
     let limit = libc::rlimit {
         rlim_cur: limit,
@@ -284,7 +278,6 @@ fn a_chunked_request_passes_through_byte_identical() {
     client
         .send(b"POST /up HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n")
         .unwrap();
-    // In pieces, so the proxy forwards the body across several reads.
     for piece in BODY.chunks(7) {
         client.send(piece).unwrap();
         std::thread::sleep(Duration::from_millis(5));
@@ -338,8 +331,6 @@ fn a_request_body_with_broken_chunk_framing_gets_400() {
     }
 }
 
-/// An origin that sends an event stream: the head at once, then one event each time the
-/// test asks for it.
 fn event_origin(framing: &'static str) -> (Origin, mpsc::Sender<&'static str>) {
     let (next, events) = mpsc::channel::<&'static str>();
     let events = Mutex::new(events);
@@ -363,7 +354,6 @@ fn event_origin(framing: &'static str) -> (Origin, mpsc::Sender<&'static str>) {
     (origin, next)
 }
 
-/// Reads one chunk of a chunked body.
 fn read_chunk(client: &mut Client) -> String {
     let size = client.head_line();
     let size = usize::from_str_radix(size.trim(), 16).unwrap();
@@ -373,7 +363,6 @@ fn read_chunk(client: &mut Client) -> String {
 
 #[test]
 fn server_sent_events_arrive_one_by_one() {
-    // A chunked stream passes through; a close-delimited one is chunked by the proxy.
     for framing in ["Transfer-Encoding: chunked\r\n", ""] {
         let (origin, next) = event_origin(framing);
         let proxy = proxy_to(&origin);
@@ -389,7 +378,6 @@ fn server_sent_events_arrive_one_by_one() {
         );
         assert_eq!(support::header(&head, "transfer-encoding"), Some("chunked"));
         for event in ["data: one\n\n", "data: two\n\n", "data: three\n\n"] {
-            // The origin holds the next event until this one was read here.
             next.send(event).unwrap();
             assert_eq!(read_chunk(&mut client), event);
         }
@@ -495,7 +483,6 @@ fn an_upgrade_to_another_protocol_tunnels_bytes_both_ways() {
             let mut conn = Client::over(stream);
             let request = conn.request().unwrap();
             assert_eq!(request.header("upgrade"), Some("DERP"));
-            // The first frame follows the 101 in the same write.
             let mut hello =
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n"
                     .to_vec();
@@ -559,7 +546,6 @@ fn a_post_that_asks_to_upgrade_tunnels_bytes_both_ways() {
     let head = "POST /ts2021 HTTP/1.1\r\nHost: test\r\nConnection: upgrade\r\nUpgrade: tailscale-control-protocol\r\n";
     for (framing, body) in [("", ""), ("Content-Length: 5\r\n", "hello")] {
         let mut client = proxy.client();
-        // The first tunnel bytes follow the request in the same write.
         client
             .send(format!("{head}{framing}\r\n{body}ping").as_bytes())
             .unwrap();
@@ -579,8 +565,6 @@ fn a_post_that_asks_to_upgrade_tunnels_bytes_both_ways() {
     }
 }
 
-/// An origin for transfers: `POST` answers the SHA-256 of the body it read, `GET` answers
-/// `blob`.
 fn transfer_origin(blob: Arc<Vec<u8>>) -> Origin {
     Origin::answering(move |request| {
         if request.line().starts_with("GET ") {
@@ -648,8 +632,6 @@ fn a_tls_upload_leaves_the_next_request_intact() {
     )
     .into_bytes();
     upload.extend_from_slice(&blob);
-    // Pipeline the next head in the upload's last record. Hold back its body
-    // until the first response is read so the two replies cannot coalesce.
     upload.extend_from_slice(
         b"POST /next HTTP/1.1\r\nHost: test.example\r\nContent-Length: 3\r\n\r\n",
     );
@@ -711,7 +693,6 @@ fn a_slow_request_head_is_cut_at_the_header_timeout() {
     let mut client = proxy.client();
     let started = Instant::now();
     client.send(b"GET / HTTP/1.1\r\nHost: test\r\n").unwrap();
-    // One more byte now and then would keep a per-read timeout alive forever.
     let stream = client.stream().try_clone().unwrap();
     std::thread::spawn(move || {
         let mut stream = stream;
@@ -733,15 +714,6 @@ fn a_slow_request_head_is_cut_at_the_header_timeout() {
     assert!(client.closed());
 }
 
-/// Requests less than the keep-alive timeout apart keep a connection past two timeouts, and
-/// once none arrives for the timeout the proxy closes it. The proxy restarts the timeout when
-/// it has answered a request, so it never sees a connection idle for longer than from before
-/// one request is sent to after the next one is: a close within that span is early.
-///
-/// The test thread cannot promise the spacing: its sleep can overrun (on macOS a
-/// low-priority thread's sleeps overrun by up to 200 ms) or it can wait to be scheduled. When
-/// that leaves the timeout between two requests, the proxy rightly closes the connection, the
-/// late request gets no response, and the test starts over on a new connection.
 #[test]
 fn an_idle_connection_is_closed_at_the_keep_alive_timeout() {
     let keep_alive = Duration::from_millis(600);
@@ -774,11 +746,6 @@ fn an_idle_connection_is_closed_at_the_keep_alive_timeout() {
     );
 }
 
-/// Opens a connection and sends a request on it every `every` until it has answered one sent
-/// `lasting` or more after the connection opened. Returns the connection and when its last
-/// request began to be sent; or, when the proxy closed the connection instead of answering,
-/// the time from before the previous request was sent (or the connection opened) to after the
-/// unanswered one was.
 fn requests_apart(
     proxy: &Proxy,
     every: Duration,
@@ -844,7 +811,6 @@ fn a_client_that_leaves_mid_download_closes_the_upstream_connection() {
         conn.request().unwrap();
         conn.send(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
             .unwrap();
-        // Nothing more is sent: only the close of this connection ends the read.
         closed_tx.lock().unwrap().send(conn.closed()).unwrap();
     });
     let proxy = proxy_to(&origin);
@@ -870,7 +836,6 @@ fn a_client_that_leaves_while_the_origin_is_silent_closes_the_upstream_connectio
     let origin = Origin::start(move |stream, _| {
         let mut conn = Client::over(stream);
         conn.request().unwrap();
-        // No answer, ever: only the close of this connection ends the read.
         closed_tx.lock().unwrap().send(conn.closed()).unwrap();
     });
     let proxy = proxy_to(&origin);
@@ -945,7 +910,6 @@ fn a_reload_keeps_the_pooled_connections_of_origins_that_stay() {
     let sites = |other: Option<&Origin>| {
         let mut routes = vec![json!({ "when": { "path": "/stays" }, "proxy": stays.url() })];
         if let Some(other) = other {
-            // Listed first, so the origin that stays changes its place in the plan.
             routes.insert(
                 0,
                 json!({ "when": { "path": "/goes" }, "proxy": other.url() }),
@@ -973,9 +937,6 @@ fn a_reload_keeps_the_pooled_connections_of_origins_that_stay() {
     );
 }
 
-/// An origin whose first connection answers one request, then reads the next one and closes
-/// without answering: what a pooled connection looks like when the origin gave up on it just
-/// as the request was sent. Later connections answer everything.
 fn origin_with_a_stale_first_connection() -> (Origin, Arc<AtomicUsize>) {
     let unanswered = Arc::new(AtomicUsize::new(0));
     let origin = Origin::start({
@@ -1046,7 +1007,6 @@ fn a_request_that_dies_on_a_reused_connection_is_not_retried_for_post() {
 
 #[test]
 fn a_connection_the_origin_closed_while_idle_is_not_used() {
-    // No `Connection: close`: the origin just closes after each response.
     let origin = Origin::start(|stream, index| {
         let mut conn = Client::over(stream);
         if conn.request().is_some() {
@@ -1070,9 +1030,6 @@ fn a_connection_the_origin_closed_while_idle_is_not_used() {
     }
 }
 
-/// An error route answers with the error. A request that asked to upgrade reaches the error
-/// route's origin without the upgrade fields, so that origin cannot open a tunnel in place of
-/// the error page.
 #[test]
 fn an_error_route_proxies_an_upgrade_request_without_the_upgrade() {
     let error_pages = Origin::answering(|request| ok(&request.head));
@@ -1098,9 +1055,6 @@ fn an_error_route_proxies_an_upgrade_request_without_the_upgrade() {
     );
 }
 
-/// An error route that proxies forwards the request the client sent, with this gateway in
-/// Via once (RFC 9110 §7.6.3), and without the header edits of the proxy step that failed:
-/// those were meant for that step's origin.
 #[test]
 fn an_error_route_forwards_the_clients_request_with_one_via() {
     let error_pages = Origin::answering(|request| ok(&request.head));
@@ -1186,7 +1140,6 @@ fn upstream_failures_go_through_the_error_routes() {
     assert_eq!(client.get("/nothing").status, 404, "all on one connection");
 }
 
-/// An origin that answers `GET /dated` with a Date of its own and anything else without one.
 fn dating_origin() -> Origin {
     Origin::answering(|request| match request.line() {
         "GET /dated HTTP/1.1" => {
@@ -1197,7 +1150,6 @@ fn dating_origin() -> Origin {
     })
 }
 
-/// Whether `value` is an IMF-fixdate, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
 fn imf_fixdate(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() == 29
@@ -1352,8 +1304,6 @@ fn expect_100_continue_is_answered_before_the_body_is_read() {
     let response = client.response(false).unwrap();
     assert_eq!((response.status, response.text().as_str()), (200, "hello"));
 
-    // A route that never reads the body answers at once; the body the client held back
-    // cannot be skipped, so the connection closes.
     client
         .send(b"POST /local HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
         .unwrap();
@@ -1375,7 +1325,6 @@ fn pipelined_requests_are_answered_in_order() {
     for path in ["/a", "/local", "/b", "/c"] {
         burst.push_str(&format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n"));
     }
-    // The last request arrives split across two packets.
     let (first, last) = burst.split_at(burst.len() - 9);
     client.send(first.as_bytes()).unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -1407,7 +1356,6 @@ fn an_unread_request_body_is_skipped_to_keep_the_connection() {
         ));
         assert_eq!(response.text(), "ignored your body");
     }
-    // The body follows its head a moment later.
     client
         .send(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\n\r\n")
         .unwrap();
@@ -1490,7 +1438,6 @@ fn a_close_delimited_origin_does_not_cost_the_client_its_connection() {
 fn an_origin_that_answers_before_the_upload_ends_is_heard() {
     let origin = Origin::start(|stream, _| {
         let mut conn = Client::over(stream);
-        // Reads the head only; the body is never read.
         conn.head().unwrap();
         conn.send(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied")
             .unwrap();
@@ -1500,7 +1447,6 @@ fn an_origin_that_answers_before_the_upload_ends_is_heard() {
     let mut client = proxy.client();
     let stream = client.stream().try_clone().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    // 64 MiB would fill every socket buffer on the way long before it is all sent.
     let writer = std::thread::spawn({
         let stop = stop.clone();
         move || {
@@ -1613,7 +1559,6 @@ fn an_oversized_head_gets_431() {
     assert_eq!(client.roundtrip(&request).status, 431);
 }
 
-/// A TLS origin with a self-signed certificate, answering one request per connection.
 fn self_signed_origin() -> Origin {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])
@@ -1628,7 +1573,6 @@ fn self_signed_origin() -> Origin {
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key)
         .unwrap();
-    // An origin that prefers HTTP/2 must still be spoken to in HTTP/1.1.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let config = Arc::new(config);
     Origin::start(move |stream, index| {
@@ -1754,8 +1698,6 @@ fn reloads_under_keep_alive_load_lose_no_request() {
     assert!(served > RELOADS, "load ran during the reloads: {served}");
 }
 
-/// Load for `strace -f -c` on Linux: `UPSTREAMER_WRAP="strace -f -c -o counts"` wraps the
-/// proxy, which serves `UPSTREAMER_STRACE_REQUESTS` keep-alive proxied requests on one core.
 #[test]
 #[ignore = "run under strace on Linux"]
 fn strace_proxied_load() {
@@ -1780,9 +1722,6 @@ fn strace_proxied_load() {
     );
 }
 
-/// Bodies of a megabyte and more cross a TLS client's connection byte for byte, on one
-/// connection: a response with a length, a request body, then a chunked response with chunks
-/// of every size against the records that carry them.
 #[test]
 fn large_bodies_cross_a_tls_connection_byte_identical() {
     const LEN: usize = (1 << 20) + 12_345;

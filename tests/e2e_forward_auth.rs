@@ -1,6 +1,3 @@
-//! The `forwardAuth` step through the real binary: what the auth server is asked, what its
-//! answers do to a request and to the response, and what no client can make of either.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -11,7 +8,6 @@ use support::auth::{HOST, Noting, answer, everywhere, get, values};
 use support::clients::{H2, H3, reserve_udp};
 use support::{Client, Origin, PATIENCE, Proxy, Reserved, closed_addr, eventually, site};
 
-/// An auth server that knows two sessions, and sends everyone else to log in.
 fn sso() -> Noting {
     Noting::answering(|request| match request.header("cookie") {
         Some("session=alice") => answer(
@@ -28,7 +24,6 @@ fn sso() -> Noting {
     })
 }
 
-/// What a server waits at until the test lets it go on.
 #[derive(Clone, Default)]
 struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -45,7 +40,6 @@ impl Gate {
     }
 }
 
-/// `forwardAuth` with the names `sso` answers with, and `more` keys.
 fn auth(to: &str, more: Value) -> Value {
     let mut step = json!({ "to": to, "copyHeaders": ["Remote-User", "Remote-Groups"] });
     let more = more.as_object().unwrap().clone();
@@ -54,8 +48,6 @@ fn auth(to: &str, more: Value) -> Value {
 }
 
 const ALICE: &str = "Cookie: session=alice";
-
-// ---- Answers ----
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_sends_the_request_on_with_the_answers_fields() {
@@ -165,7 +157,6 @@ async fn error_routes_answer_a_denial_with_what_the_auth_server_told_the_client(
             assert_eq!(reply.status, status, "{path}");
             assert_eq!(reply.headers["set-cookie"], "state=x");
             assert_eq!(reply.headers["cache-control"], "private, no-store");
-            // A challenge belongs to a 401 alone.
             let challenged = reply.headers.contains_key("www-authenticate");
             assert_eq!(challenged, status == 401, "{path}");
             if let Some(body) = body {
@@ -176,7 +167,6 @@ async fn error_routes_answer_a_denial_with_what_the_auth_server_told_the_client(
     assert_eq!(origin.count(), 0);
 }
 
-/// Whatever becomes of the auth server, a request that it did not let through goes nowhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_answer_is_never_a_pass() {
     let origin = Noting::echo();
@@ -280,8 +270,6 @@ fn checks_share_the_auth_servers_connections() {
     assert_eq!((sso.count(), sso.origin.connections()), (15, 1));
     assert_eq!(origin.count(), 10);
 }
-
-// ---- What the auth server is asked ----
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_auth_request_describes_the_clients() {
@@ -401,7 +389,6 @@ fn the_host_is_the_one_with_the_port_the_client_used() {
     assert_eq!(values(&head, "host"), ["app.example"]);
     assert_eq!(values(&head, "x-forwarded-host"), ["app.example:8443"]);
     assert_eq!(values(&head, "x-forwarded-proto"), ["https"]);
-    // The host of the request line wins over a `Host` that says another.
     let reply = get(
         &proxy,
         "http://real.example/a",
@@ -412,8 +399,6 @@ fn the_host_is_the_one_with_the_port_the_client_used() {
     assert_eq!(values(&head, "x-forwarded-host"), ["real.example"]);
 }
 
-/// The auth server judges the host that the site was picked by, whatever its spelling and
-/// whatever steps make of `Host`, and a host that others could read as two picks none.
 #[test]
 fn the_auth_server_hears_the_host_that_picked_the_site() {
     let sso = sso();
@@ -470,8 +455,6 @@ fn a_trusted_peers_chain_goes_on_to_the_auth_server() {
     );
 }
 
-// ---- Bodies and tunnels ----
-
 #[test]
 fn a_body_waits_for_the_pass() {
     let gate = Gate::default();
@@ -524,14 +507,12 @@ fn a_body_waits_for_the_pass() {
     assert!(asked.body.is_empty() && asked.header("content-length").is_none());
     assert!(asked.header("expect").is_none() && asked.header("transfer-encoding").is_none());
 
-    // Without `Expect` the body is on its way already.
     let reply = proxy.client().roundtrip(&format!(
         "POST / HTTP/1.1\r\nHost: test\r\n{ALICE}\r\nTransfer-Encoding: chunked\r\n\r\n\
          5\r\nhello\r\n0\r\n\r\n"
     ));
     assert_eq!(reply.text(), "5\r\nhello\r\n0\r\n\r\n");
 
-    // A denial does not ask for the body at all.
     let reply = proxy.client().roundtrip(
         "POST / HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
     );
@@ -609,8 +590,6 @@ fn a_websocket_opens_behind_a_check_and_only_there() {
     assert_eq!(reply.status, 401);
     assert_eq!(origin.connections(), 1);
 }
-
-// ---- What clients claim ----
 
 const SPELLINGS: &str = "Remote-User: root\nRemote_User: root\nREMOTE.USER: root\n\
                          remote-Groups: root\nRemote_groups: root\nX-Kept: yes";
@@ -690,8 +669,6 @@ fn trailers_do_not_bring_an_identity_field_back() {
     }
 }
 
-/// A field that `Connection` names ends at the proxy, so a client could take what steps
-/// write away, had it any say in that.
 #[test]
 fn connection_does_not_remove_what_steps_write() {
     let (sso, origin) = (sso(), Noting::echo());
@@ -711,7 +688,6 @@ fn connection_does_not_remove_what_steps_write() {
     assert!(!asked.to_ascii_lowercase().contains("connection: close"));
 }
 
-/// The path the auth server judges is the one the origin gets, or there is no answer at all.
 #[test]
 fn the_auth_server_and_the_origin_get_the_same_path() {
     let sso = sso();
@@ -733,8 +709,6 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
         ("/admin%00", None),
         ("/%zz", None),
         ("/admin/%FF", None),
-        // What origins read in two ways is open only if it is so in both, and the auth server
-        // gets it as the client sent it.
         ("/public%2Fadmin", Some("/public%2Fadmin")),
         ("/public;x/admin", Some("/public;x/admin")),
         ("/;x/public/admin", Some("/;x/public/admin")),
@@ -756,8 +730,6 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
         assert_eq!(got.split(' ').nth(1), judged.as_deref());
     }
 }
-
-// ---- With the cache ----
 
 /// Fields that some origins take for the path of the request, whatever its first line says.
 #[test]
@@ -785,7 +757,6 @@ fn no_client_names_another_path_than_the_one_that_is_checked() {
     }
 }
 
-/// A limit on a path holds for every way to write it.
 #[test]
 fn no_reading_of_a_path_goes_around_a_limit() {
     let sso = sso();
@@ -801,7 +772,6 @@ fn no_reading_of_a_path_goes_around_a_limit() {
     }
 }
 
-/// An origin that says who asked, and never that its answer depends on it.
 fn greeter() -> Noting {
     Noting::answering(|request| {
         let who = values(&request.head, "remote-user").join("|");
@@ -817,7 +787,6 @@ fn greeter() -> Noting {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_user_gets_the_page_stored_for_another() {
     let sso = Noting::answering(|request| match request.header("cookie") {
-        // Two values and one with a comma are not the same groups.
         Some("session=a") => answer(
             "200 OK",
             "Remote-User: a\nRemote-Groups: x\nRemote-Groups: y",
@@ -852,7 +821,6 @@ async fn no_user_gets_the_page_stored_for_another() {
         for reply in all.fetch("GET", "/", "Cookie: session=z").await {
             assert_eq!((reply.status, &*reply.text()), (403, "no"));
         }
-        // Each protocol's client names the host its own way, and each host has its pages.
         assert_eq!(origin.count(), 12);
     }
     assert_eq!(sso.count(), 30, "a stored page does not stand for a check");
@@ -871,7 +839,6 @@ fn a_field_under_another_name_tells_stored_pages_apart_by_its_value() {
     ])));
     for round in 0..2 {
         for user in ["alice", "bob"] {
-            // Whatever a client puts under either name changes nothing.
             let lines = format!("Cookie: session={user}\nX_Webauth_User: root\nRemote-User: root");
             let reply = get(&proxy, "/", &lines);
             assert_eq!(reply.text(), user);
@@ -903,8 +870,6 @@ fn an_auth_servers_cookie_is_not_stored_with_the_page() {
     assert_eq!(origin.count(), 1);
 }
 
-// ---- What is written down ----
-
 #[test]
 fn an_error_route_can_send_the_client_to_log_in_and_back() {
     let sso = sso();
@@ -919,7 +884,6 @@ fn an_error_route_can_send_the_client_to_log_in_and_back() {
     assert_eq!(reply.status, 302);
     let to = "/oauth2/sign_in?rd=/a%2520b%3Fc%3Dd%26e%3Df";
     assert_eq!(reply.header("location"), Some(to));
-    // Nor can a path that reads as another host come back as one.
     let to = "/oauth2/sign_in?rd=/evil.example/x";
     assert_eq!(
         get(&proxy, "//evil.example/x", "").header("location"),
@@ -1018,12 +982,9 @@ fn the_log_and_the_metrics_have_what_came_of_each_check() {
         );
         eventually(&sample, || has(&sample));
     }
-    // A request that the auth server answered is one of the step's route.
     let sample = "upstreamer_requests_total{site=\"test\",route=\"app\",code=\"4xx\"} 1";
     eventually(sample, || has(sample));
 }
-
-// ---- Several steps ----
 
 #[test]
 fn a_step_replaces_only_the_fields_it_writes() {
@@ -1059,7 +1020,6 @@ fn a_step_replaces_only_the_fields_it_writes() {
     }]));
     let reply = get(&proxy, "/", "Authorization: Basic client\nX-Role: root");
     let head = reply.text();
-    // The second step's answer has no user, so the request has none.
     assert!(values(&head, "remote-user").is_empty(), "{head}");
     assert_eq!(values(&head, "x-team"), ["red"]);
     assert_eq!(values(&head, "x-role"), ["b"]);
@@ -1071,10 +1031,8 @@ fn a_step_replaces_only_the_fields_it_writes() {
     assert_eq!(values(&reply.head, "cache-control"), ["private, no-store"]);
     assert!(reply.header("cdn-cache-control").is_none());
     assert!(reply.header("surrogate-control").is_none());
-    // The second auth server is told who the first one says it is.
     assert_eq!(values(&second.last().head, "remote-user"), ["a"]);
 
-    // A credential that no step replaced is still the client's own.
     let lines = "X-Deny: 403 Forbidden\nAuthorization: Basic client";
     let alone = Proxy::start(json!([{
         "name": "a", "hosts": ["*"],
@@ -1084,7 +1042,6 @@ fn a_step_replaces_only_the_fields_it_writes() {
     let head = get(&alone, "/", lines).text();
     assert_eq!(values(&head, "authorization"), ["Basic client"]);
 
-    // What the first step wrote is gone once the second refuses.
     for status in ["403 Forbidden", "500 Oops"] {
         let reply = get(&proxy, "/", &format!("X-Deny: {status}"));
         let head = reply.text();
@@ -1139,8 +1096,6 @@ fn either_of_two_checks_can_guard_a_part_of_a_site() {
     assert_eq!(get(&proxy, "/", "").status, 401);
 }
 
-// ---- Time ----
-
 #[test]
 fn a_client_that_leaves_ends_its_check() {
     let (sso, left) = stuck();
@@ -1169,23 +1124,17 @@ fn a_client_that_leaves_ends_its_check() {
         (&line["target"], &line["auth"]),
         (&json!("/silent"), &json!(null))
     );
-    // The auth server did not fail, and nobody is there to read an error route's answer.
     uncounted(&proxy);
     assert_eq!(sorry.count(), 0);
 }
 
-/// No check came to an end: a step that finished none has no samples.
 fn uncounted(proxy: &Proxy) {
-    // What a worker counted is published within a second.
     std::thread::sleep(Duration::from_millis(1500));
     let text = get(proxy, "/metrics", "").text();
     let counted = |line: &str| line.starts_with("upstreamer_auth_checks_total{");
     assert!(!text.lines().any(counted), "{text}");
 }
 
-/// The check ends with its stream, before the auth server's answer and in the middle of it,
-/// and leaves nothing: no connection to the auth server, no request that counts as open, no
-/// token of a limit behind the step, and nothing that waits to be stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
     let (sso, left) = stuck();
@@ -1241,9 +1190,6 @@ async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
     assert_eq!(origin.count(), 1);
 }
 
-/// An auth server that says nothing about `/silent`, stops in the middle of its answer about
-/// `/halfway`, and lets everything else pass; and how many connections were closed on it
-/// while it had more to say.
 fn stuck() -> (Origin, Arc<AtomicUsize>) {
     let left = Arc::new(AtomicUsize::new(0));
     let sso = Origin::start({

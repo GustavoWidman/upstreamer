@@ -1,10 +1,3 @@
-//! The `metrics` step through the real binary: what a scrape returns, checked by Prometheus's
-//! own `promtool`, and counts that stay exact while the config reloads under load.
-//!
-//! `promtool` is taken from `PROMTOOL`, else from `PATH`. Without it the exposition is still
-//! checked here, and the promtool check is skipped unless `UPSTREAMER_REQUIRE_PROMTOOL` is
-//! set, as the flake check sets it.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -23,7 +16,6 @@ fn routes(origin: &Origin, web: &str) -> Value {
     ]))
 }
 
-/// The scrape's body, after checking its status and content type.
 fn scrape(client: &mut Client) -> String {
     let response = client.get("/metrics");
     assert_eq!(response.status, 200, "{}", response.head);
@@ -34,7 +26,6 @@ fn scrape(client: &mut Client) -> String {
     response.text()
 }
 
-/// The sum of the samples of `name` whose label text contains every one of `labels`.
 fn sum(text: &str, name: &str, labels: &[&str]) -> u64 {
     text.lines()
         .filter(|line| !line.starts_with('#'))
@@ -60,7 +51,6 @@ fn promtool() -> Option<String> {
     found.then(|| "promtool".to_owned())
 }
 
-/// The limit that a shell or systemd gives is a low one that a process may raise.
 #[test]
 fn the_process_may_open_as_many_files_as_the_system_lets_it() {
     let origin = Origin::answering(|_| ok("from origin"));

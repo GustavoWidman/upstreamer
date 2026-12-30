@@ -1,13 +1,3 @@
-//! What RFC 9113 (HTTP/2) and RFC 7541 (HPACK) require of the proxy as an HTTP/2 server, and
-//! the attacks on HTTP/2 servers that h2spec does not try, through the real binary over TLS
-//! with ALPN h2. docs/conformance/http2.md names the requirement or the attack each test holds
-//! the proxy to.
-//!
-//! The requests and attacks are frames built here, written by a client that sends them as
-//! given. An attack sends a bounded amount on one connection, and its test checks how that
-//! connection ends, that another connection to the same core is served meanwhile, and, where
-//! `/proc` tells them, that the proxy's memory and CPU time grew by no more than a bound.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -27,7 +17,6 @@ const HOST: &str = "h2.test";
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-// RFC 9113 §6 frame types and flags, §7 error codes, §6.5.2 settings.
 const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
 const PRIORITY: u8 = 0x2;
@@ -49,24 +38,18 @@ const ENHANCE_YOUR_CALM: u32 = 0xb;
 
 const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3;
 const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
-/// RFC 8441 §3.
 const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x8;
 
-/// What the frame budget covers at once (`BUDGET_BURST` in `src/proto/h2/engine.rs`).
 const BURST: usize = 1000;
 /// Frames a flood sends: half as many again as the budget covers. Past its GOAWAY the proxy
 /// reads at most 64 KiB before it closes, and a close with input unread resets the connection,
 /// which can discard the GOAWAY on its way to the client. Each flood stays within that.
 const FLOOD: usize = BURST * 3 / 2;
 
-/// The body of `/big`.
 const BIG: usize = 256 * 1024;
 
 type Io = TlsStream<tokio::net::TcpStream>;
 
-/// The proxy serving `routes` for `HOST` on an HTTPS listener with ALPN h2 (self-signed, as
-/// the certificate files do not exist), on one core unless `top` says otherwise, with more
-/// top-level keys from `top`.
 fn h2_proxy(routes: Value, mut top: Value) -> (Proxy, Reserved) {
     let port = Reserved::new();
     let site = json!({
@@ -87,7 +70,6 @@ fn h2_proxy(routes: Value, mut top: Value) -> (Proxy, Reserved) {
     (Proxy::start_with(json!([site]), top), port)
 }
 
-/// `/hold` waits on `origin`, `/big` is `BIG` bytes, anything else is "ok".
 fn routes(origin: &Origin) -> Value {
     json!([
         { "when": { "path": "/hold" }, "proxy": origin.url() },
@@ -96,7 +78,6 @@ fn routes(origin: &Origin) -> Value {
     ])
 }
 
-/// A frame: its header (RFC 9113 §4.1) and payload.
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let len = payload.len().to_be_bytes();
     let mut out = vec![len[5], len[6], len[7], kind, flags];
@@ -135,14 +116,12 @@ fn window_update(stream: u32, increment: u32) -> Vec<u8> {
     frame(WINDOW_UPDATE, 0, stream, &increment.to_be_bytes())
 }
 
-/// A PRIORITY frame that makes `stream` depend on `on` (RFC 9113 §6.3), weight 16.
 fn priority(stream: u32, on: u32) -> Vec<u8> {
     let mut payload = on.to_be_bytes().to_vec();
     payload.push(15);
     frame(PRIORITY, 0, stream, &payload)
 }
 
-/// An HPACK string length or index with a 7-bit prefix (RFC 7541 §5.1).
 fn length(out: &mut Vec<u8>, mut n: usize) {
     if n < 127 {
         return out.push(n as u8);
@@ -156,7 +135,6 @@ fn length(out: &mut Vec<u8>, mut n: usize) {
     out.push(n as u8);
 }
 
-/// A field block of literals without indexing, new names, raw strings (RFC 7541 §6.2.2).
 fn block(fields: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in fields {
@@ -169,7 +147,6 @@ fn block(fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// The pseudo-header fields of a request for `path` on this site.
 fn request(method: &'static str, path: &'static str) -> Vec<(&'static str, &'static str)> {
     vec![
         (":method", method),
@@ -179,13 +156,11 @@ fn request(method: &'static str, path: &'static str) -> Vec<(&'static str, &'sta
     ]
 }
 
-/// A HEADERS frame that carries a whole field block.
 fn headers(stream: u32, fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
     let flags = END_HEADERS | if end_stream { END_STREAM } else { 0 };
     frame(HEADERS, flags, stream, &block(fields))
 }
 
-/// A frame as the proxy sent it.
 #[derive(Debug, Clone)]
 struct Frame {
     kind: u8,
@@ -195,15 +170,11 @@ struct Frame {
 }
 
 impl Frame {
-    /// The error code of a RST_STREAM or GOAWAY frame.
     fn code(&self) -> u32 {
         let at = if self.kind == GOAWAY { 4 } else { 0 };
         u32::from_be_bytes(self.payload[at..at + 4].try_into().unwrap())
     }
 
-    /// The status of a response's HEADERS frame whose `:status` the proxy has not sent on
-    /// this connection before: a static table index (RFC 7541 Appendix A), or a literal with
-    /// the indexed name `:status` and a raw string.
     fn status(&self) -> u16 {
         assert_eq!(self.kind, HEADERS, "{self:?}");
         let block = &self.payload;
@@ -234,25 +205,18 @@ impl Frame {
     }
 }
 
-/// An HTTP/2 connection whose frames are written as built here. One task moves the bytes both
-/// ways (`drive`), and keeps every frame the proxy sends in a queue.
 struct Raw {
     out: mpsc::UnboundedSender<Command>,
     read: mpsc::UnboundedReceiver<Frame>,
-    /// Frames taken from `read` while a flood was looking for a GOAWAY.
     seen: VecDeque<Frame>,
 }
 
-/// What the task of a connection is asked to do.
 enum Command {
-    /// Write the bytes, and say whether they were.
     Write(Vec<u8>, oneshot::Sender<io::Result<()>>),
-    /// Read from the proxy, or stop reading, as a client that takes nothing.
     Read(bool),
 }
 
 impl Raw {
-    /// A connection past the client's preface: the preface and an empty SETTINGS frame.
     async fn connect(addr: SocketAddr) -> Raw {
         let io = TlsStream::connect_tokio(addr, HOST, &[b"h2"]).expect("a TLS handshake");
         assert_eq!(io.tls.alpn_protocol(), Some(&b"h2"[..]), "ALPN chose h2");
@@ -270,8 +234,6 @@ impl Raw {
         raw
     }
 
-    /// Writes `bytes`; an error once the proxy has closed the connection, or if the bytes
-    /// are not taken within `limit`.
     async fn send_within(&mut self, bytes: &[u8], limit: Duration) -> io::Result<()> {
         let (done, written) = oneshot::channel();
         if self.out.send(Command::Write(bytes.to_vec(), done)).is_err() {
@@ -288,13 +250,10 @@ impl Raw {
         self.send_within(bytes, PATIENCE).await
     }
 
-    /// Stops or resumes reading what the proxy sends.
     fn reading(&mut self, on: bool) {
         let _ = self.out.send(Command::Read(on));
     }
 
-    /// Writes `frames` `times` times over, or fewer once the proxy has sent a GOAWAY or
-    /// closed the connection. Returns how many times they were written in full.
     async fn flood(&mut self, frames: &[u8], times: usize) -> usize {
         let per_write = (64 * 1024 / frames.len()).max(1);
         let mut sent = 0;
@@ -314,7 +273,6 @@ impl Raw {
         sent
     }
 
-    /// The next frame; `None` once the proxy has closed the connection.
     async fn next(&mut self) -> Option<Frame> {
         if let Some(frame) = self.seen.pop_front() {
             return Some(frame);
@@ -324,7 +282,6 @@ impl Raw {
             .expect("a frame or the end of the connection in time")
     }
 
-    /// The first frame that `wanted` accepts; the frames before it are dropped.
     async fn until(&mut self, wanted: impl Fn(&Frame) -> bool) -> Frame {
         loop {
             let frame = self.next().await.expect("the connection stays open");
@@ -334,7 +291,6 @@ impl Raw {
         }
     }
 
-    /// Sends a PING and waits for its ACK: every frame sent before it has been handled.
     async fn sync(&mut self) {
         self.send(&ping(b"in sync!"))
             .await
@@ -343,8 +299,6 @@ impl Raw {
             .await;
     }
 
-    /// Reads to the end of the connection, which a GOAWAY has to announce; returns its
-    /// error code.
     async fn goaway(&mut self) -> u32 {
         let mut code = None;
         while let Some(frame) = self.next().await {
@@ -433,8 +387,6 @@ async fn drive(
     .await
 }
 
-/// What the proxy has used so far: its resident memory, the most it ever held, and its CPU
-/// time. `None` where `/proc` does not tell.
 #[derive(Clone, Copy, Debug)]
 struct Usage {
     resident: u64,
@@ -463,8 +415,6 @@ fn usage(proxy: &Proxy) -> Option<Usage> {
     })
 }
 
-/// Checks that the proxy grew by at most `memory` bytes at any point between `before` and
-/// `after`, and spent at most `cpu`.
 fn bounded(what: &str, before: Option<Usage>, after: Option<Usage>, memory: u64, cpu: Duration) {
     let (Some(before), Some(after)) = (before, after) else {
         return eprintln!("{what}: memory and CPU not checked, no /proc to read them from");
@@ -492,12 +442,10 @@ fn bounded(what: &str, before: Option<Usage>, after: Option<Usage>, memory: u64,
     );
 }
 
-/// The bounds every attack is held to: 16 MiB more memory at most, and a second of CPU.
 fn attack_bounded(what: &str, before: Option<Usage>, after: Option<Usage>) {
     bounded(what, before, after, 16 << 20, Duration::from_secs(1));
 }
 
-/// `GET /` on a connection of its own, answered within `within`.
 async fn served(addr: SocketAddr, within: Duration) {
     let started = Instant::now();
     let reply = tokio::time::timeout(within, async {
@@ -509,13 +457,10 @@ async fn served(addr: SocketAddr, within: Duration) {
     assert_eq!(reply.status, 200, "after {:?}", started.elapsed());
 }
 
-/// `served` on a task of its own, started now.
 fn others(addr: SocketAddr) -> tokio::task::JoinHandle<()> {
     tokio::spawn(served(addr, Duration::from_secs(5)))
 }
 
-/// An origin that reads each request and never answers, holding its connections until the
-/// proxy closes them.
 fn silent_origin() -> Origin {
     Origin::start(|mut stream, _| {
         let mut buf = [0u8; 4096];
@@ -523,8 +468,6 @@ fn silent_origin() -> Origin {
     })
 }
 
-/// Opens streams 1, 3, ... on `raw` to `/hold`, `count` of them, and waits until each has
-/// reached `origin`: their work is in progress until the connection ends.
 async fn hold_streams(raw: &mut Raw, origin: &Origin, count: usize) {
     let fields = request("GET", "/hold");
     let mut opening = Vec::new();
@@ -607,7 +550,6 @@ async fn floods_of_frames_that_cost_more_than_they_carry_end_at_the_budget() {
     for (what, flood) in floods {
         let before = usage(&proxy);
         let mut raw = Raw::connect(port.addr).await;
-        // Stream 1 is in progress, its request body still to come.
         raw.send(&headers(1, &request("POST", "/hold"), false))
             .await
             .unwrap();
@@ -674,7 +616,6 @@ async fn made_you_reset_ends_the_connection_having_started_little_work() {
     ];
     let mut frames = Vec::new();
     let mut errors = Vec::new();
-    // About 750 streams spend the budget, as a third of the faults cost two tokens.
     for n in 0..(BURST * 6 / 5) as u32 {
         let id = 1 + 2 * n;
         frames.extend_from_slice(&headers(id, &post, false));
@@ -709,7 +650,6 @@ async fn made_you_reset_ends_the_connection_having_started_little_work() {
         }
     }
     assert_eq!(end, Some(ENHANCE_YOUR_CALM));
-    // A PRIORITY frame is paid for, and so is the reset it provokes.
     assert!(resets.len() >= BURST / 2, "{} resets", resets.len());
     assert_eq!(
         resets,
@@ -733,7 +673,6 @@ async fn made_you_reset_ends_the_connection_having_started_little_work() {
 async fn a_field_block_that_never_ends_is_bounded_in_frames_and_bytes() {
     let origin = silent_origin();
     let (proxy, port) = h2_proxy(routes(&origin), json!({}));
-    // The fourth full frame takes the block past 64 KiB.
     for (what, piece, times) in [("empty", 0, FLOOD), ("16 KiB", 16_384, 6)] {
         let before = usage(&proxy);
         let mut raw = Raw::connect(port.addr).await;
@@ -749,8 +688,6 @@ async fn a_field_block_that_never_ends_is_bounded_in_frames_and_bytes() {
     }
 }
 
-/// A field block left unfinished holds the connection for `timeouts.header`, after which it
-/// ends with ENHANCE_YOUR_CALM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_field_block_left_unfinished_ends_the_connection_at_the_header_timeout() {
     let (proxy, port) = h2_proxy(
@@ -774,9 +711,6 @@ async fn a_field_block_left_unfinished_ends_the_connection_at_the_header_timeout
     attack_bounded("a field block left unfinished", before, usage(&proxy));
 }
 
-/// A field block of literals that each add an entry to the dynamic table first, then refer
-/// to it `refs` times (RFC 7541 §6.1): the pseudo-header fields of `GET /`, then a 4,000-byte
-/// value under the name `x`.
 fn bomb(refs: usize) -> Vec<u8> {
     let mut out = block(&request("GET", "/"));
     out.push(0x40);
@@ -895,8 +829,6 @@ async fn streams_past_the_limit_are_refused_and_the_connection_goes_on() {
     }
     assert_eq!(end, Some(ENHANCE_YOUR_CALM));
     assert!(refused >= BURST - 10, "{refused} refused");
-    // The request that took the room stream 1 left may have reached the origin before the
-    // connection ended; no refused one did.
     assert!(
         origin.connections() <= 5,
         "{} requests reached the origin",
@@ -906,7 +838,6 @@ async fn streams_past_the_limit_are_refused_and_the_connection_goes_on() {
     attack_bounded("streams past the limit", before, usage(&proxy));
 }
 
-/// An origin that answers every request with `len` bytes.
 fn large_origin(len: usize) -> Origin {
     Origin::answering(move |_| {
         let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
@@ -1019,8 +950,6 @@ async fn a_window_opened_a_byte_at_a_time_gets_a_byte_at_a_time() {
     let others = others(port.addr);
     raw.flood(&window_update(1, 1), UPDATES).await;
     raw.flood(&window_update(0, 1), 100_000).await;
-    // DATA a window allows goes out in the wake that read it, after a PING read along with
-    // it: a second PING, sent once the first is answered, comes back after all of it.
     let (mut frames, mut bytes) = (0, 0);
     for opaque in [b"first!!!", b"second!!"] {
         raw.send(&ping(opaque)).await.unwrap();
