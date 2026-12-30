@@ -32,6 +32,10 @@ pub(crate) struct Found {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    not(feature = "kubernetes"),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) enum SourceState {
     Synced,
     /// Endpoints are the last known ones.

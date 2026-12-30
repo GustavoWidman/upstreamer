@@ -8,7 +8,7 @@
 
 use crate::encode::{Encoding, EncodingSet};
 use crate::msg::{Known, RequestHead, ResponseHead, Status};
-use crate::plan::{ListenerKey, OriginId, RouteSlot, SiteId, VarId};
+use crate::plan::{ListenerKey, OriginId, RouteSlot, SiteId};
 use smallvec::SmallVec;
 use std::net::{IpAddr, SocketAddr};
 
@@ -68,7 +68,6 @@ pub(crate) enum Proto {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnInfo {
     pub remote: SocketAddr,
-    pub local_port: u16,
     pub scheme: Scheme,
     pub proto: Proto,
     /// The listening socket this connection came from, by identity rather than by index into a
@@ -336,7 +335,8 @@ impl Exchange {
             + self.out.capacity()
             + self.spare_head.as_ref().map_or(0, |h| h.fields.retained())
     }
-    pub fn var(&self, id: VarId) -> Option<&[u8]> {
+    #[cfg(test)]
+    pub fn var(&self, id: crate::plan::VarId) -> Option<&[u8]> {
         self.vars[id.0 as usize].map(|s| self.arena.get(s))
     }
 }
@@ -389,7 +389,6 @@ mod tests {
     fn conn() -> ConnInfo {
         ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 80,
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {

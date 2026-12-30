@@ -196,6 +196,7 @@ impl Polled {
         }
     }
     /// Waits for readability without reading (idle keep-alive connections hold no buffer).
+    #[cfg(not(target_os = "epitaph"))]
     pub async fn readable(&self) -> io::Result<()> {
         poll_fn(|cx| self.fd.poll_read_ready(cx)).await.map(drop)
     }
@@ -606,6 +607,7 @@ impl TlsStream {
     /// The stream as plain data, for whoever goes on with the connection on this socket, once
     /// the bytes already opened are appended to `opened`: they were read. `None` for a stream
     /// that is ending. The state describes the stream until its next read or write.
+    #[cfg(test)]
     pub fn export(&mut self, opened: &mut BytesMut) -> Option<TlsState<'_>> {
         self.settle(opened).then(|| self.state())
     }

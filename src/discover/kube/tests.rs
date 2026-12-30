@@ -45,7 +45,6 @@ type Handler = Box<dyn FnMut(&Request) -> Reply + Send>;
 struct Fake {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
-    handler: Arc<Mutex<Handler>>,
 }
 
 impl Fake {
@@ -64,8 +63,7 @@ impl Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let handler = Arc::new(Mutex::new(handler));
-        let (seen, answer) = (requests.clone(), handler.clone());
+        let (seen, answer) = (requests.clone(), Arc::new(Mutex::new(handler)));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
@@ -82,11 +80,7 @@ impl Fake {
                 });
             }
         });
-        Fake {
-            addr,
-            requests,
-            handler,
-        }
+        Fake { addr, requests }
     }
 
     fn cluster(&self, token: Option<&str>) -> config::Cluster {
@@ -114,10 +108,6 @@ impl Fake {
             .into_iter()
             .filter(Request::is_watch)
             .collect()
-    }
-
-    fn answer(&self, handler: impl FnMut(&Request) -> Reply + Send + 'static) {
-        *self.handler.lock().unwrap() = Box::new(handler);
     }
 }
 

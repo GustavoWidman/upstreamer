@@ -658,7 +658,6 @@ pub mod harness {
         let listener = plan.listeners[usize::from(options >> 3 & 7) % plan.listeners.len()].key;
         let conn = ConnInfo {
             remote: PEERS[usize::from(options >> 6)].parse().unwrap(),
-            local_port: listener.addr.port(),
             scheme: match listener.kind {
                 ListenerKind::Http => Scheme::Http,
                 _ => Scheme::Https,
@@ -930,7 +929,6 @@ mod tests {
         };
         ConnInfo {
             remote: "192.0.2.10:50000".parse().unwrap(),
-            local_port: port,
             scheme,
             proto: Proto::H1,
             listener: ListenerKey {

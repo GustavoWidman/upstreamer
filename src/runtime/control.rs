@@ -1116,6 +1116,7 @@ impl Notifier {
                 .is_ok_and(|pid| pid == std::process::id().to_string())
     }
     /// Notifications to a datagram socket bound at `path`.
+    #[cfg(test)]
     pub fn to_path(path: PathBuf) -> Notifier {
         Notifier::to(NotifyAddr::Path(path))
     }
@@ -1663,7 +1664,6 @@ mod tests {
             let workers = [first, second].map(|tx| Worker {
                 thread: std::thread::spawn(|| {}),
                 tx,
-                cpu: 0,
             });
             let notifier = Notifier::to_path(path);
             runtime().block_on(async {

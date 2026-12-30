@@ -303,6 +303,7 @@ thread_local! {
 /// routes and an origin can take, no more body arrives than the client sent, a body is of
 /// the length its head declared, the server sends a bounded number of bytes, and a response
 /// it ends is whole frames in the order of a response.
+#[cfg(feature = "internals")]
 pub fn input(data: &[u8]) {
     serve(data);
 }
@@ -510,7 +511,6 @@ fn info() -> ConnInfo {
     let addr = "192.0.2.1:5000".parse().expect("an address");
     ConnInfo {
         remote: addr,
-        local_port: 443,
         scheme: Scheme::Https,
         proto: Proto::H3,
         listener: ListenerKey {

@@ -276,7 +276,7 @@ fn poll_idle(
     // its client sent it before it could know, and it may be the first request of a
     // connection, which clients do not retry.
     if let Poll::Ready(ready) = readable.poll(cx) {
-        return Poll::Ready(ready.map(|()| Woken::Readable).map_err(Close::Io));
+        return Poll::Ready(ready.map(|()| Woken::Readable).map_err(|_| Close::Io));
     }
     // The drain signal is polled once per connection: it keeps this task's waker from then on,
     // and each later wait reads the flag when it is woken. Polling it per wait would take the
@@ -333,7 +333,7 @@ async fn read_some(
     let read = io.read(buf);
     tokio::pin!(read);
     poll_fn(|cx| match read.as_mut().poll(cx) {
-        Poll::Ready(read) => Poll::Ready(read.map_err(Close::Io)),
+        Poll::Ready(read) => Poll::Ready(read.map_err(|_| Close::Io)),
         Poll::Pending => watch.poll_expired(cx).map(|()| Err(Close::Timeout)),
     })
     .await
@@ -600,7 +600,7 @@ async fn write_response(
             send_stream(core, io, buf, out, &mut stream, chunked, sent).await
         }
     };
-    wrote.map_err(Close::Io)?;
+    wrote.map_err(|_| Close::Io)?;
 
     if !keep {
         // A client that may still be sending needs its bytes read, or the reset that
@@ -750,7 +750,7 @@ pub(crate) enum Close {
     /// A request head started and did not finish within the header timeout; answered 408.
     SlowHead,
     Shutdown,
-    Io(io::Error),
+    Io,
     /// The head did not parse; answered with its status.
     Bad(ParseError),
     /// The last response announced the close and the client has nothing more on the way.
@@ -814,6 +814,7 @@ impl BodyState {
     }
 
     /// Whether every byte of the body was consumed.
+    #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.track.ended() && self.pending == 0
     }
@@ -1142,7 +1143,6 @@ mod tests {
         let generation = Generation::standalone(plan(1, &[listen]), None, Default::default());
         let info = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: listen.port(),
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {
@@ -1200,7 +1200,6 @@ mod tests {
         let generation = Generation::standalone(plan(1, &[listen]), None, Default::default());
         let info = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: listen.port(),
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {

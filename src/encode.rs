@@ -1337,4 +1337,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn compressible_types() {
+        for t in [
+            "text/html; charset=utf-8",
+            "Text/CSS",
+            "application/json",
+            "application/rss+xml",
+            "application/manifest+json",
+            "image/svg+xml",
+            "application/wasm",
+            "font/ttf",
+        ] {
+            assert!(compressible(t.as_bytes()), "{t}");
+        }
+        for t in [
+            "text/event-stream",
+            "image/png",
+            "font/woff2",
+            "application/octet-stream",
+            "application/zip",
+            "",
+            "text",
+        ] {
+            assert!(!compressible(t.as_bytes()), "{t}");
+        }
+    }
 }

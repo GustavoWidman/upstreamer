@@ -361,11 +361,13 @@ impl<'a, R: BufRead, M: Meta> Receiver<'a, R, M> {
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
-    use crate::cache::policy::Freshness;
 
     /// Hears `data`, after the first line that a process of this version writes, as a store of the
     /// smallest size does.
+    #[cfg(feature = "internals")]
     pub fn input(data: &[u8]) {
+        use crate::cache::policy::Freshness;
+
         let inbound = Inbound::new(&Ear::new(), true);
         let store = Store::<Freshness>::new(Store::<Freshness>::MIN_BUDGET, Some(inbound));
         let store = store.expect("a store");

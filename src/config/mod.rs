@@ -881,6 +881,10 @@ pub(crate) struct ActiveSpec {
 /// `check` can say the build lacks the feature, instead of calling the key unknown.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[cfg_attr(
+    not(any(test, feature = "kubernetes")),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) struct KubernetesSource {
     pub namespace: String,
     /// The Service whose EndpointSlices are the members. Exactly one of `service`, `selector`.
@@ -902,6 +906,10 @@ pub(crate) struct KubernetesSource {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+#[cfg_attr(
+    not(any(test, feature = "kubernetes")),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) enum PortRef {
     Number(u16),
     Name(String),

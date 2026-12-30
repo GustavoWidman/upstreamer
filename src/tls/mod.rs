@@ -726,8 +726,8 @@ impl ServerCertVerifier for AcceptAnyCert {
 
 #[derive(Debug)]
 pub(crate) enum TlsError {
-    Handshake(rustls::Error),
-    Io(std::io::Error),
+    Handshake(#[expect(dead_code, reason = "the debug log shows it")] rustls::Error),
+    Io(#[expect(dead_code, reason = "the debug log shows it")] std::io::Error),
     Timeout,
 }
 

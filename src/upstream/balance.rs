@@ -309,7 +309,6 @@ pub mod bench {
         let upstreams = Registry::new(1).build(&plan);
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 80,
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {
@@ -404,7 +403,6 @@ mod tests {
         };
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 80,
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {

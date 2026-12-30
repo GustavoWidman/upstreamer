@@ -78,7 +78,6 @@ mod tests {
     fn exchange(client: &str) -> Exchange {
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 80,
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {

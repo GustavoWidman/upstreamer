@@ -142,6 +142,7 @@ pub(crate) fn compile(
         acme: c.acme.into(),
         regexes: c.regexes.into_iter().map(|(_, r)| r).collect(),
         var_count: c.vars.len() as u16,
+        #[cfg(test)]
         var_names: c.vars.into(),
         certs: derived.certs.into(),
         access_logs: c.access_logs.into(),
@@ -371,7 +372,6 @@ impl<'s> Compiler<'s> {
             .as_deref()
             .and_then(|path| self.access_log(path, &at.at("accessLog")));
         SitePlan {
-            name: site.name.as_str().into(),
             headers: std::mem::take(&mut self.site.header_ops).into(),
             routes,
             errors: errors.into(),
@@ -560,11 +560,7 @@ impl<'s> Compiler<'s> {
             {
                 out.extend(block.steps.into_vec());
             }
-            action => out.push(Step {
-                name: step.name.as_deref().map(Into::into),
-                when,
-                action,
-            }),
+            action => out.push(Step { when, action }),
         }
     }
 
@@ -1488,7 +1484,6 @@ const ACME_CHALLENGE_PREFIX: &[u8] = b"/.well-known/acme-challenge/";
 /// The step that answers ACME HTTP-01 tokens, labelled `slot`.
 fn token_step(slot: Option<RouteSlot>) -> Step {
     Step {
-        name: Some("acme_challenge".into()),
         when: Some(Cond::Test(Test::Path(PathPatterns {
             exact: Box::new([]),
             prefix: Box::new([ACME_CHALLENGE_PREFIX.into()]),
@@ -1506,13 +1501,11 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
     let steps = vec![
         token_step(slots[0]),
         Step {
-            name: Some("not_found".into()),
             when: None,
             action: Action::Answer(Terminal::Error(Status::NOT_FOUND), slots[1]),
         },
     ];
     SitePlan {
-        name: TOKENS_SITE.into(),
         headers: Box::new([]),
         routes: Block {
             kind: BlockKind::Seq,
@@ -1547,7 +1540,6 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
         steps.push(token_step(slots[1]));
     }
     steps.push(Step {
-        name: Some("redirect_http".into()),
         when: None,
         action: Action::Answer(
             Terminal::Redirect {
@@ -1558,7 +1550,6 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
         ),
     });
     SitePlan {
-        name: REDIRECT_SITE.into(),
         headers: Box::new([]),
         routes: Block {
             kind: BlockKind::Seq,
