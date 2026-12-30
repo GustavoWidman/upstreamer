@@ -669,7 +669,23 @@ fn framed(v: &[u8]) -> Option<(&[u8], &[u8])> {
     tail.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
+/// Writes the values of a field so that requests which mean the same write the same, and returns
+/// whether the request has the field. One spelled otherwise is written with its name, since some
+/// origins read it as the field and others ignore it. No value has a line break.
 fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bool {
+    let mut present = values(request, name, sink);
+    if name != b"accept-encoding" {
+        for (spelled, value) in request.respelled(name) {
+            present = true;
+            for part in [b"\n", spelled, b":", value] {
+                sink(part);
+            }
+        }
+    }
+    present
+}
+
+fn values(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bool {
     let fold = match name {
         b"accept-encoding" => {
             let reduced = AcceptEncoding::of(request);
@@ -682,7 +698,7 @@ fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bo
         b"accept" => false,
         _ => {
             let mut present = false;
-            for line in request.values_read_as(name) {
+            for line in request.values_named(name) {
                 if present {
                     sink(b", ");
                 }
@@ -695,7 +711,7 @@ fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bo
     let mut present = false;
     let mut last = None;
     let (mut comma, mut space) = (false, false);
-    for line in request.values_read_as(name) {
+    for line in request.values_named(name) {
         present = true;
         let (mut quoted, mut escaped) = (false, false);
         for &b in line {
