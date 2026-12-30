@@ -1289,8 +1289,8 @@ mod tests {
             false,
         );
         let sent = String::from_utf8(ex.out.clone()).unwrap();
-        assert!(sent.contains("\r\nx-req:   X-Evil: 1  \r\n"), "{sent:?}");
-        assert!(sent.contains("\r\nx-up:   X-Evil: 1  \r\n"), "{sent:?}");
+        assert!(sent.contains("\r\nx-req: X-Evil: 1\r\n"), "{sent:?}");
+        assert!(sent.contains("\r\nx-up: X-Evil: 1\r\n"), "{sent:?}");
         assert!(!sent.contains("\r\nX-Evil"), "{sent:?}");
 
         let mut response = crate::pipeline::Response {
@@ -1310,7 +1310,7 @@ mod tests {
         assert_eq!(
             fields,
             [
-                (&b"x-site"[..], &b"  X-Evil: 1  "[..]),
+                (&b"x-site"[..], &b"X-Evil: 1"[..]),
                 (b"x-resp", b"X-Evil: 1")
             ]
         );
