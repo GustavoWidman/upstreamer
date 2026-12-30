@@ -59,6 +59,7 @@ RULES = [
     ("*.md", set()),
     ("docs/*", set()),
     ("LICENSE", set()),
+    (".github/dependabot.yml", set()),
     ("*.gitignore", set()),
     ("justfile", set()),
     ("scripts/*", set()),

@@ -1,0 +1,63 @@
+# Weekly updates: one pull request for each kind, and one for each new major version of a crate, so
+# that an update that needs work holds up no other. They are labeled `no-release`: what they bring
+# ships with the next release.
+#
+# These move by hand:
+# - bench/ and the nixpkgs-bench input, which stay what the published numbers were measured with.
+# - Epitaph, whose input, crate and release hash (nix/tests/epitaph.nix) name one version.
+# - Rust, whose version (rust-toolchain.toml) has a hash in nix/toolchain.nix.
+# - The commit of the patched quinn-proto (Cargo.toml).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/fuzz"]
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: America/Sao_Paulo
+    allow:
+      - dependency-type: all
+    ignore:
+      - dependency-name: epitaph
+    groups:
+      crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    labels: [no-release]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: America/Sao_Paulo
+    ignore:
+      - dependency-name: epitaph
+      - dependency-name: nixpkgs-bench
+    groups:
+      inputs:
+        patterns: ["*"]
+    labels: [no-release]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/**"]
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: America/Sao_Paulo
+    groups:
+      actions:
+        patterns: ["*"]
+    labels: [no-release]
+    commit-message:
+      prefix: build
+      include: scope
