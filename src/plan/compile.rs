@@ -480,8 +480,8 @@ impl<'s> Compiler<'s> {
             Folded::Always => None,
             Folded::Cond(c) => Some(c),
         };
-        if uses_captures && let (Some(cond), [(regex, _)]) = (&mut when, &*sources) {
-            mark_captures(cond, *regex);
+        if !uses_captures && let Some(cond) = &mut when {
+            leave_captures(cond);
         }
         let Some(action) = action else { return };
         match action {
@@ -991,7 +991,7 @@ impl<'s> Compiler<'s> {
             }
             test(Test::PathRegex {
                 regex,
-                captures: false,
+                captures: sources.is_some(),
             });
         }
         if let Some(methods) = &m.method {
@@ -1063,14 +1063,14 @@ impl<'s> Compiler<'s> {
                 let value = self.template(value, &at.at("value"), scope);
                 let regex = self.regex(src, &at.at("regex"));
                 if let (Some(value), Some((regex, groups))) = (value, regex) {
-                    if let Some(s) = sources {
-                        s.push((regex, groups));
-                    }
                     parts.push(Folded::Cond(Cond::Test(Test::ValueRegex {
                         value,
                         regex,
-                        captures: false,
+                        captures: sources.is_some(),
                     })));
+                    if let Some(s) = sources {
+                        s.push((regex, groups));
+                    }
                 }
             }
             (Some(_), _, _) => self.error(
@@ -1493,13 +1493,13 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
 
 const REDIRECT_SITE: &str = "HTTP->HTTPS redirect";
 
-fn mark_captures(cond: &mut Cond, regex: RegexId) {
+/// Matches without keeping the groups, for a step that reads none.
+fn leave_captures(cond: &mut Cond) {
     match cond {
-        Cond::Test(Test::PathRegex { regex: r, captures })
-        | Cond::Test(Test::ValueRegex {
-            regex: r, captures, ..
-        }) if *r == regex => *captures = true,
-        Cond::All(items) => items.iter_mut().for_each(|c| mark_captures(c, regex)),
+        Cond::Test(Test::PathRegex { captures, .. } | Test::ValueRegex { captures, .. }) => {
+            *captures = false;
+        }
+        Cond::All(items) => items.iter_mut().for_each(leave_captures),
         _ => {}
     }
 }
