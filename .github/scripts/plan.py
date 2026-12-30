@@ -16,7 +16,8 @@ import re
 import subprocess
 import sys
 
-# The NixOS VM tests, by the names of the flake's checks. vm-upgrade is two of them.
+# The NixOS VM tests, by the names of the flake's checks. vm-upgrade is two of them, and
+# nix/tests/upgrade-release.py, which needs no VM.
 VMS = {
     "vm-upgrade",
     "vm-acme",
