@@ -253,14 +253,10 @@ pub(crate) fn storable(
     };
     let validate = control.no_cache || lifetime.is_none();
     let lifetime = lifetime.unwrap_or(0);
-    if (validate || initial_age >= lifetime) && validators(head, received).is_none() {
+    let stale = initial_age >= lifetime;
+    if (validate || stale) && validators(head, received).is_none() {
         return Storable::No { for_everyone: true };
     }
-
-    let said = stated.is_some() || control.no_cache;
-    let reused = !validate && lifetime > 0;
-    let tagged = || validators(head, received).is_some_and(|v| v.etag.is_some());
-    let stated = said && (reused || tagged());
 
     // RFC 9111 §4.2.4: these forbid serving it stale, whatever else allows it.
     let never_stale = validate || control.revalidate;
@@ -272,16 +268,28 @@ pub(crate) fn storable(
         None if lifetime == 0 || control.s_maxage.is_some() => 0,
         None => default.min(FOREVER),
     };
+    let while_revalidate = stale_for(
+        control.stale_while_revalidate,
+        defaults.stale_while_revalidate,
+    );
+    let if_error = stale_for(control.stale_if_error, defaults.stale_if_error);
+
+    let said = stated.is_some() || control.no_cache;
+    let reused = !validate && !stale;
+    // The config's word for serving it stale is not the origin's for sharing it unconfirmed.
+    let confirmed = || {
+        let ours = control.stale_while_revalidate.is_none() && while_revalidate > 0
+            || control.stale_if_error.is_none() && if_error > 0;
+        !ours && validators(head, received).is_some_and(|v| v.etag.is_some())
+    };
+    let stated = said && (reused || confirmed());
     let freshness = Freshness {
         date: date.unwrap_or(received),
         received,
         initial_age,
         lifetime,
-        stale_while_revalidate: stale_for(
-            control.stale_while_revalidate,
-            defaults.stale_while_revalidate,
-        ),
-        stale_if_error: stale_for(control.stale_if_error, defaults.stale_if_error),
+        stale_while_revalidate: while_revalidate,
+        stale_if_error: if_error,
         validate,
         stated,
         authorized: said && control.authorized(),

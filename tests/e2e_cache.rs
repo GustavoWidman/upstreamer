@@ -333,6 +333,48 @@ fn a_body_that_the_origin_cut_short_or_ends_by_closing_is_not_stored() {
     }
 }
 
+/// A lifetime that is over before the response comes gives it to no one else, and neither do the
+/// config's words on stale responses.
+#[test]
+fn what_arrives_stale_is_no_page_for_everyone() {
+    let origin = Noting::answering(|request| {
+        let known = ["if-modified-since", "if-none-match"];
+        if known.iter().any(|name| request.header(name).is_some()) {
+            return answer("304 Not Modified", "Age: 100", "");
+        }
+        let validator = match request.line().contains("tagged") {
+            true => "ETag: \"1\"",
+            false => "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT",
+        };
+        let user = request.header("cookie").unwrap_or("nobody");
+        let lines = format!("Cache-Control: max-age=5\nAge: 100\n{validator}");
+        ok(&lines, user)
+    });
+    for (cache, path) in [
+        (json!(true), "/"),
+        (json!({ "staleWhileRevalidate": "1h" }), "/"),
+        (json!({ "staleWhileRevalidate": "1h" }), "/tagged"),
+        (json!({ "staleIfError": "1h" }), "/tagged"),
+    ] {
+        let proxy = origin.cached(cache.clone());
+        for user in ["user=alice", "user=bob"] {
+            let page = get(&proxy, path, &format!("Cookie: {user}"));
+            assert_eq!(page.text(), user, "{cache} {path}");
+        }
+    }
+    let proxy = origin.cached(json!(true));
+    let before = origin.count();
+    for asked in 1..4 {
+        let page = get(&proxy, "/tagged", "Cookie: user=alice");
+        assert_eq!(page.text(), "user=alice");
+        assert_eq!(
+            origin.count(),
+            before + asked,
+            "the tag is confirmed at each use"
+        );
+    }
+}
+
 #[test]
 fn ttl_covers_what_the_origin_leaves_open() {
     let origin = Noting::answering(|request| {

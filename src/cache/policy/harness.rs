@@ -137,8 +137,7 @@ fn check_storable(
     };
     assert!(asked.store && (fresh.authorized || !asked.authorization));
     if asked.cookie {
-        let timed = fresh.lifetime > 0 && !fresh.validate;
-        assert!(timed || head.fields.get(Known::ETag).is_some());
+        assert!(!fresh.never_fresh() || head.fields.get(Known::ETag).is_some());
     }
     let none = Defaults {
         ttl: None,

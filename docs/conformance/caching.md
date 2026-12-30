@@ -70,12 +70,13 @@ client is tested through the running program.
 
 `ttl` is stricter than the RFC, which has nothing on cookies: a response stored because of `ttl` is
 neither stored for nor used for a request with a Cookie of the client's own. The RFC leaves it to
-the origin to say `private`, but an origin that says nothing has not been asked. A lifetime from
-the origin covers such requests, as in the RFC: `responses_to_requests_with_a_cookie`; *any
-exchange*; `e2e::ttl_does_not_cover_requests_with_a_cookie`,
-`e2e::a_lifetime_of_the_origins_covers_requests_with_a_cookie`. A response to be validated at each
-use covers them only with an ETag. With a date alone, a 304 to one user's cookie says that this
-user's page has not changed since, not that the stored one is theirs:
+the origin to say `private`, but an origin that says nothing has not been asked. A lifetime from the
+origin covers such requests, as in the RFC: `responses_to_requests_with_a_cookie`; *any exchange*;
+`e2e::ttl_does_not_cover_requests_with_a_cookie`,
+`e2e::a_lifetime_of_the_origins_covers_requests_with_a_cookie`. One whose lifetime is over when it
+comes covers none: `e2e_cache::what_arrives_stale_is_no_page_for_everyone`. A response to be
+validated at each use covers them only with an ETag. With a date alone, a 304 to one user's cookie
+says that this user's page has not changed since, not that the stored one is theirs:
 `e2e::a_response_to_be_validated_by_its_date_is_for_one_user`.
 
 ### §4, §4.1 Reuse and Vary

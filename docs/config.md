@@ -632,8 +632,9 @@ about it at each use. These are never stored:
   says `public`, `s-maxage` or `must-revalidate`; a stored response without that never answers such
   a request;
 - the answer to a request with a `Cookie` of the client's, unless the origin itself gives it a
-  lifetime, or has it validated at each use (`no-cache`, `max-age=0`) and names it with an `ETag`. A
-  `Last-Modified` is not enough, since it does not tell one user's page from another's;
+  lifetime that is not over when it arrives, or has it validated at each use (`no-cache`,
+  `max-age=0`) and names it with an `ETag`. A `Last-Modified` is not enough, since it does not tell
+  one user's page from another's;
 - the answer to a request with `Range` (but see [`slice`](#files-in-slices)), `Cache-Control:
   no-store`, `If-Match`, `If-Unmodified-Since` or a body, and an upgraded connection;
 - an event stream, a body larger than `maxObject`, except in slices, and a body that was cut short
