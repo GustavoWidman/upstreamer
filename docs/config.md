@@ -242,7 +242,7 @@ These let the next step run. They take effect in the order the config lists them
 |---|---|---|
 | `set` | `{ name = template, ... }` | assigns variables. All templates of one `set` see the variables as they were before it |
 | `rewrite` | template | replaces the path (and the query, when the template contains a `?`). Starts with `/` |
-| `stripPrefix` | literal path | removes the prefix from the path and from the target sent upstream |
+| `stripPrefix` | literal path | removes the prefix from the path and from the target sent upstream, which then starts with one slash |
 | `tryFiles` | `{ root, paths }` | rewrites the path to the first of `paths` that exists under `root`. No change if none |
 | `headers` | `{ Name = template or false }` | response header edits, applied after the handler wrote its headers |
 | `requestHeaders` | `{ Name = template or false }` | request header edits, before the handler runs |
