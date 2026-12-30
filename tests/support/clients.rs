@@ -1,5 +1,6 @@
 use super::{PATIENCE, Reserved};
 use bytes::{Buf, Bytes};
+use h3::error::{Code, StreamError};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -265,7 +266,7 @@ impl H3 {
             .send_request(request)
             .await
             .map_err(|e| e.to_string())?;
-        stream.finish().await.map_err(|e| e.to_string())?;
+        finish(&mut stream).await?;
         Ok(async move {
             let response = stream.recv_response().await.map_err(|e| e.to_string())?;
             let mut body = Vec::new();
@@ -297,7 +298,7 @@ impl H3 {
             .send_request(request)
             .await
             .map_err(|e| e.to_string())?;
-        stream.finish().await.map_err(|e| e.to_string())?;
+        finish(&mut stream).await?;
         let response = loop {
             let response = stream.recv_response().await.map_err(|e| e.to_string())?;
             if !response.status().is_informational() {
@@ -347,6 +348,17 @@ impl H3 {
 
     pub fn uri(&self, path: &str) -> String {
         format!("https://{}{path}", self.authority)
+    }
+}
+
+/// Ends a request. A server that answers one from its head may ask the client to stop sending
+/// before the end is written (RFC 9114 section 4.1): the response is still there to read.
+async fn finish(
+    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+) -> Result<(), String> {
+    match stream.finish().await {
+        Err(StreamError::RemoteTerminate { code, .. }) if code == Code::H3_NO_ERROR => Ok(()),
+        ended => ended.map_err(|e| e.to_string()),
     }
 }
 
