@@ -1,6 +1,7 @@
 mod engine;
 mod frame;
 mod hpack;
+mod inbox;
 mod task;
 mod wake;
 
@@ -14,7 +15,7 @@ use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange};
 use crate::interim::Interim;
 use crate::log::debug;
-use crate::msg::{Known, Method, ResponseHead, Status};
+use crate::msg::{Fields, Known, Method, ResponseHead, Status};
 use crate::net::Transport;
 use crate::net::buf::SMALL;
 use crate::pipeline::{self, Response};
@@ -623,6 +624,10 @@ impl H2Body<'_> {
 
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         Ok(poll_fn(|_| self.conn.engine.borrow_mut().read(self.slot)).await)
+    }
+
+    pub fn take_trailers(&mut self) -> Option<Box<Fields>> {
+        self.conn.engine.borrow_mut().take_trailers(self.slot)
     }
 }
 

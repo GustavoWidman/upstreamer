@@ -57,7 +57,7 @@ enum Sent {
     },
 }
 
-fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     frame::put_head(&mut out, payload.len(), kind, flags, stream);
     out.extend_from_slice(payload);
@@ -89,12 +89,12 @@ fn block(fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-fn headers(stream: u32, fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
+pub(super) fn headers(stream: u32, fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
     let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
     frame(frame::HEADERS, flags, stream, &block(fields))
 }
 
-fn data(stream: u32, len: usize, end_stream: bool) -> Vec<u8> {
+pub(super) fn data(stream: u32, len: usize, end_stream: bool) -> Vec<u8> {
     let flags = if end_stream { frame::END_STREAM } else { 0 };
     frame(frame::DATA, flags, stream, &vec![b'd'; len])
 }
@@ -103,11 +103,11 @@ fn rst_stream(stream: u32) -> Vec<u8> {
     frame(frame::RST_STREAM, 0, stream, &8u32.to_be_bytes())
 }
 
-fn window_update(stream: u32, by: u32) -> Vec<u8> {
+pub(super) fn window_update(stream: u32, by: u32) -> Vec<u8> {
     frame(frame::WINDOW_UPDATE, 0, stream, &by.to_be_bytes())
 }
 
-fn settings(values: &[(u16, u32)]) -> Vec<u8> {
+pub(super) fn settings(values: &[(u16, u32)]) -> Vec<u8> {
     let mut out = Vec::new();
     frame::put_settings(&mut out, values);
     out

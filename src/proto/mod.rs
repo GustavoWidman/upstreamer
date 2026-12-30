@@ -4,6 +4,7 @@ pub(crate) mod h3;
 mod head;
 mod huffman;
 mod qpack;
+pub(crate) mod trailers;
 
 use crate::exchange::Exchange;
 use crate::msg::{Status, spells};
