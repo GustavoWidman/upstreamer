@@ -204,16 +204,13 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
     layout = {p.name: p for p in machine.layouts}[profile]
     kernels = sorted({h["kernel"] for h in hosts})
     systems = sorted({h["system"] for h in hosts if h.get("system")})
-    clears = any(h.get("clears_heap") for h in hosts)
     tools = sessions[-1]["tools"] if sessions else {}
     lines = ["## The machine", "",
              f"`{name}` is {machine.is_a}"
              + (f" running {' and '.join(systems)}" if systems else "")
              + (f" with Linux {' and '.join(kernels)}" if kernels else "")
-             + f". {machine.cpus} Every CPU runs the performance governor with turbo on, and the kernel's BPF JIT is on."
-             + (" The kernel zeroes memory as it allocates it (`init_on_alloc=1`), which costs a busy proxy about a "
-                "fifth of its rate." if clears else "")
-             + " Each role has CPUs of its own, pinned with `taskset`:", "",
+             + f". {machine.cpus} Every CPU runs the performance governor with turbo on, and the kernel's BPF JIT is on. "
+             "Each role has CPUs of its own, pinned with `taskset`:", "",
              *_table(["role", "CPUs"], "ll", [["proxy", t.cpuranges(layout.proxy)],
                                               ["origin", t.cpuranges(layout.origin)],
                                               ["load generator", t.cpuranges(layout.loadgen)]]),
