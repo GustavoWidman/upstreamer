@@ -9,7 +9,7 @@ use upstreamer::{
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod crypto_heap {
+mod aws_lc_on_mimalloc {
     use libmimalloc_sys::{mi_free, mi_malloc_aligned, mi_usable_size};
     use std::ffi::{c_char, c_int, c_void};
 
@@ -155,7 +155,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    crypto_heap::install();
+    aws_lc_on_mimalloc::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
         Ok(Command::Help) => {

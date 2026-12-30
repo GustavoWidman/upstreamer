@@ -19,6 +19,7 @@ use super::{
 use crate::config::{self, Config, Document, Format, OneOrMany};
 use crate::encode::{Encoding, EncodingSet};
 use crate::msg::{HeaderName, Status};
+use crate::proto::h1::codec::MAX_HEADER_FIELDS;
 use regex_automata::meta::Regex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -223,7 +224,6 @@ impl<'s> Compiler<'s> {
     }
 
     fn limits(&mut self, limits: &config::Limits) {
-        const MAX_HEADER_FIELDS: u16 = 256;
         if let Some(n) = limits.max_header_fields.filter(|&n| n > MAX_HEADER_FIELDS) {
             let at = Where {
                 file: None,

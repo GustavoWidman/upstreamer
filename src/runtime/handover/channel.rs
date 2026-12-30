@@ -12,6 +12,7 @@ use tokio::io::unix::AsyncFd;
 use zeroize::Zeroizing;
 
 pub(crate) const FDS: usize = 2;
+const ROOM_TO_SEE_TOO_MANY_FDS: usize = 16;
 
 const ACCEPTED: u8 = b'A';
 const REFUSED: u8 = b'R';
@@ -161,7 +162,7 @@ fn invalid(what: String) -> io::Error {
 }
 
 fn receive(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
-    let mut control = [0u64; 16];
+    let mut control = [0u64; ROOM_TO_SEE_TOO_MANY_FDS];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
