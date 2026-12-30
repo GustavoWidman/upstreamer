@@ -2,14 +2,14 @@
 
 Measures upstreamer against the popular reverse proxies on one Linux host, with
 every tool pinned by the flake. It decides performance claims, so each run
-records enough to answer, after the fact: what limited it, whether every
-request succeeded and reached the origin, whether the load generator or the
-origin was the bottleneck, and whether the host was disturbing it.
+records whether the proxy, the load generator or the origin limited it, whether
+every request succeeded and reached the origin, and whether the host disturbed
+it.
 
-Run it on Linux only: the x86_64 bench VM with the `fleet` and `wide`
-profiles, or a 2-vCPU aarch64 host (the fleet's own hardware) with the `pair`
-profile. Never benchmark on macOS. On aarch64 the toolchain has no wrk2, which
-does not build there, so only closed-loop runs work.
+Run it on Linux only, never on macOS: the x86_64 bench VM with the `fleet` and
+`wide` profiles, or a 2-vCPU aarch64 host (the fleet's own hardware) with the
+`pair` profile. wrk2 does not build on aarch64, so only closed-loop runs work
+there.
 
 ## Commands
 
@@ -27,11 +27,11 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- report [--label baseline]` | Re-summarizes the stored JSONL. |
 | `nix run .#bench -- tuning` | Every server's version, settings applied, sources and n/a reasons. |
 | `nix run .#bench -- run --paths lan,inet --scenarios h1-tls,h3` | The same matrix over emulated network paths (see [Network paths](#network-paths)), one after the other. |
-| `nix run .#bench -- netcheck` | Builds each emulated path and proves it does what it claims: see [netcheck](#netcheck). |
+| `nix run .#bench -- netcheck` | Builds each emulated path and checks that it does what it claims: see [netcheck](#netcheck). |
 | `nix run .#bench -- client --servers upstreamer,nginx --paths lan,inet --ladder 1000x6` | Replays a browser-shaped trace open loop with bench/client and climbs the offered rate until a server stops sustaining it: see [Open-loop client](#open-loop-client). |
 | `nix run .#bench -- calibrate --profile fleet` | Measures bench/client's own ceiling against its sink on each mix cell and writes the cell's ladder to `bench/ladders.json`: see [Mix cells](#mix-cells). |
 | `nix run .#bench -- mix --profile fleet` | Every server climbs every mix cell's ladder, three interleaved repetitions. |
-| `nix run .#bench -- full --plan` | The whole benchmark in one command: netcheck, calibration where a ladder is missing, the mix cells, the micro-scenarios on `lan` and idle-tls. `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. See [The full run](#the-full-run). |
+| `nix run .#bench -- full --plan` | The whole benchmark in one command: see [The full run](#the-full-run). `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. |
 | `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
 `--scenarios` takes a comma list of scenarios and of these groups: `all`, `core`
@@ -47,11 +47,11 @@ req/s}}`), `--paths` (network path profiles, default `loopback`).
 
 ## Topology
 
-One host, three roles on disjoint vCPU sets, pinned with `taskset`. Each role
-runs in its own transient systemd user scope, so CPU seconds and peak memory
-come from its cgroup and cover every process and thread it spawns.
-A server can undo the pinning by setting an affinity of its own, so once it
-answers, the harness reads which CPUs its threads may run on, and the run fails
+The proxy, the origin and the load generator share one host, on disjoint vCPU
+sets, pinned with `taskset`. Each role runs in its own transient systemd user
+scope, so CPU seconds and peak memory come from its cgroup and cover every
+process and thread it spawns. A server can set an affinity of its own. Once it
+answers, the harness reads which CPUs its threads may run on and fails the run
 when one is not the role's.
 
 | Profile | proxy | origin | load generator | spare (client-heavy scenarios) |
@@ -61,20 +61,23 @@ when one is not the role's.
 | `single` | 2 | 4-6 | 7-10 | 11-12 (sensitivity check only) |
 | `pair` | 1 | 0 | 0 | none (2-vCPU hosts) |
 
-`fleet` mirrors the 2-core production hosts. `wide` is 3 proxy vCPUs because
-the bench VM's 16 vCPUs share a power-limited 8-core mobile CPU: at 8 busy
-vCPUs a pinned spin loop runs at 0.68 of its single-vCPU speed and the
-whole VM delivers about 5.5 single-vCPU equivalents. Measured with nginx on
-`h1`: 3 proxy vCPUs gave 76k req/s with no steal on the proxy and 20% idle
-left on the origin. 4 gave 87k, but with 10% steal on the proxy's vCPUs and
-the origin under 10% idle, so the number measured the host. 6 and 8 fell to
-72k and 74k.
-`pair` is for a host with 2 vCPUs: every server runs one worker on vCPU 1,
-and the origin, the load generator and the harness itself share vCPU 0. Its
+`fleet` mirrors the 2-core production hosts.
+
+`wide` is 3 proxy vCPUs because the bench VM's 16 vCPUs share a power-limited
+8-core mobile CPU. At 8 busy vCPUs a pinned spin loop runs at 0.68 of its
+single-vCPU speed and the whole VM delivers about 5.5 single-vCPU equivalents.
+Measured with nginx on `h1`, 3 proxy vCPUs gave 76k req/s with no steal on the
+proxy and 20% idle left on the origin. 4 gave 87k, but with 10% steal on the
+proxy's vCPUs and the origin under 10% idle, so the number measured the host. 6
+and 8 fell to 72k and 74k.
+
+`pair` is for a host with 2 vCPUs. Every server runs one worker on vCPU 1, and
+the origin, the load generator and the harness itself share vCPU 0. Its
 `loadgen_saturated` and `origin_saturated` flags both read vCPU 0, so they say
-the client side, not the proxy, set the number; compare against `direct` on
-`h1` for the client side's own ceiling. Its quiet gate and `foreign_load`
-limit are 0.2 cores, since 1.5 foreign cores would be most of the host.
+that the client side, not the proxy, set the number. `direct` on `h1` gives the
+client side's own ceiling. The quiet gate and the `foreign_load` limit of `pair`
+are 0.2 cores, since 1.5 foreign cores would be most of the host.
+
 `custom:p=2-3:o=4-6:l=7-8` builds an ad-hoc layout for harness checks.
 
 Each host has its own layout, picked by hostname (`MACHINES` in
@@ -84,8 +87,8 @@ online, a proxy thread that shares its core with another role, or a CPU on a
 governor other than performance.
 
 `desktop-nixos` is a bare-metal Intel i9-13900K: P-cores are CPUs 0-15 as SMT
-sibling pairs (0,1), (2,3), ..., E-cores are CPUs 16-31. Runs set every CPU to
-the performance governor and leave turbo on.
+sibling pairs (0,1), (2,3), ..., E-cores are CPUs 16-31. `setup-host.sh` sets every
+CPU to the performance governor and leaves turbo on.
 
 | Profile | proxy | origin | load generator |
 |---|---|---|---|
@@ -93,16 +96,17 @@ the performance governor and leave turbo on.
 | `wide` | 2, 4, 6, 8 | 10-15 | 16-31 |
 | `single` | 2 | 10-15 | 16-31 |
 
-The proxy runs one thread per P-core and the sibling (3, 5, 7, 9) stays idle,
-so it never shares a core. P-core 0 (CPUs 0, 1) is left to the harness, which
-is started there with `taskset -c 0,1`. The origin has three whole P-cores and
-the load generator every E-core, with no spare set. Measured on this layout:
-direct-to-origin `h1` reaches 811k req/s with the origin saturated, against
-451k for the best proxy in `wide`. In `static-h2`, h2load takes 4.46M req/s
-from upstreamer in `wide` with 23% of the E-cores idle. Two `wide` cells reach
-the client side's ceiling: in `tls-handshake`, oha saturates the E-cores against
-lighttpd, and in `h2-tls`, the origin saturates under upstreamer at 691k req/s.
-The report flags each of these cells.
+The proxy runs one thread per P-core and the sibling (3, 5, 7, 9) stays idle, so
+it never shares a core. P-core 0 (CPUs 0, 1) is left to the harness, which is
+started there with `taskset -c 0,1`. The origin has three whole P-cores and the
+load generator every E-core, with no spare set.
+
+Measured on this layout, direct-to-origin `h1` reaches 811k req/s with the
+origin saturated, against 451k for the best proxy in `wide`. In `static-h2`,
+h2load takes 4.46M req/s from upstreamer in `wide` with 23% of the E-cores idle.
+Two `wide` cells reach the client side's ceiling, and the report flags each of
+them. In `tls-handshake`, oha saturates the E-cores against lighttpd. In
+`h2-tls`, the origin saturates under upstreamer at 691k req/s.
 
 `bench-epyc-7443p` is a rented server with one AMD EPYC 7443P: 24 cores in
 four groups of six (0-5, 6-11, 12-17, 18-23), each with an L3 cache of its own,
@@ -120,13 +124,16 @@ its group stay idle, so no other role uses its L3 cache.
 The origin (`bench/origin`) is a small HTTP/1.1 server: one thread per vCPU,
 each with its own `SO_REUSEPORT` listener per address. It answers on two
 addresses (ports 18080 and 18081), the second for the scenarios that balance
-over two origins. `GET /bytes/<n>` returns n bytes, `GET /cache/<id>/<n>`
-returns n bytes with `Cache-Control: public, max-age=3600`, `Date` and a strong
-ETag made of the id and the size, `GET /page/<id>/<n>` returns n bytes of HTML with
-the same headers, which compress as a web page does, request bodies
-(Content-Length or chunked) are read and discarded, and `/__stats` reports
-request and byte counters, with the requests each address took, which the
-harness reads around every measured window.
+over two origins.
+
+- `GET /bytes/<n>` returns n bytes.
+- `GET /cache/<id>/<n>` returns n bytes with `Cache-Control: public,
+  max-age=3600`, `Date` and a strong ETag made of the id and the size.
+- `GET /page/<id>/<n>` returns n bytes of HTML that compress as a web page does,
+  with the same headers.
+- Request bodies (Content-Length or chunked) are read and discarded.
+- `/__stats` reports request and byte counters, with the requests each address
+  took. The harness reads it around every measured window.
 
 ### A new machine
 
@@ -150,8 +157,8 @@ its own. A ladder counts only on the machine it was measured on, so the first
 
 `--paths` picks the network between the load generator, the proxy and the
 origin. The default, `loopback`, puts every role on 127.0.0.1 in the host's own
-namespaces: 65,536-byte packets, no delay, no loss. Every other path puts each
-role in a network namespace of its own and joins them with two veth links:
+namespaces. Every other path puts each role in a network namespace of its own
+and joins them with two veth links:
 
     client [edge] ---- [edge] proxy [back] ---- [back] origin
            10.71.0.2          10.71.0.1  10.72.0.1      10.72.0.2
@@ -164,56 +171,57 @@ role in a network namespace of its own and joins them with two veth links:
 | `inet-tail` | 1,500 | 80 ms | 0.2% | Facebook IMC 2019: p80 MinRTT under 78 ms; FCC Measuring Broadband America 2023: at peak hours at least 85% of every ISP's panelists lose under 0.4% of a round trip's probes |
 | `custom:rtt=20:loss=1:mtu=1500` | as given | as given | as given | for harness checks |
 
-The edge link carries the path's MTU, delay and loss, as the path from users
-to the proxy does. The backend link carries the MTU and nothing more, like
-origins in containers behind a bridge on the proxy's host. The proxy's
-namespace forwards between the two, so `direct` crosses the same edge link.
-Every server sees the same network: the paths change nothing in their
-configs except the addresses they listen on, proxy to and trust.
+There is no mobile path, since no recent published split between fixed and
+mobile round trips was found.
 
-The client's namespace sets `net.ipv4.tcp_tw_reuse=1`: a local port whose
+The edge link stands for the path from users to the proxy and carries the path's
+MTU, delay and loss. The backend link stands for origins in containers behind a
+bridge on the proxy's host and carries the MTU alone. The proxy's namespace
+forwards between the two, so `direct` crosses the same edge link. A path changes
+nothing in a server's config except the addresses it listens on, proxies to and
+trusts.
+
+The client's namespace sets `net.ipv4.tcp_tw_reuse=1`, so a local port whose
 connection closed more than a second ago takes a new one. Linux does this on
-loopback by default and not on other links. oha connects from one address, so
-in `tls-handshake` a server that lets the client close first (nginx, lighttpd,
-sozu) would leave it without free ports after two or three seconds. The
-proxy's and the origin's namespaces keep the kernel's defaults.
+loopback by default and not on other links. oha connects from one address, so in
+`tls-handshake` a server that lets the client close first (nginx, lighttpd,
+sozu) would leave it without free ports after two or three seconds. The proxy's
+and the origin's namespaces keep the kernel's defaults.
 
-`inet-tail`'s loss is the path's own: what a light flow loses, as the FCC's
-panel measures it by echoing about 2,000 small UDP packets an hour from each
-home. Under 0.4% over a round trip at p80 is under 0.2% each way. A TCP
-retransmission rate is a different number: Google's QUIC paper (SIGCOMM 2017)
-reports 2% at p80, but from video playbacks, bulk flows that fill a bottleneck's
-buffer and lose their own packets. The emulated path has no bottleneck, so
-loss imposed on every packet at that rate would hold each TCP flow near
-1 Mbit/s at 80 ms, the Mathis limit, whatever the server. Google's web traffic
+`inet-tail`'s loss is what a light flow loses, drawn for each packet on its own
+(Bernoulli). The FCC's panel measures it by echoing about 2,000 small UDP
+packets an hour from each home, and under 0.4% over a round trip at p80 is under
+0.2% each way. A TCP retransmission rate is a different number. Google's QUIC
+paper (SIGCOMM 2017) reports 2% at p80, but from video playbacks, bulk flows
+that fill a bottleneck's buffer and lose their own packets. The emulated path
+has no bottleneck. Losing 2% of every flow's packets would hold each TCP flow
+near 1 Mbit/s at 80 ms, the Mathis limit, whatever the server, and 23% of the
+mix's responses would lose a packet. At 0.2%, 4.3% do. Google's web traffic
 agrees with the lower figure (Flach et al., SIGCOMM 2013): its average
-retransmission rate was 2.5%, yet only 6.1% of HTTP replies saw any loss. At 2%
-on every packet 23% of the mix's responses would lose one; at 0.2%, 4.3% do.
+retransmission rate was 2.5%, yet only 6.1% of HTTP replies saw any loss.
 
 Delay and loss come from netem on both ends of the edge link, half the round
 trip each way. netem draws loss once per packet it is handed, and a GSO packet
-stands for up to 64 wire packets, so netem sits under a tbf whose bucket holds
-one full-size frame: tbf cuts every GSO packet into MTU-sized frames before
+stands for up to 64 wire packets. So netem sits under a tbf whose bucket holds
+one full-size frame. tbf cuts every GSO packet into MTU-sized frames before
 netem sees it, and its 1 Tbit/s rate never shapes. Loss then falls on wire
-packets whatever a server batches. A path without delay or loss has no qdisc:
-GSO packets cross the veth whole, as a NIC with TSO and GRO delivers them.
+packets whatever a server batches. A path without delay or loss has no qdisc,
+and GSO packets cross the veth whole, as a NIC with TSO and GRO delivers them.
 
-A qdisc is one lock, which every CPU that sends would wait for, the proxy's
-behind the load generator's too: with one on each end of the link, `direct`
-ended at 54,000 requests/s over HTTP/2 on `inet` on the bench host while a third
-of the load generator's CPU time was idle. Each end therefore has 16 transmit
+A qdisc is one lock, and every CPU that sends waits for it, the proxy's behind
+the load generator's too. With one qdisc on each end of the link, `direct` ended
+at 54,000 requests/s over HTTP/2 on `inet` on the bench host while a third of
+the load generator's CPU time was idle. Each end therefore has 16 transmit
 queues with a tbf and a netem of their own under `mq`, and a flow keeps to one
 of them by its hash.
 
 No root is needed. A holder process (`harness/netns.py`) creates a user
-namespace that maps the invoking user to its root, the three network
-namespaces, and a nested user namespace that maps the user to itself. `ip` and
-`tc` run as root of the first. Each server, origin and load generator joins
-its role's network namespace and then the nested user namespace just before
-it executes, so it runs under the user's own uid with no capability. The
-systemd user scope, the `taskset` pinning and the cgroup accounting are those
-of a loopback run: joining a namespace changes neither the process nor its
-cgroup.
+namespace that maps the invoking user to its root, the three network namespaces,
+and a nested user namespace that maps the user to itself. `ip` and `tc` run as
+root of the first. Each server, origin and load generator joins its role's
+network namespace and then the nested user namespace just before it executes, so
+it runs under the user's own uid with no capability. The systemd user scope, the
+`taskset` pinning and the cgroup accounting are those of a loopback run.
 
 The host must provide what an unprivileged namespace cannot load itself: the
 `veth` module, and `sch_tbf` and `sch_netem` for paths with delay or loss. The
@@ -222,33 +230,31 @@ of those it lacks. It never changes host settings, so a kernel that forbids
 unprivileged user namespaces, or their network administration (Ubuntu's
 `kernel.apparmor_restrict_unprivileged_userns`), stops it with that reason.
 
-Each run reads the edge qdiscs' and links' counters and the host's input
-backlog drops around its measured window and keeps them in the record under
-`network`. netem's drops in each direction must stay within the configured
-loss plus four standard deviations (binomial), else the run is flagged
-`netem_overdrop`; any drop by a link, by tbf or by a CPU's input backlog flags
-it `packet_drops`. Both make the run invalid.
+Each run reads the edge qdiscs' and links' counters and the host's input backlog
+drops around its measured window and keeps them in the record under `network`. A
+drop that the path's loss does not explain makes the run invalid
+(`netem_overdrop` and `packet_drops` in [Flags](#flags)).
 
-On `loopback` and `lan` a packet is received where it was sent: in softirq on
+On `loopback` and `lan` a packet is received where it was sent, in softirq on
 the sender's CPU, since no NIC interrupt exists to spread the work.
 
 A path with delay or loss hands each packet over later, on whichever CPU runs
 the edge qdisc at that moment, and veth queues it for that same CPU to receive.
-Two packets of one flow handed over by two CPUs race, and the later one can
-win. At 8,000 HTTP/2 requests/s over `inet` on the bench host, 4% of the
-packets the client received were TCP segments ahead of an earlier one; QUIC
-takes a packet that three others overtook for lost and halves its rate. So both
-ends of the edge link use receive packet steering: every flow's packets go to
-one of the load generator's CPUs, picked by the flow's hash, and none
-overtakes another. The proxy's CPUs then do not receive for the client.
+Two packets of one flow handed over by two CPUs race, and the later one can win.
+At 8,000 HTTP/2 requests/s over `inet` on the bench host, 4% of the packets the
+client received were TCP segments ahead of an earlier one. QUIC takes a packet
+that three others overtook for lost and halves its rate. So both ends of the
+edge link use receive packet steering: every flow's packets go to one of the
+load generator's CPUs, picked by the flow's hash, and none overtakes another.
+The proxy's CPUs then do not receive for the client.
+
 Writing a device's `rps_cpus` needs CAP_NET_ADMIN in the initial user namespace
-(`store_rps_map` in `net/core/net-sysfs.c`), but the root of a network
-namespace may write its `net.core.rps_default_mask`, which every device created
-afterwards takes: the harness sets it in the client's and the proxy's
-namespaces before it creates the edge link, and clears it before the backend
-link. That needs Linux 6.3 with `CONFIG_RPS`. A run on a path with delay and no
-loss in which more than one packet in 10,000 still arrived out of order carries
-the note `reordered`.
+(`store_rps_map` in `net/core/net-sysfs.c`), but the root of a network namespace
+may write its `net.core.rps_default_mask`, which every device created afterwards
+takes. The harness sets it in the client's and the proxy's namespaces before it
+creates the edge link, and clears it before the backend link. That needs Linux
+6.3 with `CONFIG_RPS`. A run on a path with delay and no loss in which more than
+one packet in 10,000 still arrived out of order carries the note `reordered`.
 
 ### netcheck
 
@@ -274,31 +280,30 @@ the note `reordered`.
 It prints one line per check, writes `netcheck.json` to its session directory
 and exits 1 if any check failed. The `vm-bench-net` NixOS test
 (`nix/tests/bench-net.nix`) runs it as an unprivileged user, through the
-`bench-net` package: the harness with upstreamer's load generators, the origin
-and iproute2, and no competitor.
+`bench-net` package: the harness with upstreamer's load generators, the origin,
+iproute2, nginx and h2o.
 
 ## Open-loop client
 
-`bench client` drives `bench/client`, a load generator shaped like browsers
-rather than like a benchmark tool: users arrive as a Poisson process, each opens
-one connection, sends a page's worth of requests on it and leaves; some come
-back later and resume their TLS session. It runs on any path; on the
-namespaced ones each connection takes one of 250 source addresses on the edge
-link (10.71.0.3 to 10.71.0.252), on `loopback` every connection comes from
-127.0.0.1.
+`bench client` drives `bench/client`, a load generator that behaves like
+browsers. Users arrive as a Poisson process. Each opens one connection, sends a
+page's worth of requests on it and leaves; some come back later and resume their
+TLS session. On the namespaced paths each connection takes one of 250 source
+addresses on the edge link (10.71.0.3 to 10.71.0.252). On `loopback` every
+connection comes from 127.0.0.1.
 
 ### The trace
 
 `bench-client trace --protocol h1|h2|h3 --rate R --duration S --ramp S --seed N
 [--inputs F] --out T` draws every session up front, from a seed, so a run can be
-inspected, repeated and replayed against each server unchanged. Its inputs
-(`bench-client inputs` prints the defaults, `bench/client/inputs.json`, whose
-`notes` give each source in full) are:
+inspected, repeated and replayed against each server unchanged. `bench-client
+inputs` prints the default inputs, `bench/client/inputs.json`, whose `notes`
+give each source in full:
 
 | Input | Default | Source |
 |---|---|---|
 | `types` | html, js, css, image, font: shares 3, 22, 8, 20 and 4 of 57 requests; per-response size quantiles p10 to p90; a Pareto tail index per type | Web Almanac 2025, Page Weight, desktop home pages: request counts (Figure 14.33's data), response sizes (Figure 14.10's data), tails fitted to bytes per page over requests per page (Figure 14.6) |
-| `requests_per_connection` | per protocol: a share of one request, then a Pareto tail with `alpha`, capped at `max`; HTTP/3 uses HTTP/2's | Cloudflare 2025 and Facebook IMC 2019: HTTP/1.1 mean 3, median 1; HTTP/2 mean 8, median 1, p90 10 |
+| `requests_per_connection` | per protocol: a share of one request, then a Pareto tail with `alpha`, capped at `max`; HTTP/3 uses HTTP/2's, since none is published for it | Cloudflare 2025 and Facebook IMC 2019: HTTP/1.1 mean 3, median 1; HTTP/2 mean 8, median 1, p90 10 |
 | `cookie_bytes` | p50 161, p95 681 bytes per user, capped at 4 KiB | Paul Calvano's 2020 HTTP Archive analysis |
 | `returning_share`, `return_gap_s` | 0.4 of sessions belong to a user whose first session started at least 1 s earlier | Cloudflare 2017: about 40% of HTTPS connections resume |
 | `source_addresses` | 250 client addresses | |
@@ -323,19 +328,19 @@ its figures publish it:
 | image | 20 | 35.1% | 0.04 / 0.64 / 7.90 / 48.1 / 183 | 1,058 KB | 52.9 KiB | 2.38 |
 | mix | 57 | | | 1,998 KB | 35.1 KiB | |
 
-- The page makes 80 requests; the other 23 (JSON, video, audio, XML, text,
+- The page makes 80 requests. The other 23 (JSON, video, audio, XML, text,
   WebAssembly and unclassified) have no type in the mix, so the shares are the
-  five counts over 57. Video, the heaviest of them, is left out with the rest.
+  five counts over 57. Video is the heaviest type left out.
 - The size quantiles are per response (`respSize` by type, the data behind
-  Figure 14.10). The chapter's own HTML and CSS size figures are per-page totals:
-  their CSS median, 83 KB, is the median page's 82 KB of CSS.
+  Figure 14.10). The chapter's own HTML and CSS size figures are per-page
+  totals. Their CSS median, 83 KB, is the median page's 82 KB of CSS.
 - The tables stop at p90. A tail through the last two points (index 0.44 to
   1.79) made the mean response 110 KiB, three times the page's own 2,862 KB over
-  80 requests. Each tail is fitted instead so its type's mean, with the 4 MiB
-  cap, matches the page's bytes of that type over its requests of that type,
-  a ratio of medians standing in for the mean the chapter does not publish. The
-  mix's mean is 35.1 KiB against 35.8 KB for the whole page, and a test in
-  `trace.rs` holds each type and the mix within 10%.
+  80 requests. Each tail is fitted instead so that its type's mean, with the 4
+  MiB cap, matches the page's bytes of that type over its requests of that type.
+  That ratio of medians stands in for the mean, which the chapter does not
+  publish. The mix's mean is 35.1 KiB against 35.8 KB for the whole page, and a
+  test in `trace.rs` holds each type and the mix within 10%.
 - Facebook IMC 2019 reports over 50% of responses under 6 KB; 52% of the mix's
   are under 6,000 bytes.
 
@@ -351,23 +356,24 @@ type). Every other line is one session in start order:
      "requests":[{"type":"html","bytes":30441,"id":5120},{"type":"js","bytes":22110,"id":5121}]}
 
 `t_us` is the intended start, `src` the source address's index in the pool,
-`cookie` the length of the user's cookie header, `read_bps` a slow reader's
-rate (null reads at full speed). Each request becomes `GET
-/bytes/<bytes>?u=<id>`, and `id` is unique in the trace, so every target is
-distinct and the origin's log can be matched against the trace.
+`cookie` the length of the user's cookie header, `read_bps` a slow reader's rate
+(null reads at full speed). Each request becomes `GET /bytes/<bytes>?u=<id>`,
+and `id` is unique in the trace, so the origin's log can be matched against the
+trace.
 
 ### The replay
 
 `bench-client replay --trace T --target ADDR:PORT --cpus 4,5 --sources
-10.71.0.3-252 --out R.json` sends the trace open loop: each session starts at
-its `t_us` whatever happened to the ones before it, and latency counts from
-that intended time, so a server that falls behind pays for the queue it built.
+10.71.0.3-252 --out R.json` sends the trace open loop. Each session starts at
+its `t_us` whatever happened to the ones before it. Latency counts from the
+instant a request was due. A server that falls behind therefore has the wait in
+its latency, and a client that lags makes a server look slower, never faster.
 
-- One thread per CPU, each pinned with its own single-threaded runtime; a user's
+- One thread per CPU, each pinned with its own single-threaded runtime. A user's
   sessions always land on the same thread, which keeps its session tickets.
 - HTTP/1.1 over TLS and HTTP/2 use BoringSSL (`boring`) and `h2`; HTTP/3 uses
   quiche on the same BoringSSL. HTTP/1.1 sends a connection's requests one after
-  another; HTTP/2 and HTTP/3 send the first alone, as a page's document, then
+  another. HTTP/2 and HTTP/3 send the first alone, as a page's document, then
   the rest at once, up to the server's stream limit.
 - Headers are Chrome 131's for each resource type (user-agent, accept,
   `sec-fetch-*`, `sec-ch-ua`, referer, accept-encoding, priority on HTTP/2 and
@@ -378,51 +384,50 @@ that intended time, so a server that falls behind pays for the queue it built.
   clients instead of one.
 - A QUIC connection lets the server have no more on the way than its socket can
   hold, as TCP's receive window does. The paths have no bottleneck, so a fast
-  server's slow start fills whatever it is granted; Chrome's windows (15 MiB for a
-  connection, 6 MiB for a stream) overflow any buffer an unprivileged process can
-  have, and a run then measures how each server recovers from losses the client
-  made. The socket asks for 4 MiB, or gets the host's `net.core.rmem_max` if that is
-  less, and the windows are three eighths of what Linux accounts for it, 3 MiB
-  (`sys::udp_window`): 600 Mbit/s for one connection on `inet`. The harness counts what
-  the client's sockets drop (`network.udp` in a record), and more than one datagram in
-  10,000 flags the run `loadgen_dropped`.
+  server's slow start fills whatever it is granted. Chrome's windows (15 MiB for
+  a connection, 6 MiB for a stream) would overflow any buffer an unprivileged
+  process can have, and the run would measure how each server recovers from
+  losses the client made. The socket asks for 4 MiB, or gets the host's
+  `net.core.rmem_max` if that is less. The windows are three eighths of what
+  Linux accounts for it, 3 MiB (`sys::udp_window`), which allows 600 Mbit/s for
+  one connection on `inet`. The harness counts what the client's sockets drop
+  (`network.udp` in a record, `loadgen_dropped` in [Flags](#flags)).
 - Every response's status and body length are checked against the request.
 
-Send lag is how late the client was at each instant the schedule fixes:
-a session's start (the scheduler sleeps on a timerfd armed at that absolute
-time), each later HTTP/1.1 request (due when its predecessor completed), and
-the start of an HTTP/2 or HTTP/3 burst (due when the first response
-completed). The rest of a burst follows as fast as the client builds it, one
-request after another, as a browser does; that delay is reported apart as
-`burst_lag_us`. `wake_lag_us` is how late the scheduler's timer woke: start
-lag well above it means the thread had other work ready, wake lag itself means
-the thread was not running. A request the server's stream limit holds back is
-in no lag: that wait is the server's, and its latency already shows it.
-Latency counts from the instant a request was due, so a client that lags makes
-a server look slower, never faster. `loadgen_lagged` notes a send lag p99 over
-1 ms (`--lag-limit-us`), or over a twentieth of the path's round trip where
-that is more, and fails no run. Only a lag that eats more than a twentieth of the
-latency limit does, as `loadgen_behind`: 50 ms where the limit is 1 s. The result also carries the client's user and system time
-and its voluntary and involuntary context switches over the window, and the
-harness adds each role's CPUs' softirq share and softirqs per second.
+Send lag is how late the client was at each instant the schedule fixes: a
+session's start (the scheduler sleeps on a timerfd armed at that absolute time),
+each later HTTP/1.1 request (due when its predecessor completed), and the start
+of an HTTP/2 or HTTP/3 burst (due when the first response completed). The rest
+of a burst follows as fast as the client builds it, one request after another,
+as a browser does; that delay is reported apart as `burst_lag_us`. A request the
+server's stream limit holds back is in no lag, since that wait is the server's
+and its latency already shows it. `wake_lag_us` is how late the scheduler's
+timer woke. Start lag well above it means the thread had other work ready; wake
+lag itself means the thread was not running.
 
-`--stall-us N` lists every poll of a session's tasks that held the thread for
-N µs or more, with the step it was in (connect, handshake, read, write,
-shutdown, close, the HTTP/2 connection or a stream), the thread's own CPU time
-and its context switches over it, and every scheduler wake-up that late. A
-poll whose CPU time matches its length was the client computing; one with
-voluntary switches waited in a system call; one with neither lost its CPU to
-interrupt and softirq work, often run inside its own socket calls. The replay
-keeps its polls short: a task yields once its thread has read 128 KiB from its
-sockets, and HTTP/2 yields every 16 requests while building a burst.
+`loadgen_lagged` notes a send lag p99 over 1 ms (`--lag-limit-us`), or over a
+twentieth of the path's round trip where that is more, and fails no run. A send
+lag p99 over a twentieth of the latency limit, 50 ms where the limit is 1 s,
+fails the run as `loadgen_behind`.
 
-The result is one JSON object: requests, body bytes and errors by kind
-(connect, handshake, protocol, status, size, closed, timeout, overload), full
-and resumed handshakes against the returning sessions, connections, the
-histogram of completed requests per connection, HDR histograms (percentiles and
-the serialised histogram) of request latency, session latency, send lag,
-session start lag, wake lag and burst lag, and the client's CPU time in the
-measured window. Only
+`--stall-us N` lists every poll of a session's tasks that held the thread for N
+µs or more, with the step it was in (connect, handshake, read, write, shutdown,
+close, the HTTP/2 connection or a stream), the thread's own CPU time and its
+context switches over it, and every scheduler wake-up that late. A poll whose
+CPU time matches its length was the client computing. One with voluntary
+switches waited in a system call. One with neither lost its CPU to interrupt and
+softirq work, often run inside its own socket calls. The replay keeps its polls
+short: a task yields once its thread has read 128 KiB from its sockets, and
+HTTP/2 yields every 16 requests while building a burst.
+
+The result is one JSON object: requests, body bytes and errors by kind (connect,
+handshake, protocol, status, size, closed, timeout, overload), full and resumed
+handshakes against the returning sessions, connections, the histogram of
+completed requests per connection, HDR histograms (percentiles and the
+serialised histogram) of request latency, session latency, send lag, session
+start lag, wake lag and burst lag, and the client's user and system CPU time and
+its voluntary and involuntary context switches in the measured window. The
+harness adds each role's CPUs' softirq share and softirqs per second. Only
 sessions that start inside the window count, and the result carries what the
 trace planned for those same sessions to compare with.
 
@@ -430,13 +435,16 @@ trace planned for those same sessions to compare with.
 
 `bench client --servers upstreamer,nginx --protocols h1,h2,h3 --paths lan,inet
 --profile fleet --rates 500,1000,2000` starts the origin and each server once
-per path, then for each protocol and rate draws a trace of `--warmup` +
-`--duration` seconds (seed `--seed` + repetition) and replays it from the client
-namespace on the load generator's CPUs. The client prints a line as its window
-opens and closes, and the harness reads every CPU counter at those lines. A
-list of rates, or `--ladder START[xSTEPS]` (rates doubling from START), is a
-climb that stops at the first rate a server does not sustain. Each run is a
-line of the session's `client.jsonl`:
+per path, then replays a trace for each protocol and rate from the client
+namespace on the load generator's CPUs. A trace covers `--warmup` and
+`--duration` together, with `--seed` plus the repetition as its seed. It is
+drawn once per protocol, rate and seed, into the session's `traces` folder, and
+every server replays that file. The client prints a line as its window opens and
+closes, and the harness reads every CPU counter at those lines.
+
+A list of rates, or `--ladder START[xSTEPS]` (rates doubling from START), is a
+climb that stops at the first rate a server does not sustain. Each run is a line
+of the session's `client.jsonl`:
 
 - CPU microseconds per completed request for the client, the proxy and the
   far end, and the client's against the proxy's;
@@ -449,43 +457,46 @@ line of the session's `client.jsonl`:
   when the origin served a different number of requests from those the client
   completed, or, with `--log-targets`, when the targets the origin logged differ
   from the trace's;
-- `sustained`: valid, and neither `rate_missed` nor `slo_missed`.
+- `sustained`: valid, which allows one failed request in 10,000, and neither
+  `rate_missed` nor `slo_missed`.
 
-`rate_missed` means that the window saw under 95% of the requests complete that
-a server which takes no time would complete in it. On `lan` and loopback those are
-the requests offered in the window. A path with delay sets much of a request's
-time itself: an HTTP/1.1 session of hundreds of requests sends one per round trip
-and outlasts the window by seconds, so the window holds the end of earlier
-sessions and not the end of its own. The harness works out from the trace when
-every request would complete if only the path took time (`client.completions`): two
-round trips to connect over TCP and TLS 1.3 and one over QUIC, then for each
-response the round trips of slow start from a window of ten segments. Against its
-own sink, on `inet` between 1,000 and 16,000 requests/s, the client completed within
-0.1% of that over HTTP/1.1 and within 1% over HTTP/2.
+`rate_missed` compares the requests that completed in the window with those that
+would complete in it on a server which takes no time, and is set under 95%. On
+`lan` and loopback those are the requests offered in the window. A path with
+delay sets much of a request's time itself. An HTTP/1.1 session of hundreds of
+requests sends one per round trip and outlasts the window by seconds, so the
+window holds the end of earlier sessions and not the end of its own. The harness
+works out from the trace when every request would complete if only the path took
+time (`client.completions`): two round trips to connect over TCP and TLS 1.3 and
+one over QUIC, then for each response the round trips of slow start from a
+window of ten segments. Against its own sink, on `inet` between 1,000 and 16,000
+requests/s, the client completed within 0.1% of that over HTTP/1.1 and within 1%
+over HTTP/2.
 
-Completions inside the window matter because an overloaded server slows its
-own clients down: a session's later requests wait for the earlier ones, so less is
-offered, and the latency of what is sent can stay within its limit while the
-server does three quarters of the work. Counting what completes after the window
-would hide that.
+On a path without loss, what completes after the window does not count, because
+an overloaded server slows its own clients down. A session's later requests wait
+for the earlier ones, so less is offered, and the latency of what is sent can
+stay within its limit while the server does three quarters of the work.
 
-The rest of the path's time is accounted for like this:
+The path's delay and loss also change the limits of a run:
 
-- the drain, how long the client waits for the sessions still open when the window
-  closes, lasts `--drain` plus as long as the last session that started in
-  the window could take past the window's end: 40 round trips, and with loss
-  its bytes at half the loss-limited rate (`PathProfile.transfer_s`), at most
-  what the trace's largest response, 4 MiB, takes (1.6 s on `inet`, about
-  20 s on `inet-tail`); a session that still has not finished failed;
-- `slo_missed` on a path with delay or loss uses the cell's limit: twice the
-  request p99 the client measures against its own sink at calibration's first
-  rung, and never under 1 s. A climb with no stored limit, as in calibration or
-  `bench client`, takes its first rate's p99 as that floor;
-- with loss, when a request completes depends on which packets are lost: TCP moves
-  a response's bytes at its loss-limited rate, MSS / RTT · 1.22 / √p (Mathis), and a
-  packet lost near a response's end waits for a retransmission timeout. There
-  `rate_missed` counts the requests of the sessions that started in the window,
-  completed by the drain's end, against what the trace planned for them.
+- The drain, how long the client waits for the sessions still open when the
+  window closes, lasts `--drain` plus as long as the last session that started
+  in the window could take past the window's end. That is 40 round trips, and
+  with loss its bytes at half the loss-limited rate (`PathProfile.transfer_s`),
+  at most what the trace's largest response, 4 MiB, takes: 1.6 s on `inet`,
+  about 20 s on `inet-tail`. A session that still has not finished failed.
+- The request p99 may reach 1 s. On a path with delay or loss the limit is twice
+  the request p99 the client measures against its own sink at calibration's
+  first rung, and never under 1 s, so the path's latency is not charged to the
+  server. A climb with no stored limit, as in calibration or `bench client`,
+  takes its first rate's p99 in place of the sink's.
+- With loss, when a request completes depends on which packets are lost. TCP
+  moves a response's bytes at its loss-limited rate, MSS / RTT · 1.22 / √p
+  (Mathis), and a packet lost near a response's end waits for a retransmission
+  timeout. There `rate_missed` counts the requests of the sessions that started
+  in the window, completed by the drain's end, against what the trace planned
+  for them.
 
 `--log-targets` has the origin append every target it serves to a file, for
 checking; leave it off for measurements. The `vm-bench-client` NixOS test
@@ -495,19 +506,16 @@ round trip, and holds every run to the trace: no error, the origin's targets
 exactly the trace's, bytes and requests per connection as planned, returning
 users resumed, send lag under its limit.
 
-A trace is drawn once per protocol, rate and seed, into the session's `traces`
-folder, and every server replays that file.
-
 ### The client's ceiling
 
 A rate a server fails to sustain is only the server's limit if the client can
-send it. `direct` measures the client alone: it replaces the proxy with
+send it. `direct` measures the client alone. It replaces the proxy with
 `bench-client sink`, which answers `/bytes/<n>` over HTTP/1.1 and HTTP/2 on TLS
 and HTTP/3 on QUIC (the origin speaks cleartext HTTP/1.1 only) in the proxy's
-namespace and on its address. It runs on the origin's CPUs and the proxy's, and
-on the bench host on the idle siblings of the proxy's too, 14 CPUs in all: the
-sink encrypts what a proxy would, and must not give out before the client. On
-the bench host, run:
+namespace and on its address. The sink encrypts what a proxy would and must not
+reach its limit before the client, so it runs on the origin's CPUs and the
+proxy's, and on the bench host on the idle siblings of the proxy's too, 14 CPUs
+in all. On the bench host, run:
 
     nix run .#bench -- client --servers direct --paths lan,inet,inet-tail \
       --protocols h1,h2,h3 --profile fleet --ladder 2000x8 --label ceiling
@@ -518,34 +526,34 @@ a server run is meaningful up to it.
 
 ### What could favour one server
 
-- The client's TLS is BoringSSL, as envoy's is; its HTTP/2 is the `h2` crate,
-  as ferron's is. The handshakes they hold with servers on other libraries are
-  standard TLS 1.3 and HTTP/2 throughout.
-- BoringSSL offers X25519MLKEM768 first, as Chrome does, and X25519 beside
-  it; a server that accepts the hybrid group pays its larger key exchange, one
-  that does not picks X25519 without another round trip.
+- The client's TLS is BoringSSL, as envoy's is; its HTTP/2 is the `h2` crate, as
+  ferron's is. Both speak standard TLS 1.3 and HTTP/2 with servers on other
+  libraries.
+- BoringSSL offers X25519MLKEM768 first, as Chrome does, and X25519 beside it. A
+  server that accepts the hybrid group pays its larger key exchange; one that
+  does not picks X25519 without another round trip.
 - quiche's QPACK never uses a dynamic table, so HTTP/3 headers travel as
   static-table references and literals for every server.
-- accept-encoding advertises gzip, deflate, br and zstd, as Chrome does; no
+- accept-encoding advertises gzip, deflate, br and zstd, as Chrome does. No
   server's config enables response compression, so it costs every server the
-  same header bytes and nothing more.
+  same header bytes.
 - quiche acknowledges every second ack-eliciting packet or after its 25 ms
-  maximum ack delay, QUIC's defaults; a server's own acknowledgement and pacing
+  maximum ack delay, QUIC's defaults. A server's own acknowledgement and pacing
   choices show up in HTTP/3 latency.
-- The client's QUIC sends requests under BBR, not quiche's default CUBIC, which
-  grows its window only when the last flight filled it: quiche sends a request
-  whole or not at all, so requests of most sizes would leave a gap and stay at
-  ten datagrams a round trip. It governs the requests alone; a server's own
-  congestion control governs its responses.
-- TLS certificate verification is off on the client: every server pays the
-  same signature, and the client skips chain checks no server can influence.
+- The client's QUIC sends requests under BBR, not quiche's default CUBIC. CUBIC
+  grows its window only when the last flight filled it, and quiche sends a
+  request whole or not at all, so requests of most sizes would leave a gap and
+  stay at ten datagrams a round trip. BBR governs the requests alone; a server's
+  own congestion control governs its responses.
+- TLS certificate verification is off on the client. No server can influence the
+  chain checks it skips, and every server pays the same signature.
 - On a path with delay, TCP's ACK-clocked sending runs in softirq on the CPU
-  that receives each ACK, which is one of the load generator's
-  ([Network paths](#network-paths)): the proxy's TCP sends its next segments,
-  through tbf and its own netem, in that same softirq. That work is charged to
-  no cgroup, so it is missing from the proxy's CPU per request over TCP and not
-  over QUIC, whose servers send from their own processes.
-  `usage.<role>.softirq_frac` in each record shows how much there was.
+  that receives each ACK, which is one of the load generator's ([Network
+  paths](#network-paths)). The proxy's TCP sends its next segments, through tbf
+  and its own netem, in that same softirq. That work is charged to no cgroup, so
+  it is missing from the proxy's CPU per request over TCP and not over QUIC,
+  whose servers send from their own processes. `usage.<role>.softirq_frac` in
+  each record shows how much there was.
 
 ## Mix cells
 
@@ -556,61 +564,56 @@ one before, on the grid of 1000 · 2^k req/s and the midpoints between them
 (2000, 3000, 4000, 6000). Every server climbs the same ladder, so the
 rungs every server sustains are equal offered loads and compare directly.
 
-`bench calibrate` sets the ladders. For each cell, in each of three
-repetitions, it climbs the grid from `--from` (default 1000) with the client
-against its own sink (`direct`) until a rate is not sustained. The ladder goes from
-2000 to the highest rate sustained in every repetition. `bench/ladders.json`
-keeps the ladders by profile, path and
-protocol, with the evidence: the session, the client's version, every climb and
-what stopped it, and the latency limit: `floor_p99_ms`, the client's request
-p99 against its sink at the first rung (the median over repetitions), and
-`slo_p99_ms`, 1,000 on `lan` and twice the floor, at least 1,000, on a path
-with delay or loss. A server that sustains the top rung has a capacity of at least
-that rate, and the report says so ("≥").
+`bench calibrate` sets the ladders. For each cell, in each of three repetitions,
+it climbs the grid from `--from` (default 1000) with the client against its own
+sink (`direct`) until a rate is not sustained. The ladder goes from 2000 to the
+highest rate sustained in every repetition. `bench/ladders.json` keeps the
+ladders by profile, path and protocol, with the evidence: the session, the
+client's version, every climb and what stopped it, and the latency limit
+([Runs](#runs)). `floor_p99_ms` is the client's request p99 against its sink at
+the first rung (the median over repetitions), and `slo_p99_ms` is the limit,
+1,000 on `lan`.
 
 `bench mix` starts each server once per cell and repetition and climbs without
-restarting it: 3 s to settle and 8 s measured per rung, stopping after the
-first rung not sustained. The rungs are too far apart to tell two close servers
-from each other, so the climb is then narrowed down: the server runs at the
-geometric middle between the last rate it sustained and the first it did not, and
-again in the half that is left, until the two are at most 5.5% apart
-(`ladder.RESOLUTION`), which takes three runs from any rung. A server that was
-overloaded keeps the connections and the memory of it, so each of these runs has a
-server started for it. That server first serves 3 s of the last sustained rate,
-unmeasured (`client.warm`): the climb's rungs have a server whose pool of origin
-connections, memory and table of descriptors have grown, and a cold one gives
-way at rates that a warm one holds.
+restarting it: 3 s to settle and 8 s measured per rung, stopping after the first
+rung not sustained. The rungs are too far apart to tell two close servers from
+each other, so the climb is then narrowed down. The server runs at the geometric
+middle between the last rate it sustained and the first it did not, and again in
+the half that is left, until the two are at most 5.5% apart
+(`ladder.RESOLUTION`). That takes three runs from any rung, and the 95% of
+`rate_missed` can tell no closer rates apart.
+
+A server that was overloaded keeps the connections and the memory of it, so each
+narrowing run has a server started for it. That server first serves 3 s of the
+last sustained rate, unmeasured (`client.warm`). On the climb's rungs a server's
+pool of origin connections, memory and table of descriptors have grown, and a
+cold server fails at rates that a warm one holds.
 
 A server near its limit has two states. With few connections open, an HTTP/1.1
-request on `lan` costs upstreamer 33 µs of CPU; with thousands waiting, 42 to 52
-µs, so that it does not work off the backlog at a rate it otherwise holds. A
-pause of some milliseconds then decides a run. So nothing in the benchmark gives
-such a push: the load of a run rises evenly from none to its rate over the first
-second (`--ramp` of the trace), and the client, its sink and the origin allocate
-a table of 65,536 descriptors before they start their threads. Linux doubles a
-full table, and in a process with several threads each doubling holds up every
-thread that opens a socket, for 4 to 15 ms on an idle machine and up to 100 ms
-on a busy one. Servers with several threads have these pauses too, on their
-first way up the ladder.
+request on `lan` costs upstreamer 33 µs of CPU. With thousands waiting it costs
+42 to 52 µs, so the server does not work off the backlog at a rate it otherwise
+holds, and a pause of some milliseconds decides a run. The benchmark therefore
+causes no such pause itself. The load of a run rises evenly from none to its
+rate over the first second (`--ramp` of the trace), and the client, its sink and
+the origin allocate a table of 65,536 descriptors before they start their
+threads. Linux doubles a full table, and in a process with several threads each
+doubling holds up every thread that opens a socket, for 4 to 15 ms on an idle
+machine and up to 100 ms on a busy one. Servers with several threads have these
+pauses too, on their first way up the ladder.
 
-A run is sustained when at least 95% of the window's completions were made, at most
-one request in 10,000 failed, the request p99 stayed within the limit, and the
-client neither gave out nor dropped datagrams ([Runs](#runs)). Every start gets
-network namespaces of its own, so no connection an earlier server closed holds
-a port. The repetitions run outside the
-server loop, every server once per repetition in an order rotated by one,
-behind the quiet gate. A climb that `foreign_load`, `steal`, `packet_drops` or
-`netem_overdrop` disturbed runs again (`--retries`, default 2); every attempt
-stays in the session's `mix.jsonl`. A cell without a ladder makes `mix` refuse
-and print the `calibrate` command that writes it; `--rates 500,1000` replaces
-the ladders with explicit rates.
+Repetitions are interleaved and wait for a quiet host, as in [One
+run](#one-run). Every start gets network namespaces of its own, so no connection
+an earlier server closed holds a port. A climb that `foreign_load`, `steal`,
+`packet_drops` or `netem_overdrop` disturbed runs again (`--retries`, default
+2); every attempt stays in the session's `mix.jsonl`. A cell without a ladder
+makes `mix` refuse and print the `calibrate` command that writes it; `--rates
+500,1000` replaces the ladders with explicit rates.
 
-Each run's record is a client run's (see [Runs](#runs)) plus the climb, the
-rung, which narrowing run it is (0 for a rung), the ladder and the quiet gate's
-wait: proxy CPU µs per request, every
-role's idle and softirq fractions, p50, p99 and p99.9 per request and per
-session, errors, the proxy's peak cgroup memory and PSS over the window, and
-the network counters.
+Each run's record is a client run's ([Runs](#runs)) plus the climb, the rung,
+which narrowing run it is (0 for a rung), the ladder and the quiet gate's wait.
+It holds proxy CPU µs per request, every role's idle and softirq fractions, p50,
+p99 and p99.9 per request and per session, errors, the proxy's peak cgroup
+memory and PSS over the window, and the network counters.
 
 The report, per cell, takes the last clean climb of each server in each
 repetition, and gives medians over repetitions with their range:
@@ -619,28 +622,29 @@ repetition, and gives medians over repetitions with their range:
   sustained (equal load);
 - capacity: the highest rate each repetition sustained, narrowed down, and the
   median of them, and "< " the first rung for a server that did not sustain its
-  first rung. It carries "≥" where the server could do more: at the ladder's top, and
-  where the next higher rate failed only because the load client gave out;
+  first rung. It carries "≥" where the server could do more: at the ladder's
+  top, and where the next higher rate failed only because the load client
+  reached its own limit;
 - peak memory and PSS at every rung each server sustained.
 
 ### Controls
 
-`bench mix --servers controls` climbs with upstreamer, `upstreamer-copy` (the same
-binary and config) and `upstreamer-slowed` (the same, with another process taking 10%
-of each of the proxy's CPUs, `harness/burn.py`). They answer whether the numbers of
-page loads mean anything on a host: the copy must come out at upstreamer's
-number and the slowed one about a tenth below. `all` leaves the two out,
-`--servers all,controls` runs them in the same rotation as every server, and the
-benchmarks page then has a table of what they got.
+`bench mix --servers controls` tests whether the page load numbers mean anything
+on a host. It climbs with upstreamer, `upstreamer-copy` (the same binary and
+config) and `upstreamer-slowed` (the same, with another process taking 10% of
+each of the proxy's CPUs, `harness/burn.py`). The copy must come out at
+upstreamer's number and the slowed one about a tenth below. `all` leaves the two
+out, `--servers all,controls` runs them in the same rotation as every server,
+and the benchmarks page then has a table of what they got.
 
 ## The full run
 
-`bench full` runs the whole benchmark: netcheck of each path, calibration of
-the cells without a ladder, the mix cells, then the micro-scenarios closed
-loop on `lan` with three repetitions, the cache scenarios the same way and
-idle-tls on `lan`, and writes the report. `--micro-paths loopback` runs the
-micro-scenarios on loopback instead, for tables comparable with earlier
-results. `bench run` keeps its own defaults.
+`bench full` runs the whole benchmark and writes the report: netcheck of each
+path, calibration of the cells without a ladder, the mix cells, then the
+micro-scenarios closed loop on `lan` with three repetitions, the cache scenarios
+the same way and idle-tls on `lan`. `--micro-paths loopback` runs the
+micro-scenarios on loopback instead, for tables comparable with earlier results.
+`bench run` keeps its own defaults.
 
 `--plan` prints every run and the estimated time without running anything. On
 the `fleet` profile with every server, before calibration:
@@ -656,15 +660,15 @@ the `fleet` profile with every server, before calibration:
 | re-queued runs (up to 10%) | | 1.59 h | 3.06 h |
 | **total** | 984 | **17.45 h** | **33.65 h** |
 
-The mix estimate expects a climb to run seven rungs and three narrowing runs; the
-worst case runs every rung of the ladder and adds the client's full drain to each. On `inet` that drain includes 40 round
-trips, 1.6 s a rung; on `inet-tail` what the trace's largest response takes at
-half the loss-limited rate, about 20 s a rung; the expected case half of it. That is more than one night, so the run
-takes a deadline: `--deadline 06:30` (the next time the host clock reads it)
-or `--deadline 2027-01-10T06:30` starts no run whose worst case could end after
-it, and closes the session cleanly. Run the same command again with the same
-`--out` and `--label` and it resumes: climbs and runs that finished clean are
-skipped, the rest run.
+The mix estimate expects a climb to run seven rungs and three narrowing runs,
+each with half of the path's longest drain ([Runs](#runs)). The worst case runs
+every rung of the ladder and adds the full drain to each.
+
+The whole run takes more than one night, so it accepts a deadline: `--deadline
+06:30` (the next time the host clock reads it) or `--deadline 2027-01-10T06:30`
+starts no run whose worst case could end after it, and closes the session
+cleanly. The same command with the same `--out` and `--label` resumes it: climbs
+and runs that finished clean are skipped, the rest run.
 
 On the bench host:
 
@@ -677,30 +681,12 @@ theme: the `lan` micro-scenarios, a panel per scenario (`benchmarks-light.svg`,
 `benchmarks-dark.svg`), seven of the cache scenarios (`cache-light.svg`,
 `cache-dark.svg`), and the highest rate each server sustained in the `lan` and
 `inet` mix cells (`page-load-light.svg`, `page-load-dark.svg`).
+
 `report --markdown` writes the benchmarks page: the charts, upstreamer against
 the best other server of each test, the machine and versions, and every server's
-numbers. `--build TEXT` is what its version table says of upstreamer,
-`--summary FILE` builds it from a stored summary JSON, and
-`--loopback-summary FILE` adds an earlier loopback run's closed-loop tables as a
-historical section.
-
-### Decisions
-
-- Paths: `lan`, `inet` and `inet-tail`, and no mobile profile: no recent
-  published split between fixed and mobile round trips was found.
-- Loss is Bernoulli, each packet on its own, at the rate a light flow sees
-  (0.2% each way on `inet-tail`), not a bulk flow's retransmission rate.
-- Slow readers are optional and off.
-- HTTP/3 uses HTTP/2's requests per connection; none is published for it.
-- 40% of sessions resume TLS or QUIC; none sends early data.
-- Sustained: at least 95% of what a server that takes no time completes in the
-  window, at most one request in 10,000 failed, request p99 at most 1 s. On a path
-  with delay or loss the p99 may reach twice the client's own against its sink on
-  the cell, so the path's latency is not charged to the server.
-- A capacity is narrowed down to about 5%, the most that the 95% rule can tell apart.
-- Micro-scenarios run on `lan` with three repetitions; loopback results stay as
-  a historical table.
-- The client's libraries are BoringSSL, the `h2` crate and quiche.
+numbers. `--build TEXT` is what its version table says of upstreamer, `--summary
+FILE` builds it from a stored summary JSON, and `--loopback-summary FILE` adds
+an earlier loopback run's closed-loop tables as a historical section.
 
 ## Scenarios
 
@@ -722,12 +708,12 @@ numbers changes; the report never mixes versions.
 
 ### Feature scenarios
 
-The same load as `h1` (or `h2-tls`) with proxy features on, so a feature's
-cost is the ratio of its cell to the plain one, and the comparison covers only
-the servers that ship the feature. A scenario that sends a client key reads
-its cost against `h1-hdr`, which sends the same key header with no feature
-on: the proxy parses and forwards that header whether a feature reads it or
-not, so against plain `h1` the ratio would also charge the feature for it.
+These scenarios run the load of `h1` (or `h2-tls`) with proxy features on, so a
+feature's cost is the ratio of its cell to the plain one. A scenario that sends
+a client key reads its cost against `h1-hdr`, which sends the same key header
+with no feature on. The proxy parses and forwards that header whether a feature
+reads it or not, so against plain `h1` the ratio would charge the feature for
+it.
 
 | Scenario | Features |
 |---|---|
@@ -741,20 +727,18 @@ not, so against plain `h1` the ratio would also charge the feature for it.
 | `h1-all` | round robin over two health-checked addresses, a per-client limit keyed on the address a trusted peer forwards in `X-Forwarded-For`, metrics scraped |
 | `h2-tls-all` | `h1-all` over HTTP/2 |
 
-wrk sends each request with the next of 1024 client keys (`X-Client: c<k>`,
-or `X-Forwarded-For: 10.0.x.y`), from a Lua `request()` that picks one of 1024
+wrk sends each request with the next of 1024 client keys (`X-Client: c<k>`, or
+`X-Forwarded-For: 10.0.x.y`), from a Lua `request()` that picks one of 1024
 requests formatted in `init`. h2load sends fixed headers, so `h2-tls-all` has
-one client for the whole run. The limits run at 1,000,000 req/s, per key and
-for the single bucket (the most upstreamer accepts), about five times what
-the host can drive:
-the bookkeeping is measured, never a refusal (a 429 is an error). Active
-health checks probe `GET /bytes/2` every 10 s.
+one client for the whole run. The limits run at 1,000,000 req/s, per key and for
+the single bucket (the most upstreamer accepts), about five times what the host
+can drive, so a run measures the bookkeeping and never a refusal (a 429 is an
+error). Active health checks probe `GET /bytes/2` every 10 s.
 
 A server takes part only if it has an equivalent of every feature in the
 scenario. upstreamer, nginx, haproxy, caddy, envoy and traefik have feature
-configs (`servers/*-features*`, filled per scenario by the server's module);
-`tuning` lists what each one runs and why a feature is n/a. A scenario
-without features renders each server's usual config byte for byte.
+configs (`servers/*-features*`, filled per scenario by the server's module). A
+scenario without features renders each server's usual config byte for byte.
 
 Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is
@@ -762,9 +746,9 @@ flagged `work_mismatch`.
 
 ### Cache scenarios
 
-How fast a server answers from its own cache. Each scenario has the connections
-and streams of the one that proxies the same response, so `cache-h1` against
-`h1` is what the cache saves.
+These scenarios measure how fast a server answers from its own cache. Each has
+the connections and streams of the one that proxies the same response, so
+`cache-h1` against `h1` is what the cache saves.
 
 | Scenario | What | Compare with |
 |---|---|---|
@@ -794,14 +778,13 @@ size and reads the origin's request counter around the pass, and repeats until
 a whole pass sends the origin nothing. A server that still asks after ten
 passes does not cache the scenario, and its run fails.
 
-**The validity rule.** The harness reads the origin's request counter around the
-timed window. When the origin saw more than one in a thousand of the requests
-answered in it, the run is flagged `cache_missed` and is invalid: it enters no
-median, and the report's fallback for host ceilings does not take it either.
-A cache that works sends the origin nothing in the window. The limit
-leaves room for a stray request, and is low enough that misses costing
-ten times a hit would move the number by 1%. The status and body-size checks
-of every other scenario apply too.
+**The validity rule.** A cache that works sends the origin nothing in the timed
+window. When the origin's request counter moved by more than one in a thousand
+of the requests answered in it, the run is flagged `cache_missed` and is
+invalid: it enters no median, and the report's fallback for host ceilings does
+not take it either. The limit leaves room for a stray request, and is low enough
+that misses costing ten times a hit would move the number by 1%. The status and
+body-size checks of every other scenario apply too.
 
 **The compressed page.** `cache-gzip` asks with `Accept-Encoding: gzip` for a page
 that the origin serves uncompressed (`GET /page/<id>/<n>`), the same bytes in every
@@ -849,12 +832,11 @@ deleted when the server stops. Access logs are off, as everywhere.
 | squid | `cache_mem`, shared by its workers. It keeps one object per hash slot and has 32,768 slots at 1 GiB, so about a quarter of 10,000 objects displace each other and `cache-h1-many` is n/a |
 | trafficserver | the RAM cache, over a storage file it cannot run without. Over HTTP/3 it is **experimental**: its documentation calls its QUIC support not ready for production, and the report marks the cell |
 
-varnish, squid and trafficserver are caches first: they run these scenarios and
-no other. So does upstreamer-disk, which has nothing else to add to upstreamer's
-own runs; nginx and httpd, which keep their caches in files too, are what it
-compares with. traefik, sozu, h2o and lighttpd have no cache for proxied responses.
-`nix run .#bench -- tuning` prints every setting, its source, and why a server
-is n/a.
+varnish, squid, trafficserver and upstreamer-disk run these scenarios and no
+other. Compare upstreamer-disk with nginx and httpd, which keep their caches in
+files too. traefik, sozu, h2o and lighttpd have no cache for proxied responses.
+
+### Load generators
 
 Every TLS client sends SNI `localhost`, names the same host in its requests
 and negotiates TLS 1.3 with the default groups (X25519MLKEM768 where both sides
@@ -873,27 +855,24 @@ writes when the load is over. It holds the counts and an even sample of a
 million request times, so p99.9 rests on a thousand requests and `max` is the
 largest of the sample.
 
-wrk's OpenSSL 3 client spends about 2.2 ms of CPU per full handshake, against
-about 0.37 ms for oha's rustls client (measured against nginx on 6 vCPUs: 2.4k
-handshakes/s with wrk on 5.4 busy vCPUs, 3.8k/s with oha on 1.4), so the
-handshake scenario uses oha; wrk stays on keep-alive scenarios, where it
-handshakes once per connection.
+The handshake scenario uses oha, since wrk's OpenSSL 3 client spends about 2.2
+ms of CPU per full handshake against about 0.37 ms for oha's rustls client.
+Measured against nginx on 6 vCPUs, wrk made 2.4k handshakes/s on 5.4 busy vCPUs
+and oha 3.8k/s on 1.4. wrk stays on keep-alive scenarios, where it handshakes
+once per connection.
 
 ## Servers
 
 Competitors live in `harness/competitors/<name>.py` with their config template
-in `servers/`. nginx (mainline), haproxy, caddy, envoy (upstream binary),
-traefik, h2o, Apache httpd (event MPM), lighttpd,
-sozu, ferron, and for the cache scenarios Varnish, Squid and Apache Traffic
-Server. `nix run .#bench -- tuning` prints each one's settings, the
-vendor documentation behind them, and why it is n/a where it is. `direct`
-sends the load straight at the origin and gives the ceiling every proxy is
-measured under.
+in `servers/`: nginx (mainline), haproxy, caddy, envoy (upstream binary),
+traefik, h2o, Apache httpd (event MPM), lighttpd, sozu, ferron, and for the
+cache scenarios Varnish, Squid and Apache Traffic Server. `nix run .#bench --
+tuning` prints each one's settings, the vendor documentation behind them, and
+why it is n/a where it is. `direct` sends the load straight at the origin and
+gives the ceiling every proxy is measured under.
 
-upstreamer is launched by `harness/upstreamer.py`, the only file that knows
-its build command, config format and capabilities. A rebuilt upstreamer with
-a new config format, TLS, HTTP/2, HTTP/3 or a file server plugs in by changing
-that file alone.
+upstreamer is launched by `harness/upstreamer.py`, the only file that knows its
+build command, config format and capabilities.
 
 To add a competitor, add its package to `nix/bench.nix`, a template to
 `servers/`, and a module exposing `SERVER` to `harness/competitors/`; `serve`
@@ -933,9 +912,8 @@ Before a run whose numbers are published:
    scenario, fill the cache and prove it full ([Cache scenarios](#cache-scenarios)).
 3. Warm up for `--warmup` seconds with the same load, then measure for
    `--duration` seconds while sampling the proxy's PSS and cgroup memory.
-4. Stop the server and append one JSON record to the session's
-   `results.jsonl`. Records are only appended; a session file is created
-   exclusively and never rewritten.
+4. Stop the server and append one JSON record to the session's `results.jsonl`.
+   A session file is created exclusively and never rewritten.
 
 Repetitions are interleaved: for each repetition, every scenario runs every
 server once, in an order rotated by one each repetition, so warm-up, drift
@@ -944,16 +922,18 @@ the end of the profile, and every attempt stays in the JSONL.
 
 ## What a record holds
 
-Requests, req/s, bytes/s, latency p50/p99/p99.9/max/mean, errors (connect,
-read, write, timeout, non-2xx, stream), origin request and body-byte deltas,
-and per role (proxy, origin, load generator) the cgroup CPU seconds,
-utilisation, and the idle, softirq, steal and foreign fractions of the role's
-vCPUs from `/proc/stat`. Also the proxy's peak PSS and cgroup memory, load
-average before and after, host-wide foreign and steal cores, the quiet-gate
-wait, the tool versions (`session.json`), the harness git rev and, for
-upstreamer, its source rev and dirty flag. The path profile (`path`) and, on
-an emulated path, the packet and drop counters of the window (`network`). In
-`cache-gzip`, the size and headers of the checked response (`answer`).
+- Requests, req/s, bytes/s, latency p50/p99/p99.9/max/mean, errors (connect,
+  read, write, timeout, non-2xx, stream), origin request and body-byte deltas.
+- Per role (proxy, origin, load generator), the cgroup CPU seconds, utilisation,
+  and the idle, softirq, steal and foreign fractions of the role's vCPUs from
+  `/proc/stat`.
+- The proxy's peak PSS and cgroup memory, load average before and after,
+  host-wide foreign and steal cores, and the quiet-gate wait.
+- The tool versions (`session.json`), the harness git rev and, for upstreamer,
+  its source rev and dirty flag.
+- The path profile (`path`) and, on an emulated path, the packet and drop
+  counters of the window (`network`).
+- In `cache-gzip`, the size and headers of the checked response (`answer`).
 
 Softirq time (loopback and veth packet processing) is charged to no cgroup, so a
 role's saturation is read from its vCPUs' idle fraction, not from its cgroup
@@ -967,13 +947,15 @@ A run is valid only without these:
   in 10,000.
 - `work_mismatch`: bytes per response off the expected body size (in
   `cache-gzip`: any response off the size checked before the window), the origin's
-  request count off the load generator's by more than the in-flight window,
+  request count off the load generator's by more than twice the in-flight window
+  plus 1% of the requests,
   upload bytes missing at the origin, or (static) requests reaching the origin.
-  For `idle-tls`: fewer than 10,000 connections answered, or one closed
-  during the hold.
+  For `idle-tls`: fewer than 10,000 connections answered. One closed during the
+  hold counts under `errors`.
 - `cache_missed`: in a cache scenario, the origin saw more than one in a
   thousand of the window's requests.
-- `loadgen_saturated`: the load generator's vCPUs were under 10% idle (closed loop).
+- `loadgen_saturated`: the load generator's vCPUs were under 10% idle, in a closed loop and
+  in open-loop `client` and mix runs.
 - `loadgen_failed`: the load generator exited non-zero.
 - `loadgen_behind`: `bench/client` sent so late that it can decide the latency
   limit ([The replay](#the-replay)).
@@ -985,34 +967,39 @@ A run is valid only without these:
 - `steal`: hypervisor steal over 5% of the proxy's vCPUs.
 - `packet_drops`: on an emulated path, a link, tbf or a CPU's input backlog
   dropped a packet.
-- `netem_overdrop`: on an emulated path, netem dropped more than the configured
-  loss explains (four standard deviations), which only a full queue does.
+- `netem_overdrop`: on an emulated path, netem dropped more in one direction
+  than the configured loss plus four standard deviations (binomial), which only
+  a full queue does.
 
-Informational: `proxy_below_saturation` (proxy vCPUs over 10% idle in closed
-loop, so the proxy was not the limiter), `origin_saturated` (origin vCPUs
-under 20% idle), `loadgen_lagged` (`bench/client` sent later than it aims to),
-`reordered` (TCP segments overtook each other on a path that lost none:
-[Network paths](#network-paths)), `rate_missed` (open loop achieved under 95% of the target; excluded from open-loop
-ranking).
+These are notes and leave a run valid:
+
+- `proxy_below_saturation`: the proxy's vCPUs were over 10% idle in closed loop,
+  so the proxy was not the limiter.
+- `origin_saturated`: the origin's vCPUs were under 20% idle.
+- `loadgen_lagged`: `bench/client` sent later than it aims to.
+- `reordered`: TCP segments overtook each other on a path that lost none
+  ([Network paths](#network-paths)).
+- `rate_missed`: open loop achieved under 95% of the target; excluded from
+  open-loop ranking.
 
 ## Report
 
-Per scenario, profile, path and mode: each server's median and range over valid
-runs, `n` valid and `bad` runs, latency medians, proxy utilisation and CPU
-microseconds per request, and the load generator's peak utilisation. The
-winner is the best median. upstreamer's margin to the best competitor is
-reported with the combined spread (half of each range, summed) and a verdict:
-better or worse with disjoint ranges, or no separation.
+The report gives, per scenario, profile, path and mode, each server's median and
+range over valid runs, `n` valid and `bad` runs, latency medians, proxy
+utilisation and CPU microseconds per request, and the load generator's peak
+utilisation. The winner is the best median. upstreamer's margin to the best
+competitor is reported with the combined spread (half of each range, summed) and
+a verdict: better or worse with disjoint ranges, or no separation.
 
-Some scenarios overcommit the VM by themselves: in `wide` `tls-handshake`
-the client spends about as much CPU per handshake as the server, and the
-fastest server's vCPUs see 7 to 9% steal on every attempt.
-When a server has no clean run and its runs failed only on such a host
-ceiling, the report summarizes those runs and labels the row (with the steal
-level, or as a lower bound when the load generator saturated), instead of
-dropping the fastest server from the ranking. Next to clean runs, those that
-saturated the load generator count too, since the clean ones alone would be the
-server's slowest, and the median is a lower bound unless they are all above it.
+Some scenarios overcommit the VM by themselves. In `wide` `tls-handshake` the
+client spends about as much CPU per handshake as the server, and the fastest
+server's vCPUs see 7 to 9% steal on every attempt. When a server has no clean
+run and its runs failed only on such a host ceiling, the report summarizes those
+runs and labels the row (with the steal level, or as a lower bound when the load
+generator saturated), instead of dropping the fastest server from the ranking.
+Next to clean runs, those that saturated the load generator count too, since the
+clean ones alone would be the server's slowest, and the median is a lower bound
+unless they are all above it.
 
 ## Instructions per request
 
@@ -1042,40 +1029,38 @@ pull request's base and the pull request, counts both, and keeps one comment
 on the pull request up to date with the result. Throughput stays with
 `bench run` on the bench host.
 
-The binary measured is `upstreamer-unguided`: the release profile (fat LTO,
-one codegen unit, panic abort) without profile guidance. A guided build trains
-on a load whose timing decides part of the profile, so two guided builds of
-one source differ, and that difference would show in the counts as if the
-pull request had made it. Unguided, the counts follow the code alone, and the
-build takes the cached dependencies and the one crate where a guided one
-rebuilds everything after a training run.
+The binary measured is `upstreamer-unguided`: the release profile (fat LTO, one
+codegen unit, panic abort) without profile guidance. A guided build trains on a
+load whose timing decides part of the profile, so two guided builds of one
+source differ, and the counts would charge the pull request for that. An
+unguided build also takes the cached dependencies, where a guided one rebuilds
+everything after a training run.
 
 | Metric | What it is | How |
 |---|---|---|
 | instructions | instructions executed, every thread, libc and the TLS library's assembly included | cachegrind |
-| heap allocations | calls to an allocation entry point: mimalloc's three (the Rust heap) and glibc's (the C code under rustls) | bpftrace uprobes |
+| heap allocations | calls to an allocation entry point: mimalloc's (the Rust heap and aws-lc) and glibc's (other C code) | bpftrace uprobes |
 | bytes allocated | the sizes those calls asked for | bpftrace uprobes |
 | syscalls | system calls of every thread, with each call's own count below the table | bpftrace, `raw_syscalls:sys_enter` |
 | anonymous PSS per idle connection | `idle-tls` only: the proxy's anonymous proportional set size with the connections idle, less before they opened, over their count: what the connections add to the PSS `docs/benchmarks.md` reports for 10,000 connections | `Pss_Anon` in `/proc/<pid>/smaps_rollup` |
 | heap held per idle connection | `idle-tls` only: bytes and blocks allocated while connections open and make one request each, and still live once they sit idle | bpftrace uprobes and uretprobes |
 | binary size | the release binary's file size | |
 
-DHAT would give instructions and allocations in one run, but the binary's
-global allocator is mimalloc, whose calls DHAT does not see, so allocations
-come from uprobes on the binary itself.
+DHAT does not see mimalloc's calls, so allocations come from uprobes on the
+binary itself.
 
-Each scenario drives the proxy with one client on one connection, one request
-at a time, so a run does the same work in the same order every time. The cost
-of a request is marginal: after a warm-up connection, a connection of 2N
-requests is measured against one of N, and the difference divided by N is
-what one more request costs, with startup, config loading and connection
-setup cancelled out. cachegrind needs two proxy processes for it. The bpftrace
-run goes at full speed, so it takes five times the requests: its counters are
-read at a marker (the harness's `kill(pid, 0)` on the proxy) after each
-connection, three 5N/10N pairs in one process, median of the three.
-`tls-handshake` opens a new connection per request, so its cost includes the
-full handshake. `h1-all` runs its health probes once an hour, since how many
-land in a run follows its length, not its requests.
+Each scenario drives the proxy with one client on one connection, one request at
+a time, so a run does the same work in the same order every time. The cost of a
+request is marginal: after a warm-up connection, a connection of 2N requests is
+measured against one of N, and the difference divided by N is what one more
+request costs. Startup, config loading and connection setup cancel out.
+cachegrind needs two proxy processes for it. The bpftrace run goes at full
+speed, so it takes five times the requests, three 5N/10N pairs in one process,
+and gives the median of the three. Its counters are read at a marker (the
+harness's `kill(pid, 0)` on the proxy) after each connection. `tls-handshake`
+opens a new connection per request, so its cost includes the full handshake.
+`h1-all` runs its health probes once an hour, since how many land in a run
+follows its length, not its requests.
 
 | Scenario | N (cachegrind) | Scenario | N (cachegrind) |
 |---|---|---|---|
@@ -1084,36 +1069,43 @@ land in a run follows its length, not its requests.
 | `idle-tls` | 500 connections | | |
 
 aws-lc's CPU jitter entropy source samples the clock until it has jittered
-enough, so its instruction count follows the host: on identical binaries it
+enough, so its instruction count follows the host. On identical binaries it
 moved `h1` by up to 16%. Its functions are left out of the instruction count.
 
 ### Profiles
 
-The same runs say where the instructions go. cachegrind's two runs give each function's own
-instructions per request, for both binaries, by the same difference of 2N and N requests;
-`cg_annotate --diff` prints that difference as cachegrind's own report. The head also runs
-twice under callgrind, for each function's inclusive instructions per request (the function
-and everything it calls) and what each caller spends in it. A function inlined into another
-is counted in it. The measured binary is stripped, but `upstreamer-unguided` keeps its line
-tables in a `debug` output, which the job installs where valgrind looks for them by build ID,
-so cachegrind also counts each source file and line, inlined code in its own file.
+The same runs say where the instructions go. cachegrind's two runs give each
+function's own instructions per request, for both binaries, by the same
+difference of 2N and N requests; `cg_annotate --diff` prints that difference as
+cachegrind's own report. The head also runs twice under callgrind, for each
+function's inclusive instructions per request (the function and everything it
+calls) and what each caller spends in it. That adds about two cachegrind runs'
+time per scenario. An inlined function is counted in the one that holds it. The
+measured binary is stripped, but `upstreamer-unguided` keeps its line tables in
+a `debug` output, which the job installs where valgrind looks for them by build
+ID, so cachegrind also counts each source file and line, inlined code in its own
+file.
 
-Each counts job writes `profiles/<scenario>.md` (the top 100 functions by own and by inclusive
-instructions, what changed against main, the top 100 source files and lines, and the callers of
-the 15 costliest functions) and `profiles/<scenario>-<base|head>.cg_annotate.txt`, cachegrind's
-report, whose head copy also annotates the checkout's hottest source lines, and uploads them as
-the `profiles <group>` artifact. The comment lists the 10 costliest functions of each scenario,
-folded, with the five whose own instructions moved most. callgrind adds about two cachegrind runs' time per scenario.
+The job writes two files per scenario and uploads them as the `counts` artifact:
+
+- `profiles/<scenario>.md`: the top 100 functions by own and by inclusive
+  instructions, what changed against main, the top 100 source files and lines,
+  and the callers of the 15 costliest functions.
+- `profiles/<scenario>-<base|head>.cg_annotate.txt`: cachegrind's report, whose
+  head copy also annotates the checkout's hottest source lines.
+
+The comment lists the 10 costliest functions of each scenario, folded, with the
+five whose own instructions moved most.
 
 ### Noise
 
-Measured on GitHub's x86_64 runners: two builds of one source against each
-other, four repetitions each, eight samples per cell, the spread (largest less
-smallest). Instructions take the larger spread of two such runs. The two HTTP/3
-rows were measured by re-running CI's counts job on one commit, a pull request
-that leaves the proxy unchanged: base and head are builds of one source, each
-run a pair on a runner of its own, so each run is two samples. `h3` has 12
-samples from six runs, `large-response-h3` eight from four.
+The table gives the spread (largest less smallest) of two builds of one source
+against each other, measured on GitHub's x86_64 runners with four repetitions
+each, eight samples per cell. Instructions take the larger spread of two such
+runs. The two HTTP/3 rows come from re-running CI's counts job on one commit
+that leaves the proxy unchanged. Each run is a pair on a runner of its own, so
+two samples: `h3` has 12 samples from six runs, `large-response-h3` eight from
+four.
 
 | Scenario | instructions | allocations | bytes | syscalls |
 |---|---|---|---|---|
@@ -1129,36 +1121,39 @@ samples from six runs, `large-response-h3` eight from four.
 | `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
 
 `idle-tls` held 3,456 bytes in 7 blocks per connection on every run. Its
-anonymous PSS per connection spread 16 bytes (2,466 to 2,482, 0.66%) over
-eight samples on an AMD Ryzen 7 5800U VM: two 4 KiB pages over 500
-connections. The whole PSS is no use as a difference: its file-backed part,
-the binary's and the libraries' pages, is divided among every process that
-maps the same files, and on a host running other copies of the binary it
-moved by megabytes between two readings, more than 500 connections add. HTTP/3
-moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with how
-many bytes each read finds, which follows the timing of client, proxy and
-origin. A 1 KiB response over HTTP/3 takes about 7 allocations and 62,000
-instructions per request, which held within 0.13 allocations and 1.6%. Both at once,
-in `large-response-h3`, move the allocations: about 300 per request, from 304 to
-342 on identical binaries.
+anonymous PSS per connection spread 16 bytes (2,466 to 2,482, 0.66%) over eight
+samples on an AMD Ryzen 7 5800U VM: two 4 KiB pages over 500 connections. The
+whole PSS cannot be compared, since its file-backed part, the binary's and the
+libraries' pages, is divided among every process that maps the same files. On a
+host running other copies of the binary it moved by megabytes between two
+readings, more than 500 connections add.
 
-The comment marks a change with ⚠️ when it exceeds twice its cell's spread
-and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
-syscall, 64 bytes of anonymous PSS per idle connection, 4 KiB of binary. One more heap allocation per request therefore shows
-in every scenario but `large-response-h3`; one more syscall shows everywhere
-but the 1 MiB bodies. The syscalls of the 1 MiB bodies over TLS are
-shown and never flagged: between two
+HTTP/3 moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with
+how many bytes each read finds, which follows the timing of client, proxy and
+origin. A 1 KiB response over HTTP/3 takes about 7 allocations and 62,000
+instructions per request, which held within 0.13 allocations and 1.6%. Both
+causes together, in `large-response-h3`, move the allocations: about 300 per
+request, from 304 to 342 on identical binaries.
+
+The comment marks a change with ⚠️ when it exceeds twice its cell's spread and
+the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
+syscall, 64 bytes of anonymous PSS per idle connection, 4 KiB of binary. One
+more heap allocation per request therefore shows in every scenario but
+`large-response-h3`; one more syscall shows everywhere but the 1 MiB bodies. The
+syscalls of the 1 MiB bodies over TLS are shown and never flagged. Between two
 runners, identical binaries moved `large-upload` from 119 to 193 syscalls per
 request, far beyond the spread four repetitions on one pair of runners gave.
 Over HTTP/3 the same bodies took 147 to 150 syscalls on four runners, which
 `large-response-h3` flags against its spread.
+
 `NOISE` in `harness/counts.py` holds the spreads and `UNFLAGGED` the metrics
-left out; `bench counts --reps 4` with two builds of one source as base and
-head prints the spreads again.
+left out; `bench counts --reps 4` with two builds of one source as base and head
+prints the spreads again.
 
 ### Running it
 
-Linux only, with root for bpftrace (the harness runs it through `sudo -n`):
+Counts need Linux, and root for bpftrace, which the harness runs through `sudo
+-n`:
 
 ```
 nix build .#upstreamer-unguided -o head && nix build github:GustavoWidman/upstreamer#upstreamer-unguided -o base
@@ -1166,12 +1161,12 @@ nix run .#bench-counts -- counts --base base/bin/upstreamer --head head/bin/upst
 ```
 
 `--scenarios` takes a comma list, `--reps` repeats everything and reports
-medians. `--no-trace` runs no bpftrace and needs no root: instructions,
-profiles and PSS, with allocations, bytes, syscalls and heap held left out
-of the report. valgrind looks for the binaries' line tables under
-`/usr/lib/debug/.build-id`; without root, link the `debug` outputs'
-`lib/debug/.build-id` into one directory and pass it as
-`VALGRIND_OPTS=--extra-debuginfo-path=<dir>`. Without `--base` it reports the head's counts alone. Results go to
+medians. Without `--base` it reports the head's counts alone. `--no-trace` runs
+no bpftrace and needs no root: instructions, profiles and PSS, with allocations,
+bytes, syscalls and heap held left out of the report. valgrind looks for the
+binaries' line tables under `/usr/lib/debug/.build-id`; without root, link the
+`debug` outputs' `lib/debug/.build-id` into one directory and pass it as
+`VALGRIND_OPTS=--extra-debuginfo-path=<dir>`. Results go to
 `<out>/counts/counts.json` and `counts.md`; `bench counts-report` merges the
 `counts.json` of several runs over disjoint scenarios into one report.
 
@@ -1181,9 +1176,9 @@ the package's profile trains with.
 
 ## Known noise
 
-- The VM's vCPUs share a power-limited mobile CPU; total load sets the clock,
-  so absolute numbers do not transfer to other machines. Rankings under equal
-  conditions are what the harness decides.
+- Total load sets the clock of the VM's shared CPU ([Topology](#topology)), so
+  absolute numbers do not transfer to other machines. The harness decides
+  rankings under equal conditions.
 - Other jobs on lab (CI runners, builds, a deployment daemon's dry-run
   builds). The quiet gate and the `foreign_load` and `steal` flags keep them
   out of the medians.
