@@ -878,6 +878,19 @@ async fn a_truncated_chunked_body_is_an_error_not_an_end() {
     assert!(response.next_line().await.is_err());
 }
 
+#[tokio::test]
+async fn a_trailer_line_without_an_end_is_an_error_at_the_size_of_a_head() {
+    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Filler: ".to_vec();
+    wire.resize(wire.len() + 1024 * 1024, b'a');
+    let fake = Fake::new(move |_| Reply::Pieces(vec![wire.clone()]));
+    let mut cluster = fake.cluster(None);
+    let mut response = api::get(&mut cluster, "/watch", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let error = response.next_line().await.unwrap_err();
+    assert_eq!(error.to_string(), "trailer line too long");
+}
+
 #[test]
 fn backoff_doubles_to_the_cap_and_jitters_in_the_upper_half() {
     let mut backoff = Backoff::new(Timing::default());

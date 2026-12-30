@@ -323,6 +323,9 @@ impl Body {
                     }
                     Chunk::Trailer => {
                         let Some(end) = memchr(b'\n', &self.raw) else {
+                            if self.raw.len() > MAX_HEAD {
+                                return Err(bad("trailer line too long"));
+                            }
                             return Ok(true);
                         };
                         let empty = end == 0 || (end == 1 && self.raw[0] == b'\r');
