@@ -13,7 +13,7 @@ runs:
   steps:
     - if: env.NIX_SAVE_INPUTS != ''
       continue-on-error: true
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/nix
         key: ${{ env.NIX_SAVE_INPUTS }}
@@ -24,7 +24,7 @@ runs:
       run: '"$GITHUB_ACTION_PATH/../builds" export common "$RUNNER_TEMP/nix-builds/common"'
     - if: steps.common.outputs.exported == 'true'
       continue-on-error: true
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/nix-builds/common
         key: ${{ env.NIX_SAVE_COMMON }}
@@ -37,7 +37,7 @@ runs:
       run: '"$GITHUB_ACTION_PATH/../builds" export "$BUILDS" "$RUNNER_TEMP/nix-builds/entry"'
     - if: steps.entry.outputs.exported == 'true'
       continue-on-error: true
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/nix-builds/entry
         key: ${{ env.NIX_SAVE_ENTRY }}
