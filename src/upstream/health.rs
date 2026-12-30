@@ -2,7 +2,7 @@ use crate::log::{info, warning};
 use crate::msg::{Method, ResponseHead, Status};
 use crate::plan::{OriginId, OriginKey, PassivePlan, ProbePlan};
 use crate::proto::h1::codec::{self, Limits, Parsed};
-use crate::proxy::pool::OriginLocal;
+use crate::proxy::{self, pool::OriginLocal};
 use crate::runtime::Core;
 use crate::upstream::{Origin, Upstreams};
 use bytes::{Buf, BytesMut};
@@ -224,8 +224,13 @@ fn probe_of(origin: &Origin) -> &ProbePlan {
 
 async fn run_probe(core: &Core, up: &Upstreams, id: OriginId) -> bool {
     let plan = probe_of(up.origin(id));
+    if up.origin(id).spec.http2 {
+        let probe = Box::pin(proxy::http2::probe(core, up, id, plan));
+        let status = tokio::time::timeout(plan.timeout, probe).await;
+        return matches!(status, Ok(Some(status)) if plan.expect.contains(status));
+    }
     let attempt = async {
-        let mut conn = crate::proxy::dial(core, up, id, plan.timeout).await.ok()?;
+        let mut conn = proxy::dial(core, up, id, plan.timeout).await.ok()?;
         conn.io
             .write_all_vectored(&mut [IoSlice::new(&plan.request)])
             .await
@@ -316,6 +321,7 @@ mod tests {
                 port: 80,
                 addr: crate::plan::OriginAddr::Ip("10.0.0.1:80".parse().unwrap()),
                 tls: None,
+                http2: false,
                 idle: Duration::from_secs(60),
                 probe: None,
             },

@@ -1,9 +1,11 @@
 use crate::cache::{Filling, Slices};
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
+use crate::msg::Fields;
 use crate::net::buf::{LARGE, Lender};
 use crate::proto::h1::codec::Chunked;
 use crate::proto::h1::server::H1Body;
+use crate::proxy::http2::{Http2Body, Upload};
 use crate::proxy::{UpstreamBody, WATCH_CLIENT_AFTER, relay};
 use crate::runtime::Core;
 use bytes::{Bytes, BytesMut};
@@ -14,6 +16,7 @@ pub(crate) enum Body {
     Bytes(Bytes),
     File(FileBody),
     Upstream(UpstreamBody),
+    Http2(Box<Http2Body>),
     Cached(Bytes),
     Filling(Box<Filling>),
     Sliced(Box<Slices>),
@@ -29,6 +32,7 @@ impl Body {
             Body::Bytes(bytes) => Some(bytes.len() as u64),
             Body::File(file) => Some(file.range.end - file.range.start),
             Body::Upstream(upstream) => upstream.len(),
+            Body::Http2(http2) => http2.len(),
             Body::Cached(bytes) => Some(bytes.len() as u64),
             Body::Filling(filling) => filling.body.len(),
             Body::Sliced(slices) => Some(slices.len()),
@@ -55,6 +59,7 @@ impl Body {
                 let next = upstream.next_chunk().await;
                 self.upstream_end(core, next)
             }
+            Body::Http2(http2) => http2.next_chunk().await,
             Body::Cached(bytes) => {
                 let piece = bytes.split_to(bytes.len().min(PIECE));
                 if bytes.is_empty() {
@@ -89,6 +94,22 @@ impl Body {
             }
             Body::Sliced(slices) => Box::pin(slices.next(core, Some(own))).await,
             _ => self.next_chunk(core).await,
+        }
+    }
+
+    pub fn take_trailers(&mut self) -> Option<Box<Fields>> {
+        match self {
+            Body::Http2(http2) => http2.take_trailers(),
+            Body::Encoded(encoded) => encoded.inner.take_trailers(),
+            _ => None,
+        }
+    }
+
+    pub fn take_upload(&mut self) -> Option<Box<Upload>> {
+        match self {
+            Body::Http2(http2) => http2.take_upload(),
+            Body::Encoded(encoded) => encoded.inner.take_upload(),
+            _ => None,
         }
     }
 
@@ -174,6 +195,14 @@ impl RequestBody<'_> {
             RequestBody::H1(body) => body.next_chunk().await,
             RequestBody::H2(body) => body.next_chunk().await,
             RequestBody::H3(body) => body.next_chunk().await,
+        }
+    }
+
+    pub fn take_trailers(&mut self) -> Option<Box<Fields>> {
+        match self {
+            RequestBody::Empty | RequestBody::H1(_) => None,
+            RequestBody::H2(body) => body.take_trailers(),
+            RequestBody::H3(body) => body.take_trailers(),
         }
     }
 }

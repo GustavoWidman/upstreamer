@@ -107,6 +107,11 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../examples/load-balanced.toml"),
     ),
     (
+        "grpc",
+        "a gRPC service on HTTP/2 origins",
+        include_str!("../examples/grpc.toml"),
+    ),
+    (
         "cached",
         "responses kept in memory, with stale ones while the origin is slow or down",
         include_str!("../examples/cached.toml"),

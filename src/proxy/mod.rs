@@ -1,4 +1,5 @@
 pub(crate) mod conn;
+pub(crate) mod http2;
 pub(crate) mod pool;
 pub(crate) mod relay;
 pub(crate) mod timer;
@@ -138,9 +139,9 @@ pub(crate) struct Upgrade {
 pub(crate) enum ProxyError {
     Dial(io::Error),
     DialTimeout,
-    Tls(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
+    Tls(io::Error),
     ResponseHeaderTimeout,
-    Upstream(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
+    Upstream(io::Error),
     BadResponse,
     ClientGone,
     NoOrigin,
@@ -182,6 +183,9 @@ pub(crate) async fn forward(
 ) -> Result<(), ProxyError> {
     if !Allowance::admits(ex.pending.max_body, &body) {
         return Err(ProxyError::BodyTooLarge);
+    }
+    if plan.http2 {
+        return Box::pin(http2::forward(core, snap, plan, ex, body, interim, resp)).await;
     }
     let upgrade = wants_upgrade(ex);
     let received = ex.req.fields.checkpoint();
@@ -801,10 +805,15 @@ async fn connect(
             .map_err(|e| ProxyError::Tls(io::Error::other(e)))?,
         None => ServerName::IpAddress(addr.ip().into()),
     };
-    let config = core.upstreams.client_tls(tls.verify);
+    let config = core.upstreams.client_tls(tls.verify, up.http2);
     let stream = tls::ClientStream::connect(sock, config, name)
         .await
         .map_err(ProxyError::Tls)?;
+    if up.http2 && !stream.chose_h2() {
+        return Err(ProxyError::Tls(io::Error::other(
+            "it did not choose `h2` by ALPN",
+        )));
+    }
     Ok(UpstreamIo::Tls(Box::new(stream)))
 }
 

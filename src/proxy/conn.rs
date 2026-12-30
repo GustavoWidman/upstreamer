@@ -68,6 +68,13 @@ impl UpstreamIo {
         }
     }
 
+    pub fn socket(&self) -> &crate::net::Socket {
+        match self {
+            UpstreamIo::Plain(io) => io.socket(),
+            UpstreamIo::Tls(tls) => tls.socket(),
+        }
+    }
+
     pub fn hung_up_or_readable(&self) -> bool {
         match self {
             UpstreamIo::Plain(io) => io.socket().hung_up_or_readable(),
@@ -98,6 +105,16 @@ impl AsyncWrite for UpstreamIo {
         match self.get_mut() {
             UpstreamIo::Plain(io) => Pin::new(io).poll_write(cx, buf),
             UpstreamIo::Tls(tls) => Pin::new(&mut **tls).poll_write(cx, buf),
+        }
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            UpstreamIo::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            UpstreamIo::Tls(tls) => Pin::new(&mut **tls).poll_write_vectored(cx, bufs),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

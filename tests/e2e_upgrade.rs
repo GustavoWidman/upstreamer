@@ -717,6 +717,63 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
 }
 
 #[test]
+fn a_stream_to_an_http2_origin_goes_on_in_the_old_process() {
+    let rt = multi_thread_runtime();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let origin = listener.local_addr().unwrap();
+    rt.spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(io).await.unwrap();
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    tokio::spawn(async move {
+                        let head = http::Response::new(());
+                        let mut stream = respond.send_response(head, false).unwrap();
+                        let mut body = request.into_body();
+                        while let Some(Ok(data)) = body.data().await {
+                            stream.send_data(data, false).unwrap();
+                        }
+                        let _ = stream.send_trailers(http::HeaderMap::new());
+                    });
+                }
+            });
+        }
+    });
+    let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let tls = reserve_udp();
+    let to = json!({ "to": format!("http://{origin}"), "http2": true });
+    let mut proxy = Proxy::start_program(
+        &program.path,
+        sites(&dir, tls.addr, json!([{ "proxy": to }])),
+        json!({ "timeouts": { "shutdown": "15s" } }),
+    );
+    let new = rt.block_on(async {
+        let mut client = H2::connect(tls.addr, HOST).await.unwrap();
+        let (response, mut say) = client.start_post("/", None).await.unwrap();
+        let mut hear = response.await.unwrap().into_body();
+        say.send_data("before".into(), false).unwrap();
+        assert_eq!(hear.data().await.unwrap().unwrap(), "before");
+
+        program.replace();
+        proxy.signal(libc::SIGHUP);
+        let new = handed_over(&proxy);
+        say.send_data("after".into(), true).unwrap();
+        assert_eq!(hear.data().await.unwrap().unwrap(), "after");
+        assert!(hear.data().await.is_none());
+
+        let mut client = H2::connect(tls.addr, HOST).await.unwrap();
+        assert_eq!(client.get("/").await.unwrap().status, 200);
+        new
+    });
+    let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+    assert!(status.success(), "{status}");
+    stop_successor(&proxy, new);
+}
+
+#[test]
 fn a_login_is_answered_by_the_process_that_hashes_it() {
     let program = Program::install();
     let dir = tempfile::tempdir().unwrap();

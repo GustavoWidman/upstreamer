@@ -61,6 +61,7 @@ impl Compiler<'_> {
                 response_header_timeout: Some(timeout),
                 tunnel_idle: None,
                 early_hints: false,
+                http2: false,
                 forwarding,
             },
             target,

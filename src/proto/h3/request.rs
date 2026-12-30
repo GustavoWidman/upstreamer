@@ -1,9 +1,10 @@
 use super::conn::Shared;
 use super::frame::{self, Frame, Frames, Stop, Take, encode_varint, put_varint};
 use super::quic::{Code, Gone, Quic, Receiving, Sending};
-use crate::msg::{RequestHead, Status};
-use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
+use crate::msg::{Fields, RequestHead, Status};
+use crate::proto::head::{HeadBuilder, Limits, Verdict, Wire};
 use crate::proto::qpack::{self, Section, Undecodable};
+use crate::proto::trailers::Trailers;
 use bytes::{Bytes, BytesMut};
 use std::cell::RefCell;
 use std::io;
@@ -22,6 +23,11 @@ impl<Q: Quic> Request<Q> {
                 phase: Phase::Head,
                 max_section: 0,
                 malformed: false,
+                first: None,
+                declared: None,
+                received: 0,
+                ended: false,
+                trailers: None,
                 shared: shared.clone(),
             },
             send: Outgoing {
@@ -108,6 +114,14 @@ pub(crate) struct Incoming<Q: Quic> {
     phase: Phase,
     max_section: usize,
     malformed: bool,
+    first: Option<Bytes>,
+    /// The request's Content-Length. RFC 9114 section 4.1.2 makes a body of another length
+    /// malformed, so the data is checked against it: an origin that was promised `n` bytes
+    /// never gets more or fewer.
+    declared: Option<u64>,
+    received: u64,
+    ended: bool,
+    trailers: Option<Box<Fields>>,
     shared: Rc<Shared<Q>>,
 }
 
@@ -161,8 +175,11 @@ impl<Q: Quic> Incoming<Q> {
                 Ok(Some(Frame::Piece(bytes))) => return Ok(Some(bytes)),
                 Ok(Some(Frame::Whole { payload, .. })) => {
                     match with_scratch(|scratch| trailers(payload, max, &mut scratch.strings)) {
-                        Ok(true) => self.phase = Phase::Trailers,
-                        Ok(false) => return Err(self.malformed()),
+                        Ok(Some(trailers)) => {
+                            self.trailers = trailers;
+                            self.phase = Phase::Trailers;
+                        }
+                        Ok(None) => return Err(self.malformed()),
                         Err(Undecodable) => {
                             self.shared.fail(Code::QpackDecompressionFailed);
                             return Err(Broken::Closed);
@@ -185,20 +202,46 @@ impl<Q: Quic> Incoming<Q> {
     }
 
     pub async fn body(&mut self, declared: Option<u64>) -> Result<Option<Body<'_, Q>>, Broken> {
-        match self.data().await? {
-            None if declared.unwrap_or(0) == 0 => Ok(None),
-            None => Err(self.malformed()),
-            Some(first) => Ok(Some(Body {
-                recv: self,
-                first: Some(first),
-                declared,
-                received: 0,
-                ended: false,
-            })),
+        self.declared = declared;
+        match self.data().await {
+            Ok(None) if declared.unwrap_or(0) == 0 => {
+                self.ended = true;
+                Ok(None)
+            }
+            Ok(None) => Err(self.malformed()),
+            Ok(Some(first)) => {
+                self.first = Some(first);
+                Ok(Some(self.lend()))
+            }
+            Err(broken) => {
+                self.ended = true;
+                Err(broken)
+            }
+        }
+    }
+
+    pub fn open(&mut self, declared: Option<u64>) -> Body<'_, Q> {
+        self.declared = declared;
+        self.lend()
+    }
+
+    pub fn lend(&mut self) -> Body<'_, Q> {
+        Body {
+            declared: self.declared,
+            recv: self,
+        }
+    }
+
+    /// RFC 9114 section 4.1: a response sent before the whole request was read tells the client
+    /// to stop sending.
+    pub fn done(&mut self) {
+        if !self.ended {
+            self.stop(Code::NoError);
         }
     }
 
     fn malformed(&mut self) -> Broken {
+        self.ended = true;
         self.malformed = true;
         Broken::Malformed
     }
@@ -217,37 +260,31 @@ fn fail<Q: Quic>(shared: &Shared<Q>, code: Code) -> NoHead {
     NoHead::Closed
 }
 
-fn trailers(section: &[u8], max: usize, strings: &mut Vec<u8>) -> Result<bool, Undecodable> {
-    let mut size = 0;
-    let mut valid = true;
-    qpack::decode(section, strings, |name, value| {
-        size += name.len() + value.len() + 32;
-        valid = valid
-            && size <= max
-            && head::token(name)
-            && head::clean(Wire::H3, value)
-            && !head::connection_specific(name, value);
-    })?;
-    Ok(valid)
+fn trailers(
+    section: &[u8],
+    max: usize,
+    strings: &mut Vec<u8>,
+) -> Result<Option<Option<Box<Fields>>>, Undecodable> {
+    let mut trailers = Trailers::new(Wire::H3, max);
+    qpack::decode(section, strings, |name, value| trailers.field(name, value))?;
+    Ok(trailers.finish())
 }
 
 pub(crate) struct Body<'a, Q: Quic> {
     recv: &'a mut Incoming<Q>,
-    first: Option<Bytes>,
     pub declared: Option<u64>,
-    received: u64,
-    ended: bool,
 }
 
 impl<Q: Quic> Body<'_, Q> {
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
-        let chunk = match self.first.take() {
+        let recv = &mut *self.recv;
+        let chunk = match recv.first.take() {
             Some(first) => Some(first),
-            None if self.ended => None,
-            None => match self.recv.data().await {
+            None if recv.ended => None,
+            None => match recv.data().await {
                 Ok(chunk) => chunk,
                 Err(broken) => {
-                    self.ended = true;
+                    recv.ended = true;
                     return Err(match broken {
                         Broken::Malformed => io::ErrorKind::InvalidData.into(),
                         Broken::Gone | Broken::Closed => io::ErrorKind::ConnectionReset.into(),
@@ -257,40 +294,30 @@ impl<Q: Quic> Body<'_, Q> {
         };
         match chunk {
             Some(chunk) => {
-                self.received += chunk.len() as u64;
-                if self
-                    .declared
-                    .is_some_and(|declared| self.received > declared)
-                {
-                    return Err(self.malformed());
+                recv.received += chunk.len() as u64;
+                match recv.declared {
+                    Some(declared) if recv.received > declared => {
+                        recv.malformed();
+                        Err(io::ErrorKind::InvalidData.into())
+                    }
+                    _ => Ok(Some(chunk)),
                 }
-                Ok(Some(chunk))
             }
             None => {
-                self.ended = true;
-                if self
-                    .declared
-                    .is_some_and(|declared| self.received != declared)
-                {
-                    return Err(self.malformed());
+                recv.ended = true;
+                match recv.declared {
+                    Some(declared) if recv.received != declared => {
+                        recv.malformed();
+                        Err(io::ErrorKind::InvalidData.into())
+                    }
+                    _ => Ok(None),
                 }
-                Ok(None)
             }
         }
     }
 
-    fn malformed(&mut self) -> io::Error {
-        self.ended = true;
-        self.recv.malformed();
-        io::ErrorKind::InvalidData.into()
-    }
-}
-
-impl<Q: Quic> Drop for Body<'_, Q> {
-    fn drop(&mut self) {
-        if !self.ended {
-            self.recv.stop(Code::NoError);
-        }
+    pub fn take_trailers(&mut self) -> Option<Box<Fields>> {
+        self.recv.trailers.take()
     }
 }
 
@@ -372,7 +399,7 @@ impl<Q: Quic> Outgoing<Q> {
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
     ) -> Result<(), Unsent> {
-        let frame = self.headers(status, fields, None, &[])?;
+        let frame = self.headers(Some(status), fields, None, &[])?;
         Ok(self.send.write(frame).await?)
     }
 
@@ -386,7 +413,7 @@ impl<Q: Quic> Outgoing<Q> {
         if buffered.len() as u64 > body.unwrap_or(0) {
             return Err(Unsent::Length);
         }
-        let frame = self.headers(status, fields, body.filter(|&len| len > 0), buffered)?;
+        let frame = self.headers(Some(status), fields, body.filter(|&len| len > 0), buffered)?;
         let rest = self.send.write_head(frame, buffered.len()).await?;
         if let Some(len) = body {
             self.data = Data::Declared(len - (buffered.len() - rest.len()) as u64);
@@ -396,7 +423,7 @@ impl<Q: Quic> Outgoing<Q> {
 
     fn headers(
         &self,
-        status: Status,
+        status: Option<Status>,
         fields: impl FnOnce(&mut Section<'_>),
         data: Option<u64>,
         buffered: &[u8],
@@ -422,6 +449,20 @@ impl<Q: Quic> Outgoing<Q> {
             }
             Ok(sent(&[&out[start..], buffered]))
         })
+    }
+
+    pub async fn trailers(&mut self, trailers: &Fields) -> Result<(), Unsent> {
+        let frame = self.headers(
+            None,
+            |section| {
+                for (name, value, _) in trailers.live() {
+                    section.field(name, value);
+                }
+            },
+            None,
+            &[],
+        )?;
+        Ok(self.send.write(frame).await?)
     }
 
     pub async fn data(&mut self, chunk: Bytes) -> Result<(), Unsent> {
@@ -530,12 +571,15 @@ mod tests {
 
     #[test]
     fn trailers_are_fields_as_valid_as_a_heads_and_no_pseudo_header() {
-        let valid = |fields: &[(&str, &str)], max| trailers(&section(fields), max, &mut Vec::new());
-        assert_eq!(valid(&[], 0), Ok(true));
+        let kept = |fields: &[(&str, &str)], max| {
+            let trailers = trailers(&section(fields), max, &mut Vec::new()).expect("it decodes");
+            trailers.map(|fields| fields.map_or(0, |fields| fields.live().count()))
+        };
+        assert_eq!(kept(&[], 0), Some(0));
         let checksum = [("x-checksum", "0123456789abcdef"), ("x-trailer", "padded ")];
-        assert_eq!(valid(&checksum, 1024), Ok(true));
-        assert_eq!(valid(&checksum, 106), Ok(true));
-        assert_eq!(valid(&checksum, 105), Ok(false), "larger than a section");
+        assert_eq!(kept(&checksum, 1024), Some(2));
+        assert_eq!(kept(&checksum, 106), Some(2));
+        assert_eq!(kept(&checksum, 105), None, "larger than a section");
         for (fields, why) in [
             ([(":status!", "200")], "a pseudo-header field"),
             ([("X-Upper-Case", "v")], "an uppercase name"),
@@ -547,11 +591,10 @@ mod tests {
                 "a connection-specific field",
             ),
         ] {
-            assert_eq!(valid(&fields, 1024), Ok(false), "{why}");
+            assert_eq!(kept(&fields, 1024), None, "{why}");
         }
-        assert_eq!(
-            trailers(&[0, 0, 0x80], 1024, &mut Vec::new()),
-            Err(Undecodable),
+        assert!(
+            trailers(&[0, 0, 0x80], 1024, &mut Vec::new()).is_err(),
             "a section that does not decode"
         );
     }

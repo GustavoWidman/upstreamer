@@ -15,6 +15,12 @@ pub(crate) fn write_request_head(
     framing: OutFraming,
     upgrade: bool,
 ) {
+    edit_request(ex, proxy);
+    ex.out.clear();
+    codec::write_request_head(&ex.req, framing, upgrade, &mut ex.out);
+}
+
+pub(crate) fn edit_request(ex: &mut Exchange, proxy: &ProxyPlan) {
     if let Some(received) = crate::proxy::max_forwards(ex) {
         let left = received.saturating_sub(1).min(u128::from(u64::MAX));
         let mut digits = [0u8; 20];
@@ -35,8 +41,6 @@ pub(crate) fn write_request_head(
         }
     }
     drop_respelled(&proxy.headers, &mut ex.req.fields, received);
-    ex.out.clear();
-    codec::write_request_head(&ex.req, framing, upgrade, &mut ex.out);
 }
 
 fn forwarding(ex: &mut Exchange, f: Forwarding) {

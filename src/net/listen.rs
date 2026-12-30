@@ -146,7 +146,7 @@ fn keepalive() -> TcpKeepalive {
 }
 
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
-pub(super) fn setsockopt_int(
+pub(crate) fn setsockopt_int(
     sock: &socket2::Socket,
     level: libc::c_int,
     name: libc::c_int,

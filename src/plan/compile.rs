@@ -855,6 +855,14 @@ impl<'s> Compiler<'s> {
             forwarding.client = 0;
         }
         let ops = self.header_ops(headers, &at.at("headers"), scope);
+        let http2 = matches!(spec, config::ProxySpec::Full(full) if full.http2);
+        if http2 && timeouts.tunnel_idle.is_some() {
+            self.error(
+                &at.at("timeouts").at("tunnelIdle"),
+                "a step with `http2` has no tunnels: WebSocket upgrades need an HTTP/1.1 origin",
+            );
+            return None;
+        }
         Some(ProxyPlan {
             to,
             headers: ops.into(),
@@ -862,6 +870,7 @@ impl<'s> Compiler<'s> {
             response_header_timeout: timeouts.response_header.map(|d| d.0),
             tunnel_idle: timeouts.tunnel_idle.map(|d| d.0),
             early_hints: matches!(spec, config::ProxySpec::Full(full) if full.early_hints),
+            http2,
             forwarding,
         })
     }
@@ -2184,6 +2193,42 @@ mod tests {
         };
         let removed = p.headers.iter().find(|h| &*h.name.name == b"x-a").unwrap();
         assert!(removed.value.is_none(), "`false` removes the header");
+    }
+
+    #[test]
+    fn an_origin_spoken_to_in_http2_is_another_origin() {
+        let (plan, _) = compile_json(
+            &site(
+                r#"[{"when":{"path":"/a"},"proxy":"http://127.0.0.1:9000"},
+                    {"proxy":{"to":"http://127.0.0.1:9000","http2":true}}]"#,
+            ),
+            &[],
+        )
+        .unwrap();
+        let http2: Vec<bool> = plan.origins.iter().map(|origin| origin.http2).collect();
+        assert_eq!(http2, [false, true]);
+    }
+
+    #[test]
+    fn http2_origins_have_neither_a_cache_nor_tunnels() {
+        let step = |keys: &str| {
+            let routes = format!(r#"[{{"proxy":{{"to":"http://a","http2":true,{keys}}}}}]"#);
+            errors(&site(&routes), &[])
+        };
+        assert_eq!(
+            step(r#""cache":{}"#),
+            [
+                "/sites/0/routes/0/proxy/cache: `cache` stores the responses of HTTP/1.1 origins: \
+                 leave out `cache` or `http2`"
+            ]
+        );
+        assert_eq!(
+            step(r#""timeouts":{"tunnelIdle":"1h"}"#),
+            [
+                "/sites/0/routes/0/proxy/timeouts/tunnelIdle: a step with `http2` has no tunnels: \
+                 WebSocket upgrades need an HTTP/1.1 origin"
+            ]
+        );
     }
 
     #[cfg(not(feature = "kubernetes"))]
