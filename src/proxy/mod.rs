@@ -437,6 +437,7 @@ async fn attempt(
         body => send_chunks(&ex.out, body, &mut conn, idle, &mut allowance).await,
     };
     let sent = match sent {
+        Ok(Sent::Nothing) => return Err(conn.fail(core, ProxyError::BodyTooLarge)),
         Ok(sent) => sent,
         Err(_) => return Err(conn.fail(core, ProxyError::ClientGone)),
     };
@@ -479,6 +480,7 @@ async fn attempt(
         Err(error) => {
             ex.recycle(head);
             if sent == Sent::TooLarge {
+                ex.unanswered = true;
                 return Err(conn.fail(core, ProxyError::BodyTooLarge));
             }
             if let (ProxyError::ClientGone, RequestBody::H1(body)) = (&error, body) {
@@ -501,6 +503,7 @@ async fn attempt(
         }
         if sent == Sent::TooLarge {
             ex.recycle(head);
+            ex.unanswered = true;
             return Err(conn.fail(core, ProxyError::BodyTooLarge));
         }
         *resp = Response {
@@ -667,7 +670,10 @@ async fn send_chunks(
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         let data = chunk.as_deref().unwrap_or_default();
         if allowance.data(data).is_err() {
-            return Ok(Sent::TooLarge);
+            return Ok(match head {
+                [] => Sent::TooLarge,
+                _ => Sent::Nothing,
+            });
         }
         let mut slices = relay::framed(head, data, chunked, chunk.is_none(), &mut size);
         if conn.io.write_all_vectored(&mut slices).await.is_err() {

@@ -2070,6 +2070,41 @@ fn a_change_through_any_site_and_any_name_of_the_host_removes_what_is_stored() {
     }
 }
 
+/// The origin may have acted on the part that it got.
+#[test]
+fn a_change_whose_body_is_too_large_removes_what_is_stored_once_the_origin_got_some_of_it() {
+    let origin = Noting::numbering("Cache-Control: max-age=60");
+    let proxy = Proxy::start(site(json!([
+        { "maxBody": 1000 },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    let removed = |sent: &[&[u8]]| {
+        get(&proxy, "/", "");
+        assert!(get(&proxy, "/", "").header("age").is_some());
+        let mut client = proxy.client();
+        for piece in sent {
+            client.send(piece).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(client.response(false).unwrap().status, 413);
+        get(&proxy, "/", "").header("age").is_none()
+    };
+    let head = b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let large = chunk(1001);
+    assert!(removed(&[head, &chunk(900), &large]));
+    assert!(
+        !removed(&[&[&head[..], &large].concat()]),
+        "nothing was sent"
+    );
+    let told = b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1001\r\n\r\n";
+    assert!(!removed(&[told]), "refused by its length");
+}
+
+fn chunk(size: usize) -> Vec<u8> {
+    let data = "a".repeat(size);
+    format!("{size:x}\r\n{data}\r\n").into_bytes()
+}
+
 #[test]
 fn a_change_that_is_not_answered_removes_what_is_stored() {
     let left = Arc::new(AtomicUsize::new(0));
