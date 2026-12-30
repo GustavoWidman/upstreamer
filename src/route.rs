@@ -6,7 +6,7 @@ use crate::plan::cond::Test;
 use crate::plan::template::{MAX_CAPTURE, decoded_eq, query_values};
 use crate::plan::{
     Action, AuthPlan, Block, BlockKind, CachedProxy, Cond, FileProbe, FilesPlan, HeaderOp, Plan,
-    ProxyPlan, RegexId, SitePlan, Step, Terminal,
+    ProxyPlan, RegexId, SitePlan, Step, Terminal, drop_respelled,
 };
 use crate::runtime::RegexCaches;
 use regex_automata::Input;
@@ -439,6 +439,7 @@ fn transform<'p>(action: &'p Action, ex: &mut Exchange, fx: &mut Effects<'_>) ->
 }
 
 fn request_headers(ops: &[HeaderOp], ex: &mut Exchange) {
+    let received = ex.req.fields.table.len();
     for op in ops {
         match &op.value {
             None => ex.req.fields.remove(&op.name),
@@ -449,6 +450,7 @@ fn request_headers(ops: &[HeaderOp], ex: &mut Exchange) {
             }
         }
     }
+    drop_respelled(ops, &mut ex.req.fields, received);
 }
 
 fn answer<'p>(terminal: &'p Terminal, ex: &mut Exchange) -> Outcome<'p> {

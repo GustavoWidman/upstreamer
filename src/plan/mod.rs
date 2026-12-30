@@ -13,7 +13,7 @@ pub(crate) use template::Template;
 use crate::auth::password::Hash;
 use crate::encode::{Encoding, EncodingSet};
 use crate::exchange::{ASpan, Exchange};
-use crate::msg::{HeaderName, Status};
+use crate::msg::{Fields, HeaderName, Status, fold, spells};
 use smallvec::SmallVec;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -375,6 +375,23 @@ pub(crate) struct DiskSpec {
     pub memory: usize,
 }
 
+/// After `ops` edited a request, drops the fields it had `received` before under another spelling
+/// of a name they edit. A server that folds names would read one of those as the edited field.
+pub(crate) fn drop_respelled(ops: &[HeaderOp], fields: &mut Fields, received: usize) {
+    if ops.is_empty() {
+        return;
+    }
+    let bit = |name: &[u8]| 1u64 << (name.len() % 64);
+    let lengths = ops.iter().fold(0, |set, op| set | bit(&op.name.name));
+    let Fields { buf, table, .. } = fields;
+    for field in table[..received].iter_mut().filter(|field| field.live) {
+        let name = field.name.get(buf);
+        if lengths & bit(name) != 0 {
+            field.live = !ops.iter().any(|op| spells(name, &op.name.name));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Forwarding {
     pub forwarded_for: bool,
@@ -426,21 +443,27 @@ pub(crate) enum Written {
     Client(usize),
 }
 
-/// The field a proxy step writes that `name`, lowercase, spells with a `_` for one or more of its
-/// `-`. A server that hands fields to its application as CGI variables (`HTTP_X_FORWARDED_FOR`)
-/// folds the two bytes into one, so the application would read such a field from the client as the
-/// one the step wrote (the class of CVE-2015-0219). A name without a `_` gives `None`. Most have
-/// none, and the lengths of the written names and one scan for the byte settle those.
-pub(crate) fn underscored(name: &[u8]) -> Option<Written> {
+/// The field a proxy step writes that `name`, lowercase, is another spelling of. A server that
+/// hands fields to its application as CGI variables (`HTTP_X_FORWARDED_FOR`) writes one byte for
+/// all that are neither letters nor digits, so the application would read such a field from the
+/// client as the one the step wrote (the class of CVE-2015-0219). Most names have no byte but
+/// letters, digits and `-`. The lengths and first bytes of the written names settle nearly all
+/// of those, one scan the rest.
+pub(crate) fn respelled(name: &[u8]) -> Option<Written> {
     const LENGTHS: u32 =
         1 << 9 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17 | 1 << 19;
-    if name.len() >= 32 || LENGTHS & 1 << name.len() == 0 || !name.contains(&b'_') {
+    let plain = |&b: &u8| b == b'-' || b.is_ascii_alphanumeric();
+    if name.len() >= 32
+        || LENGTHS & 1 << name.len() == 0
+        || !matches!(name[0], b'c' | b'f' | b't' | b'x')
+        || name.iter().all(plain)
+    {
         return None;
     }
     let mut dashed = [0u8; 19];
     let dashed = &mut dashed[..name.len()];
     for (to, &from) in dashed.iter_mut().zip(name) {
-        *to = if from == b'_' { b'-' } else { from };
+        *to = fold(from);
     }
     match &*dashed {
         b"x-forwarded-for" => Some(Written::ForwardedFor),
@@ -695,7 +718,7 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLIENT_FIELDS, Written, client_field, underscored};
+    use super::{CLIENT_FIELDS, Written, client_field, respelled};
 
     #[test]
     fn every_client_field_is_found_by_its_name_and_no_other_name_is() {
@@ -715,26 +738,24 @@ mod tests {
     }
 
     #[test]
-    fn an_underscore_spelling_names_the_field_it_would_be_read_as() {
+    fn another_spelling_names_the_field_it_would_be_read_as() {
         for (i, name) in CLIENT_FIELDS.iter().enumerate() {
             if name.contains('-') {
-                let spelt = name.replace('-', "_");
-                assert_eq!(
-                    underscored(spelt.as_bytes()),
-                    Some(Written::Client(i)),
-                    "{spelt}"
-                );
+                for byte in ["_", ".", "~"] {
+                    let spelt = name.replace('-', byte);
+                    assert_eq!(
+                        respelled(spelt.as_bytes()),
+                        Some(Written::Client(i)),
+                        "{spelt}"
+                    );
+                }
                 let one = name.replacen('-', "_", 1);
-                assert_eq!(
-                    underscored(one.as_bytes()),
-                    Some(Written::Client(i)),
-                    "{one}"
-                );
+                assert_eq!(respelled(one.as_bytes()), Some(Written::Client(i)), "{one}");
             }
             assert_eq!(
-                underscored(name.as_bytes()),
+                respelled(name.as_bytes()),
                 None,
-                "{name} has no underscore"
+                "{name} is the name itself"
             );
         }
         for (spelt, written) in [
@@ -742,8 +763,9 @@ mod tests {
             ("x-forwarded_for", Written::ForwardedFor),
             ("x_forwarded_proto", Written::ForwardedProto),
             ("x_forwarded-host", Written::ForwardedHost),
+            ("x.forwarded_for", Written::ForwardedFor),
         ] {
-            assert_eq!(underscored(spelt.as_bytes()), Some(written), "{spelt}");
+            assert_eq!(respelled(spelt.as_bytes()), Some(written), "{spelt}");
         }
         for name in [
             "x-forwarded-for",
@@ -755,7 +777,7 @@ mod tests {
             "",
             "a_name_longer_than_any_field_a_step_writes",
         ] {
-            assert_eq!(underscored(name.as_bytes()), None, "{name}");
+            assert_eq!(respelled(name.as_bytes()), None, "{name}");
         }
     }
 }

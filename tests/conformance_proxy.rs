@@ -214,7 +214,7 @@ async fn a_name_an_origin_can_read_as_a_framing_field_is_refused_over_every_prot
     assert_eq!(origin.connections(), 0, "nothing reached the origin");
 }
 
-const UNDERSCORED: [(&str, &str); 14] = [
+const RESPELLED: [(&str, &str); 18] = [
     ("x_forwarded_for", "192.0.2.1"),
     ("x-forwarded_for", "192.0.2.2"),
     ("x_forwarded_proto", "https"),
@@ -229,20 +229,25 @@ const UNDERSCORED: [(&str, &str); 14] = [
     ("x_forwarded", "192.0.2.10"),
     ("forwarded_for", "192.0.2.11"),
     ("x_cluster-client_ip", "192.0.2.12"),
+    ("x.real.ip", "192.0.2.13"),
+    ("true.client.ip", "192.0.2.14"),
+    ("cf.connecting_ip", "192.0.2.15"),
+    ("x.forwarded.for", "192.0.2.16"),
 ];
 
 /// The class of CVE-2015-0219: an application that reads its fields as CGI variables
 /// (`HTTP_X_FORWARDED_FOR`) cannot tell `X_Forwarded_For` from the X-Forwarded-For the
-/// gateway wrote. An underscore spelling of a field the step writes does not reach the
-/// origin, over any protocol; a field of another name passes with its underscores.
+/// gateway wrote, nor can one that folds every other byte tell `X.Forwarded.For`. No other
+/// spelling of a field the step writes reaches the origin, over any protocol; a field of
+/// another name passes as it came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn underscore_spellings_of_forwarding_fields_do_not_reach_the_origin() {
+async fn other_spellings_of_forwarding_fields_do_not_reach_the_origin() {
     let origin = echo();
-    let mut sent = UNDERSCORED.to_vec();
+    let mut sent = RESPELLED.to_vec();
     sent.push(("x_trace_id", "kept"));
     let seen = seen_over_each_protocol(json!(origin.url()), &sent).await;
     for seen in &seen {
-        for (name, _) in UNDERSCORED {
+        for (name, _) in RESPELLED {
             assert!(values(seen, name).is_empty(), "{name}:\n{seen}");
         }
         assert_eq!(values(seen, "x_trace_id"), ["kept"], "{seen}");
@@ -252,17 +257,67 @@ async fn underscore_spellings_of_forwarding_fields_do_not_reach_the_origin() {
 }
 
 #[test]
-fn underscore_spellings_pass_with_the_fields_a_step_does_not_write() {
+fn other_spellings_pass_with_the_fields_a_step_does_not_write() {
     let origin = echo();
     let proxy = Proxy::start(site(json!([{ "proxy": {
         "to": origin.url(),
         "clientAddressHeaders": false,
     } }])));
-    let seen = proxy.client().roundtrip(&request_with(&UNDERSCORED)).text();
-    for (name, value) in UNDERSCORED {
-        let written = name.replace('_', "-").starts_with("x-forwarded-");
+    let seen = proxy.client().roundtrip(&request_with(&RESPELLED)).text();
+    for (name, value) in RESPELLED {
+        let written = name.replace(['_', '.'], "-").starts_with("x-forwarded-");
         let expected: &[&str] = if written { &[] } else { &[value] };
         assert_eq!(values(&seen, name), expected, "{name}:\n{seen}");
+    }
+}
+
+/// Whether a step removes a request field or writes it, an origin that folds names must not read
+/// the client's own under another spelling. What the config itself writes stays, in each spelling.
+#[test]
+fn an_edit_of_a_request_field_takes_its_other_spellings() {
+    let origin = echo();
+    let edits = json!({
+        "X-Gone": false,
+        "X-Real-IP": false,
+        "X-Set": "ours",
+        "X-Copied": "{header.x_copied}",
+        "X-Both": "one",
+        "X_Both": "two",
+    });
+    let sent = [
+        ("x_gone", "forged"),
+        ("x.gone", "forged"),
+        ("x_real_ip", "192.0.2.1"),
+        ("x_set", "forged"),
+        ("x_copied", "read first"),
+        ("x_both", "forged"),
+        ("x_other", "kept"),
+    ];
+    let of_the_proxy = json!([{ "proxy": { "to": origin.url(), "headers": edits } }]);
+    let before_it = json!([{ "requestHeaders": edits }, { "proxy": origin.url() }]);
+    for (routes, address) in [(of_the_proxy, &[][..]), (before_it, &["127.0.0.1"][..])] {
+        let proxy = Proxy::start(site(routes));
+        let seen = proxy.client().roundtrip(&request_with(&sent)).text();
+        for name in [
+            "x-gone",
+            "x_gone",
+            "x.gone",
+            "x_real_ip",
+            "x_set",
+            "x_copied",
+        ] {
+            assert!(values(&seen, name).is_empty(), "{name}:\n{seen}");
+        }
+        for (name, expected) in [
+            ("x-real-ip", address),
+            ("x-set", &["ours"]),
+            ("x-copied", &["read first"]),
+            ("x-both", &["one"]),
+            ("x_both", &["two"]),
+            ("x_other", &["kept"]),
+        ] {
+            assert_eq!(values(&seen, name), expected, "{name}:\n{seen}");
+        }
     }
 }
 
