@@ -150,6 +150,13 @@ impl Template {
         self.parts.iter().flat_map(part).collect()
     }
 
+    pub fn fields(&self) -> impl Iterator<Item = &HeaderName> {
+        self.placeholders().filter_map(|ph| match ph {
+            Placeholder::Header(name) => Some(name),
+            _ => None,
+        })
+    }
+
     pub fn placeholders(&self) -> impl Iterator<Item = &Placeholder> {
         self.parts.iter().filter_map(|part| match part {
             Part::Lit(_) => None,

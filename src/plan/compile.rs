@@ -169,6 +169,8 @@ struct Site {
     told: bool,
     passwords: bool,
     written: Vec<HeaderName>,
+    /// The request fields that a `when` or a `set` reads.
+    read: Vec<HeaderName>,
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +529,7 @@ impl<'s> Compiler<'s> {
                         continue;
                     }
                     let value = self.template(value, &at.key(name), scope)?;
+                    self.site.read.extend(value.fields().cloned());
                     out.push((template::intern(scope.vars, name), value));
                 }
                 Action::Set(out.into())
@@ -1010,6 +1013,7 @@ impl<'s> Compiler<'s> {
                 self.error(&at.at("header").key(name), "not a header field name");
                 continue;
             };
+            self.site.read.push(header.clone());
             test(Test::Header {
                 name: header,
                 globs: globs
@@ -1026,6 +1030,7 @@ impl<'s> Compiler<'s> {
                 continue;
             };
             if let Some((regex, _)) = self.regex(src, &at) {
+                self.site.read.push(header.clone());
                 test(Test::HeaderRegex {
                     name: header,
                     regex,
