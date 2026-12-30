@@ -48,7 +48,8 @@ jobs:
         env:
           WHAT: ${{ inputs.whole && 'whole' || github.event_name == 'pull_request' && 'changes HEAD^1' || 'changes origin/stable' }}
         run: |
-          .github/scripts/plan.py $WHAT | tee -a "$GITHUB_OUTPUT"
+          read -ra what <<< "$WHAT"
+          .github/scripts/plan.py "${what[@]}" | tee -a "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
   test:
@@ -194,7 +195,8 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.fuzz }}
         run: |
-          nix develop ..#fuzz --command ../.github/scripts/fuzz 60 $TARGETS
+          read -ra targets <<< "$TARGETS"
+          nix develop ..#fuzz --command ../.github/scripts/fuzz 60 "${targets[@]}"
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
         with:

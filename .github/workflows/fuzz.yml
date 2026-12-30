@@ -44,11 +44,11 @@ jobs:
       - name: Fuzz a fifth of the targets for 15 minutes each
         working-directory: fuzz
         run: |
-          targets=$(basename -s .rs fuzz_targets/*.rs | awk -v part="$PART" 'NR % 5 == part')
+          mapfile -t targets < <(basename -s .rs fuzz_targets/*.rs | awk -v part="$PART" 'NR % 5 == part')
           for corpus in corpus/*/; do
-            grep -qx "$(basename "$corpus")" <<< "$targets" || rm -r "$corpus"
+            [[ " ${targets[*]} " == *" $(basename "$corpus") "* ]] || rm -r "$corpus"
           done
-          nix develop ..#fuzz --command ../.github/scripts/fuzz --minimize 900 $targets
+          nix develop ..#fuzz --command ../.github/scripts/fuzz --minimize 900 "${targets[@]}"
       - name: Keep the corpora
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
