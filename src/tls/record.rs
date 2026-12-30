@@ -17,7 +17,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use zeroize::Zeroize;
 
-const HEADER: usize = 5;
+pub(crate) const HEADER: usize = 5;
 const TAG: usize = 16;
 pub(crate) const MAX_PLAINTEXT: usize = 1 << 14;
 /// The largest record a peer may send (RFC 5246 6.2.3 allows TLS 1.2 2048 bytes of expansion;

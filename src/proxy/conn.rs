@@ -71,7 +71,7 @@ impl UpstreamIo {
     pub fn hung_up_or_readable(&self) -> bool {
         match self {
             UpstreamIo::Plain(io) => io.socket().hung_up_or_readable(),
-            UpstreamIo::Tls(tls) => tls.socket().hung_up_or_readable(),
+            UpstreamIo::Tls(tls) => tls.hung_up_or_readable(),
         }
     }
 }

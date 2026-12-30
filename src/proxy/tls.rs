@@ -1,4 +1,5 @@
 use crate::net::{Socket, Transport};
+use crate::tls::record::HEADER;
 use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
 use std::future::poll_fn;
@@ -11,6 +12,41 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(crate) struct ClientStream {
     io: Transport,
     tls: ClientConnection,
+    received: Records,
+}
+
+/// Where the bytes received so far end within the records of a connection.
+#[derive(Default)]
+struct Records {
+    header: [u8; HEADER],
+    header_len: usize,
+    body_left: usize,
+}
+
+impl Records {
+    fn pass(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.body_left > 0 {
+                let n = bytes.len().min(self.body_left);
+                self.body_left -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = bytes.len().min(HEADER - self.header_len);
+            self.header[self.header_len..][..n].copy_from_slice(&bytes[..n]);
+            self.header_len += n;
+            bytes = &bytes[n..];
+            if self.header_len == HEADER {
+                let [_, _, _, high, low] = self.header;
+                self.body_left = usize::from(u16::from_be_bytes([high, low]));
+                self.header_len = 0;
+            }
+        }
+    }
+
+    fn ends_whole(&self) -> bool {
+        self.header_len == 0 && self.body_left == 0
+    }
 }
 
 impl ClientStream {
@@ -23,13 +59,18 @@ impl ClientStream {
         let mut stream = ClientStream {
             io: Transport::Plain(sock),
             tls,
+            received: Records::default(),
         };
         poll_fn(|cx| stream.poll_handshake(cx)).await?;
         Ok(stream)
     }
 
-    pub fn socket(&self) -> &Socket {
-        self.io.socket()
+    /// What arrived with the last response can wait in rustls while the socket has nothing left:
+    /// decrypted, or as the start of a record. rustls tells only of the first.
+    pub fn hung_up_or_readable(&self) -> bool {
+        !self.tls.wants_read()
+            || !self.received.ends_whole()
+            || self.io.socket().hung_up_or_readable()
     }
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -58,9 +99,12 @@ impl ClientStream {
     }
 
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let mut socket = Blocking {
-            io: &mut self.io,
-            cx,
+        let mut socket = Receiving {
+            socket: Blocking {
+                io: &mut self.io,
+                cx,
+            },
+            records: &mut self.received,
         };
         let n = match self.tls.read_tls(&mut socket) {
             Ok(n) => n,
@@ -88,6 +132,19 @@ impl Read for Blocking<'_, '_> {
             Poll::Ready(Err(e)) => Err(e),
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
+    }
+}
+
+struct Receiving<'a, 'b> {
+    socket: Blocking<'a, 'b>,
+    records: &'a mut Records,
+}
+
+impl Read for Receiving<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.socket.read(buf)?;
+        self.records.pass(&buf[..n]);
+        Ok(n)
     }
 }
 
@@ -160,5 +217,35 @@ impl AsyncWrite for ClientStream {
         this.tls.send_close_notify();
         ready!(this.poll_send(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn records_end_whole_only_at_their_boundaries(
+            bodies in proptest::collection::vec(0usize..600, 1..6),
+            step in 1usize..700,
+        ) {
+            let mut wire = Vec::new();
+            let mut ends = vec![0];
+            for len in bodies {
+                wire.extend([23, 3, 3]);
+                wire.extend((len as u16).to_be_bytes());
+                wire.extend(vec![0xff; len]);
+                ends.push(wire.len());
+            }
+            let mut records = Records::default();
+            let mut at = 0;
+            for piece in wire.chunks(step) {
+                records.pass(piece);
+                at += piece.len();
+                prop_assert_eq!(records.ends_whole(), ends.contains(&at));
+            }
+        }
     }
 }
