@@ -115,9 +115,9 @@ pub fn quic_config(window: u64) -> quiche::Config {
     c.verify_peer(false);
     c.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
         .expect("ALPN");
-    // Chrome's transport parameters: 100 bidirectional streams, 30 s idle timeout. No early
-    // data. Its flow control windows, 15 MiB for the connection and 6 MiB for a stream, only
-    // where the socket can hold as much, and never grown past that.
+    // Chrome's transport parameters: 100 bidirectional streams, 30 s idle timeout. No early data.
+    // Chrome's flow control windows, 15 MiB for the connection and 6 MiB for a stream, apply only
+    // where the socket can hold as much, and never grow past that.
     let (all, stream) = (window.min(15_728_640), window.min(6_291_456));
     c.set_max_idle_timeout(30_000);
     c.set_initial_max_data(all);
@@ -130,7 +130,7 @@ pub fn quic_config(window: u64) -> quiche::Config {
     c.set_initial_max_streams_uni(103);
     c.set_disable_active_migration(true);
     // A request goes out whole or waits, and quiche's CUBIC grows its window only when the last
-    // flight filled it: requests that leave a gap at its end stay at the initial ten datagrams a
+    // flight filled it. So requests that leave a gap at its end stay at the initial ten datagrams a
     // round trip for good. BBR grows by what arrived.
     c.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
     c

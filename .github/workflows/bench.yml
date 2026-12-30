@@ -16,7 +16,7 @@ env:
   BASE_SHA: ${{ github.event.pull_request.base.sha }}
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
-# With pipefail, which the default shell has not.
+# This shell has pipefail, which the default one does not.
 defaults:
   run:
     shell: bash

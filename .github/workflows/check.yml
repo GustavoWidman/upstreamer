@@ -17,7 +17,7 @@ concurrency:
 permissions:
   contents: read
 
-# With pipefail, which the default shell has not.
+# This shell has pipefail, which the default one does not.
 defaults:
   run:
     shell: bash

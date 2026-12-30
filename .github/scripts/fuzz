@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs fuzz targets from their committed seeds and what corpus/ holds, as many at once as the
-# machine has cores, each for its part of the given number of seconds: up to a target per core,
-# all of it. Fails when one of them finds a crash or an input that runs out of time or memory. Run
-# from fuzz/ in its dev shell:
+# machine has cores. Each runs for its part of the given number of seconds, or for all of it when
+# there are no more targets than cores. Fails when one of them finds a crash or an input that runs
+# out of time or memory. Run from fuzz/ in its dev shell:
 #
 #   nix develop ..#fuzz --command ../.github/scripts/fuzz [--minimize] <seconds> all|<target>...
 #
@@ -18,8 +18,8 @@ fi
 seconds=${1:?usage: fuzz [--minimize] <seconds> all|<target>...}
 shift
 
-# cargo-fuzz compiles each crate as one unit, on one core. As sixteen, upstreamer takes a little over
-# half the time, and the targets lose at most a fifth of their speed.
+# cargo-fuzz compiles each crate as one unit, on one core. Split into sixteen units, upstreamer
+# takes a little over half the time, and the targets lose at most a fifth of their speed.
 export RUSTFLAGS=-Ccodegen-units=16
 
 if [[ $* == all ]]; then
