@@ -205,7 +205,8 @@ the `route` label of [metrics](#metrics).
 | `after` | the clock has passed this instant: unix seconds, or an RFC 3339 time with an offset (`2026-12-01T00:00:00Z`). It schedules a release |
 | `all`, `any`, `none` | every one, at least one, or none of the matchers in the list holds |
 
-In a step with more than one regex in its `when`, `{re.N}` is ambiguous, and `check` says so.
+`{re.N}` reads the `pathRegex` or the `regex` that stands directly in the `when` of its step, never
+one inside `all`, `any` or `none`. In a step with both, it is ambiguous, and `check` says so.
 
 ## Templates
 

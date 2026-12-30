@@ -244,6 +244,26 @@ fn a_redirect_built_from_a_request_stays_on_its_origin() {
     }
 }
 
+/// The nested regex has the text of the one whose groups the step uses.
+#[test]
+fn the_groups_of_a_step_come_from_its_own_regex() {
+    let regex = "^/admin/(.*)$";
+    let nested = |key: &str| {
+        json!([
+            { "when": { "pathRegex": regex, (key): [{ "value": "{header.X-Test}", "regex": regex }] },
+              "respond": { "body": "{re.1}" } },
+            { "respond": { "body": "none" } },
+        ])
+    };
+    for key in ["all", "any"] {
+        let proxy = Proxy::start(site(nested(key)));
+        let answer = proxy
+            .client()
+            .roundtrip("GET /admin/path HTTP/1.1\r\nHost: test\r\nX-Test: /admin/field\r\n\r\n");
+        assert_eq!(answer.text(), "path", "{key}");
+    }
+}
+
 #[test]
 fn a_chunked_response_passes_through_byte_identical() {
     const BODY: &[u8] =
