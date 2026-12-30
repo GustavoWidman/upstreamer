@@ -668,7 +668,9 @@ A request gets a stored response when it agrees with the one that stored it on a
 - what `headers` of the step and the `requestHeaders` and [`forwardAuth`](#forward-auth) steps
   before it write into the request. When a value of `requestHeaders` holds only the client's address
   and constant text, the template is compared, not the address;
-- the values of `by`;
+- the values of `by`. In a step with `by`, a request field that `by` reads, or a `when` or a `set`
+  before the step, also counts when it is spelled with other signs than `-`, such as `X_Lang` for
+  `X-Lang`;
 - the request fields that the response's `Vary` names. One spelled with other signs counts too,
   together with its name, since some origins read `X_Lang` as `X-Lang` and others ignore it.
   `Accept-Encoding` is first reduced to which of `br`, `zstd` and `gzip` it accepts, so browsers

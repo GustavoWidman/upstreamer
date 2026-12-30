@@ -784,12 +784,14 @@ impl Fields {
         }
     }
 
-    pub fn steering(&self, out: &mut Vec<u8>) {
-        let other = self
-            .table
-            .iter()
-            .filter(|f| f.live && f.tag == Known::Other);
-        for f in other.filter(|f| steers(f.name.get(&self.buf))) {
+    /// Writes the fields that steer an origin and the other spellings of the fields in `read`.
+    pub fn steering(&self, read: &[HeaderName], out: &mut Vec<u8>) {
+        let counts = |f: &Field| {
+            let name = f.name.get(&self.buf);
+            let respells = |read: &HeaderName| spells(name, &read.name) && *name != *read.name;
+            f.tag == Known::Other && steers(name) || read.iter().any(respells)
+        };
+        for f in self.table.iter().filter(|f| f.live && counts(f)) {
             out.push(1);
             frame(f.name.get(&self.buf), out);
             frame(f.value.get(&self.buf), out);

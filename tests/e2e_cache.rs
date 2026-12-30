@@ -803,6 +803,39 @@ fn by_adds_to_what_a_response_depends_on() {
     assert_eq!(body("/?a", "X-Country: br"), "4");
 }
 
+/// An origin that folds names answers `X_Lang` as it does X-Lang, whichever way the config reads
+/// the field into `by`.
+#[test]
+fn by_tells_the_spellings_of_a_field_apart() {
+    let read = [
+        (json!([]), "{header.X-Lang}"),
+        (
+            json!([{ "set": { "lang": "{header.X-Lang}" } }]),
+            "{vars.lang}",
+        ),
+        (
+            json!([{ "when": { "header": { "X-Lang": "fr" } }, "set": { "lang": "fr" } }]),
+            "{vars.lang}",
+        ),
+    ];
+    for (before, by) in read {
+        let origin = Noting::answering(|request| {
+            let said = request.header("x-lang").or(request.header("x_lang"));
+            ok("Cache-Control: max-age=60", said.unwrap_or("none"))
+        });
+        let mut routes = before.as_array().unwrap().clone();
+        let cached = origin.routes(json!({ "by": [by] }));
+        routes.extend(cached.as_array().unwrap().iter().cloned());
+        let proxy = Proxy::start(site(json!(routes)));
+        for _ in 0..2 {
+            for (lines, body) in [("X_Lang: fr", "fr"), ("", "none"), ("X-Lang: fr", "fr")] {
+                assert_eq!(get(&proxy, "/", lines).text(), body, "{lines} by {by}");
+            }
+        }
+        assert_eq!(origin.count(), 3, "{by}");
+    }
+}
+
 #[test]
 fn hosts_with_other_ports_are_other_urls() {
     let origin = Noting::answering(|request| {

@@ -356,6 +356,8 @@ pub(crate) struct CachePlan {
     pub stale_while_revalidate: u32,
     pub stale_if_error: u32,
     pub by: Box<[Template]>,
+    /// The request fields that the values of `by` can come from.
+    pub read: Box<[HeaderName]>,
     pub keyed: Box<[usize]>,
     pub told: bool,
     pub written: Box<[HeaderName]>,

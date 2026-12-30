@@ -307,7 +307,7 @@ impl<'a> Step<'a> {
             if rules.told {
                 fields.told(out);
             }
-            fields.steering(out);
+            fields.steering(&rules.read, out);
             for part in parts {
                 out.extend_from_slice(&(part.end - part.start).to_le_bytes());
                 out.extend_from_within(part.start as usize..part.end as usize);

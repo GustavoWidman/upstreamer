@@ -148,6 +148,13 @@ impl Compiler<'_> {
         for (i, source) in by.iter().enumerate() {
             templates.push(self.template(source, &at.at("by").at(i), scope)?);
         }
+        let mut read = Vec::new();
+        if !templates.is_empty() {
+            read.extend(self.site.read.iter().cloned());
+            read.extend(templates.iter().flat_map(Template::fields).cloned());
+            read.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            read.dedup();
+        }
         let (keyed, written) = varying(&proxy, &self.site.written);
         let cookies = proxy.headers.iter().all(|op| op.name.tag != Known::Cookie);
         let cache = CachePlan {
@@ -162,6 +169,7 @@ impl Compiler<'_> {
             stale_while_revalidate,
             stale_if_error,
             by: templates.into(),
+            read: read.into(),
             keyed,
             told: self.site.told,
             written: written.into(),
