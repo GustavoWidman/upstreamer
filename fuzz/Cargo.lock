@@ -1198,6 +1198,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "serde_path_to_error",

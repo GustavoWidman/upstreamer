@@ -66,6 +66,7 @@ rustc-hash = "2.1"
 # Kubernetes discovery (feature `kubernetes`): kubeconfig files are YAML. Nothing else is added:
 # the API client is our own HTTP/1.1 over rustls and tokio, with httparse and serde_json above.
 saphyr = { version = "0.5.0", optional = true, default-features = false }
+saphyr-parser = { version = "0.5.0", optional = true, default-features = false }
 
 # Dynamic compression.
 zstd = { version = "0.14.4", default-features = false }
@@ -86,7 +87,7 @@ internals = ["tokio/test-util"]
 # Origins from Kubernetes EndpointSlices (`proxy.to.kubernetes`). Off by default: a default
 # build carries no Kubernetes client, and a config that names a source fails `check` with a
 # message naming this feature.
-kubernetes = ["dep:saphyr"]
+kubernetes = ["dep:saphyr", "dep:saphyr-parser"]
 
 [dev-dependencies]
 # The client of the HTTP/3 tests.
