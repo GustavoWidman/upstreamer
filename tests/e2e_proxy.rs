@@ -1559,7 +1559,11 @@ fn an_oversized_head_gets_431() {
     assert_eq!(client.roundtrip(&request).status, 431);
 }
 
-fn self_signed_origin() -> Origin {
+type TlsStream = rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>;
+
+fn self_signed_origin(
+    answer: impl Fn(&mut TlsStream, usize, usize) + Send + Sync + 'static,
+) -> Origin {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])
         .unwrap()
@@ -1588,12 +1592,7 @@ fn self_signed_origin() -> Origin {
         }
         let mut served = 0;
         loop {
-            let alpn = stream.conn.alpn_protocol().map(<[u8]>::to_vec);
-            let body = format!(
-                "request {served} on TLS connection {index}, alpn {:?}",
-                alpn.as_deref().map(String::from_utf8_lossy)
-            );
-            stream.write_all(&ok(&body)).unwrap();
+            answer(&mut stream, index, served);
             served += 1;
             head.clear();
             while !head.ends_with(b"\r\n\r\n") {
@@ -1608,7 +1607,13 @@ fn self_signed_origin() -> Origin {
 
 #[test]
 fn an_https_origin_with_a_self_signed_certificate_is_reached_when_verification_is_off() {
-    let origin = self_signed_origin();
+    let origin = self_signed_origin(|stream, index, served| {
+        let alpn = stream.conn.alpn_protocol().map(String::from_utf8_lossy);
+        let answer = ok(&format!(
+            "request {served} on TLS connection {index}, alpn {alpn:?}"
+        ));
+        stream.write_all(&answer).unwrap();
+    });
     let to = format!("https://{}", origin.addr);
     let proxy = Proxy::start_with(
         site(json!([
@@ -1632,6 +1637,61 @@ fn an_https_origin_with_a_self_signed_certificate_is_reached_when_verification_i
         502,
         "the same origin fails verification without tlsSkipVerify"
     );
+}
+
+fn second_answer_over_tls(first: impl Fn(&mut TlsStream) + Send + Sync + 'static) -> String {
+    let origin = self_signed_origin(move |stream, index, _| match index {
+        0 => first(stream),
+        _ => stream
+            .write_all(&ok("from a connection of its own"))
+            .unwrap(),
+    });
+    let to = format!("https://{}", origin.addr);
+    let proxy = Proxy::start_with(
+        site(json!([{ "proxy": { "to": to, "tlsSkipVerify": true } }])),
+        json!({ "workers": 1 }),
+    );
+    let first = proxy.client().get("/").text();
+    assert!(!first.is_empty() && first.bytes().all(|b| b == b'x'));
+    proxy.client().get("/").text()
+}
+
+#[test]
+fn a_tls_connection_with_bytes_left_after_a_response_is_not_used_again() {
+    let second = second_answer_over_tls(|stream| {
+        // One record that fills the proxy's buffer to the last byte, and one behind it.
+        let head = ok(&"x".repeat(10_000)).len() - 10_000;
+        let mut sent = ok(&"x".repeat(16 * 1024 - head));
+        assert_eq!(sent.len(), 16 * 1024);
+        sent.extend(ok("left over"));
+        stream.write_all(&sent).unwrap();
+    });
+    assert_eq!(second, "from a connection of its own");
+}
+
+#[test]
+fn a_tls_connection_with_part_of_a_record_after_a_response_is_not_used_again() {
+    let record = |stream: &mut TlsStream, answer: &[u8]| {
+        stream.conn.writer().write_all(answer).unwrap();
+        let mut record = Vec::new();
+        while stream.conn.wants_write() {
+            stream.conn.write_tls(&mut record).unwrap();
+        }
+        record
+    };
+    for part_of in ["its header", "its body"] {
+        let second = second_answer_over_tls(move |stream| {
+            let mut sent = record(stream, &ok("x"));
+            let mut left_over = record(stream, &ok("left over"));
+            let rest = left_over.split_off(if part_of == "its header" { 3 } else { 40 });
+            sent.extend(left_over);
+            stream.sock.write_all(&sent).unwrap();
+            // The rest follows once the proxy sends another request here, or closes.
+            let _ = stream.sock.peek(&mut [0]);
+            let _ = stream.sock.write_all(&rest);
+        });
+        assert_eq!(second, "from a connection of its own", "part of {part_of}");
+    }
 }
 
 #[test]
