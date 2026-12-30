@@ -503,7 +503,7 @@ table first, which takes no lock, and then waits for the answer of a thread on a
 Both steps are safe only because of what happens around them:
 
 - `Plan::identity` has the fields that any auth step of the config writes. `auth::prepare` removes
-  them from every request before `route::run`, by the spelling CGI servers read (`auth::folded`).
+  them from every request before `route::run`, by the spelling CGI servers read (`msg::folded`).
   `body::Allowance` cuts the trailers of a chunked body, which the HTTP/1.1 relay would pass on.
 - `SitePlan::guarded` has the path judged. `msg::readings` makes the paths that origins read in
   the client's bytes, or refuses the request when there is no telling. There is one path, except

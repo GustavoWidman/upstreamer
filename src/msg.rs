@@ -401,6 +401,25 @@ impl HeaderName {
     }
 }
 
+/// A lowercase field name with a `-` for every byte that is neither a letter nor a digit.
+/// Servers that hand fields to their application as variables (`HTTP_REMOTE_USER`) write one
+/// byte for all of them, so an application reads `Remote_User` and `Remote.User` as `Remote-User`.
+pub(crate) fn folded(name: &[u8]) -> Box<[u8]> {
+    name.iter().map(|&b| fold(b)).collect()
+}
+
+fn fold(b: u8) -> u8 {
+    match b.is_ascii_alphanumeric() {
+        true => b.to_ascii_lowercase(),
+        false => b'-',
+    }
+}
+
+/// Whether `name` is read as the name `folded` stands for.
+pub(crate) fn spells(name: &[u8], folded: &[u8]) -> bool {
+    name.len() == folded.len() && name.iter().zip(folded).all(|(&b, &f)| fold(b) == f)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Field {
     pub name: Span,
