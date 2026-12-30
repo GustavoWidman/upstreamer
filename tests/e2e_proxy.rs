@@ -202,6 +202,22 @@ fn a_stripped_prefix_is_cut_from_the_forwarded_target() {
     assert_eq!(client.get("/other").status, 404);
 }
 
+/// The origin reads a field without the spaces around it (RFC 9110 §5.5), and so do the steps.
+#[test]
+fn a_step_sees_the_field_that_another_wrote_as_the_origin_reads_it() {
+    let origin = Origin::answering(|request| ok(request.header("x-role").unwrap_or("none")));
+    let proxy = Proxy::start(site(json!([
+        { "requestHeaders": { "X-Role": "{query.role}" } },
+        { "when": { "header": { "X-Role": "admin" } }, "respond": { "status": 403 } },
+        { "proxy": origin.url() },
+    ])));
+    let mut client = proxy.client();
+    for role in ["admin", "admin+", "+admin", "%20%09admin%0A", "%00admin"] {
+        assert_eq!(client.get(&format!("/?role={role}")).status, 403, "{role}");
+    }
+    assert_eq!(client.get("/?role=a+user+").text(), "a user");
+}
+
 #[test]
 fn a_chunked_response_passes_through_byte_identical() {
     const BODY: &[u8] =

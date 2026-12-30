@@ -805,7 +805,7 @@ impl Fields {
     }
 
     pub fn append(&mut self, name: &HeaderName, value: &[u8]) {
-        self.line(&name.name, name.tag, value, false);
+        self.line(&name.name, name.tag, trim_ows(value), false);
     }
 
     pub fn append_known(&mut self, tag: Known, value: &[u8]) {
