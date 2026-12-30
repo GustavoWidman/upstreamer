@@ -1027,6 +1027,33 @@ fn a_response_varies_on_every_spelling_of_the_field_it_names() {
     assert_eq!(origin.last().header("accept_encoding"), None);
 }
 
+/// An origin that does not fold names answers `X_Lang` as it does a request without X-Lang.
+#[test]
+fn a_spelling_that_the_origin_ignores_does_not_stand_for_the_field() {
+    let origin = Noting::answering(|request| {
+        let said = request
+            .header("x-lang")
+            .or(request.header("accept-language"));
+        ok(
+            "Cache-Control: max-age=60\nVary: X-Lang, Accept-Language",
+            said.unwrap_or("none"),
+        )
+    });
+    let proxy = origin.cached(json!(true));
+    for _ in 0..2 {
+        for (lines, body) in [
+            ("X_Lang: fr", "none"),
+            ("X-Lang: fr", "fr"),
+            ("Accept_Language: pt", "none"),
+            ("Accept-Language: pt", "pt"),
+            ("", "none"),
+        ] {
+            assert_eq!(get(&proxy, "/", lines).text(), body, "{lines}");
+        }
+    }
+    assert_eq!(origin.count(), 5);
+}
+
 #[test]
 fn an_encoded_response_varies_on_accept_encoding_unsaid() {
     let origin = Noting::answering(|request| match request.header("accept-encoding") {

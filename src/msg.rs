@@ -705,12 +705,14 @@ impl Fields {
             .map(|f| f.value.get(&self.buf))
     }
 
-    /// The values of the fields that a server which folds names reads as `name`.
-    pub fn values_read_as<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-        self.table
-            .iter()
-            .filter(move |f| f.live && spells(f.name.get(&self.buf), name))
-            .map(|f| f.value.get(&self.buf))
+    /// The fields, name and value, that only a server which folds names reads as `name`.
+    pub fn respelled<'a>(
+        &'a self,
+        name: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+        let live = self.table.iter().filter(|f| f.live);
+        live.map(|f| (f.name.get(&self.buf), f.value.get(&self.buf)))
+            .filter(move |(spelled, _)| spells(spelled, name) && *spelled != name)
     }
 
     pub fn remove(&mut self, name: &HeaderName) {
