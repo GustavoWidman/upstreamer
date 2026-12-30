@@ -170,10 +170,10 @@ thread_local! {
 }
 
 /// A TCP stream that makes its task yield once the thread has read YIELD_BYTES from its sockets.
-/// While a server keeps a socket full, a reader never sees it run dry: HTTP/2's connection task
-/// decrypts frames until it does, and tokio's budget allows 128 reads per poll, megabytes of
-/// work during which the thread starts no session. Yielding hands the thread back to the
-/// scheduler between those reads.
+/// While a server keeps a socket full, a reader never sees it run dry. HTTP/2's connection task
+/// decrypts frames until it does, and tokio's budget of 128 reads per poll allows megabytes of
+/// work, during which the thread starts no session. Yielding hands the thread back to the scheduler
+/// between those reads.
 pub struct Fair(pub TcpStream);
 
 impl AsyncRead for Fair {
