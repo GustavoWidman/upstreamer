@@ -34,7 +34,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/nix
         with:
           builds: ${{ inputs.guided && 'portable' || '' }}
@@ -44,7 +44,7 @@ jobs:
         with:
           builds: ${{ inputs.guided && 'portable' || '' }}
       - run: install -m 755 result/bin/upstreamer "upstreamer-$TARGET"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstreamer-${{ matrix.target }}
           path: upstreamer-${{ matrix.target }}
@@ -58,7 +58,7 @@ jobs:
           nix build --inputs-from . --out-link curl 'nixpkgs#pkgsStatic.curl^bin'
           install -m 755 curl-bin/bin/curl "curl-$TARGET"
       - if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: curl-${{ matrix.target }}
           path: curl-${{ matrix.target }}
@@ -84,8 +84,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "*-${{ matrix.target }}"
           merge-multiple: true
