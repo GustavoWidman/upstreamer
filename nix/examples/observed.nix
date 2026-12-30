@@ -1,6 +1,3 @@
-# A blog with Prometheus metrics. `metrics.enable` adds a site on its own loopback listener: its
-# port is one the proxy listens on, so it reaches `upstreamer check --expect-tcp`, and it stays
-# out of the firewall.
 {
   services.upstreamer = {
     enable = true;

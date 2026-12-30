@@ -1,16 +1,3 @@
-# The benchmark's emulated network (bench/harness/network.py) on a booted host, run by an
-# unprivileged user the way the bench host runs it: through systemd user scopes, with no root
-# and no capability outside the user's own namespaces.
-#
-# - Without sch_netem loaded, a path with delay stops before any run and names the module.
-# - `bench netcheck` over a 1500-byte path without delay and over one with a 20 ms round trip
-#   and 1% loss each way: every process sits in its role's namespace with no capability; TCP
-#   connects take the round trip and see the path MTU; HTTP/1.1 over TLS and HTTP/3 responses
-#   cross the edge link in frames that fit the MTU; netem drops the configured share; the
-#   cgroups of the proxy and the origin are charged CPU time.
-# - `bench run` of upstreamer over a delayed path records a valid run for each load generator
-#   the harness drives: wrk over cleartext and TLS, h2load over HTTP/2 and HTTP/3, oha with a
-#   full TLS handshake per request.
 {
   lib,
   package,
@@ -18,7 +5,6 @@
   ...
 }:
 let
-  # One CPU each for the proxy, the origin and the load generator.
   profile = "custom:p=1:o=2:l=3";
   scenarios = "h1,h1-tls,h2-tls,h3,tls-handshake";
 in
@@ -30,7 +16,6 @@ in
       cores = 4;
       memorySize = 4096;
     };
-    # The test loads it itself once the harness has named it.
     boot.blacklistedKernelModules = [ "sch_netem" ];
     boot.kernelModules = [
       "veth"

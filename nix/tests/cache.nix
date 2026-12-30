@@ -1,6 +1,3 @@
-# The response cache on disk under the unit's sandbox: the directory the module gives it, a restart
-# with the origin gone, a switch to another package while a request changes what is stored and a
-# client reads slowly, a kill, and a file system with less room than the cache may take.
 {
   pkgs,
   lib,
@@ -13,7 +10,6 @@ let
   cache = path: {
     inherit path;
     size = "256MiB";
-    # The largest body here is 20 MB.
     maxObject = "24MiB";
   };
 in
@@ -38,7 +34,6 @@ in
       virtualisation.fileSystems."/small" = {
         device = "tmpfs";
         fsType = "tmpfs";
-        # The unit's user is a dynamic one, so the directory is a group's that the unit is in.
         options = [
           "size=48M"
           "mode=0770"
@@ -55,7 +50,6 @@ in
         metrics.enable = true;
         settings = {
           cache = cache "/var/cache/upstreamer";
-          # The old process waits for the test.
           timeouts.shutdown = "60s";
         };
         virtualHosts.${host} = {
@@ -152,7 +146,6 @@ in
         server.succeed(f"test -e /proc/{old}")
         assert stored(kept) == first[kept]
         assert get(changed) == (first[changed], True)
-        # The old process answers this one, and the new one hears of it.
         server.succeed("touch /tmp/release")
         server.wait_until_succeeds("test -e /tmp/post.done", timeout=30)
         for _ in range(50):
@@ -188,10 +181,8 @@ in
                 assert get(path) == (direct.strip(), False), path
 
         ask(range(40))
-        # It evicts for the later ones.
         assert get("/4000000/39")[1]
         assert metric("upstreamer_cache_evictions_total") > 0
-        # Someone else takes the rest.
         server.execute("dd if=/dev/zero of=/small/other bs=1M")
         ask(range(40, 60))
         assert metric("upstreamer_cache_disk_errors_total") == 0

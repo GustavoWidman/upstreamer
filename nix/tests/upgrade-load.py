@@ -68,7 +68,6 @@ def connect(host, port, stop):
         except OSError as error:
             outcome = repr(error)
         tally.record(outcome, started)
-        # Often enough to meet any gap, and few enough connections for the firewall to track.
         time.sleep(0.02)
     return tally.result()
 

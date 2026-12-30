@@ -1,8 +1,3 @@
-# Benchmark toolchain: the origin, every load generator and every competing
-# proxy, from the flake's nixpkgs-bench input or, where nixpkgs lags behind the newest
-# stable release, from a package here. `nix run .#bench -- <command>` runs the harness
-# in bench/harness with BENCH_TOOLS pointing at a JSON manifest of store paths and
-# versions, so each result records exactly what it ran.
 { nixpkgs-bench, ... }:
 { lib, ... }:
 {
@@ -14,7 +9,6 @@
       ...
     }:
     let
-      # The bench hosts: lab (x86_64) and the fleet's 2-vCPU aarch64 proxies.
       supported = {
         x86_64-linux = true;
         aarch64-linux = true;
@@ -201,10 +195,6 @@
         );
       manifest = manifestOf pkgs tools;
 
-      # `bench counts` (bench/harness/counts.py) needs a few tools and none of the competitors,
-      # so it has an app of its own on the flake's nixpkgs: a CI job downloads little, and its h2load
-      # and origin are the ones the package's profile trains with, which that job's cache entry
-      # already holds.
       main = inputs'.nixpkgs.legacyPackages;
       countsManifest = manifestOf main {
         inherit (config.legacyPackages.load) h2load origin;
@@ -227,10 +217,6 @@
         '';
       };
 
-      # `bench netcheck`, `bench run` of upstreamer over an emulated path, and `bench client`
-      # against upstreamer, nginx and h2o: the load generators, the origin, iproute2 and those
-      # two servers on the flake's nixpkgs, for the NixOS tests that prove the network model
-      # (nix/tests/bench-net.nix) and the open-loop client (nix/tests/bench-client.nix).
       netManifest = manifestOf main {
         inherit (config.legacyPackages.load) h2load origin client;
         nginx = main.nginxMainline;
@@ -288,11 +274,8 @@
         bench-net = net;
       };
 
-      # Each tool under its own name, for building one at a time.
       legacyPackages.bench-tools = tools;
 
-      # The harness's unit tests (bench/harness/tests): ladder and deadline arithmetic, the
-      # sustained rule, the report's equal-load rungs and censoring, and the benchmarks page.
       checks.bench-harness =
         pkgs.runCommand "bench-harness-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
           ''

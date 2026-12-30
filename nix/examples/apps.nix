@@ -1,9 +1,6 @@
-# Reverse proxies of every shape, two certificates shared with other services, and a site whose
-# hosts share one certificate.
 {
   imports = [ ./site-module.nix ];
 
-  # A certificate another service reads too: its group, and that service's reload.
   users.groups.dns-certs = { };
   security.acme.certs."dns.example.net" = {
     group = "dns-certs";
@@ -58,7 +55,6 @@
     ];
     blogDomains = [ "blog.example.org" ];
   };
-  # Both use the apex's certificate, which then covers their names.
   services.upstreamer.virtualHosts."www.example.org".tls.acmeCert = "example.org";
   services.upstreamer.virtualHosts."blog.example.org".tls.acmeCert = "example.org";
 }

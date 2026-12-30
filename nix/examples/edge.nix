@@ -1,5 +1,3 @@
-# An app contributed by a third-party module, and a binary cache with its S3 endpoint. Every
-# host is TLS with an ACME certificate named after it, by default.
 {
   imports = [ ./app-module.nix ];
 
@@ -49,7 +47,6 @@
     }
   ];
 
-  # Access logs: one host in the service's logs directory, one in a directory of its own.
   services.upstreamer.virtualHosts."cache.example.com".accessLog.enable = true;
   services.upstreamer.virtualHosts."s3.cache.example.com".accessLog = {
     enable = true;

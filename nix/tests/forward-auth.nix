@@ -1,6 +1,3 @@
-# Two auth servers from nixpkgs behind `forwardAuth`, with the configs docs/config.md gives for
-# them: Authelia, whose portal has a host of its own, and oauth2-proxy, whose login lies under
-# /oauth2/ of the host it guards. Both check a password from a file, so that curl can log in.
 {
   pkgs,
   lib,
@@ -22,7 +19,6 @@ let
   backend = "http://127.0.0.1:8000";
   authelia = "http://127.0.0.1:9091";
   oauth2 = "http://127.0.0.1:4180";
-  # For both: alice, whose password is "password".
   users = pkgs.writeText "users.yml" ''
     users:
       alice:
@@ -185,7 +181,6 @@ in
             got.setdefault(name.lower(), []).append(value)
         return got
 
-    # Every spelling that a server may take for the field the auth server writes.
     def faked(name):
         spellings = [name, name.lower(), name.replace("-", "_"), name.replace("-", ".")]
         return " ".join(f"-H '{spelling}: root'" for spelling in spellings)

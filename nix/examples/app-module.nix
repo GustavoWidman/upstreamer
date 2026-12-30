@@ -1,6 +1,3 @@
-# A third-party flake's NixOS module that contributes a virtual host: it serves its web app's
-# files and proxies its API, while the host that enables it only names the virtual host (and
-# may set its TLS there).
 { config, lib, ... }:
 let
   cfg = config.services.example-app;

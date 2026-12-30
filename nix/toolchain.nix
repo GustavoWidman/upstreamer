@@ -1,6 +1,3 @@
-# The toolchain pinned in rust-toolchain.toml, shared by the package and the dev shell, the
-# LLVM tools of the same release (llvm-profdata for profile-guided builds), and the nightly
-# compiler fuzz/ needs.
 { fenix, pkgs }:
 let
   fenixPkgs = fenix.packages.${pkgs.stdenv.hostPlatform.system};
