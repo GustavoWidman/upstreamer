@@ -366,7 +366,7 @@ impl<'a> Session<'a> {
         let (mut value, mut retry_after) = current;
         while !done(&value) {
             let wait = retry_after.unwrap_or(POLL_MIN).max(POLL_MIN);
-            if Instant::now() + wait > deadline {
+            if wait > deadline.saturating_duration_since(Instant::now()) {
                 return Err(Failure {
                     message: format!(
                         "{url}: still in progress, and the CA asks to wait {}s more, past the \

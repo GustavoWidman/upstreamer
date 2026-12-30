@@ -1594,6 +1594,23 @@ fn an_order_is_fetched_again_no_sooner_than_a_long_retry_after() {
     ca.wait_served(&proxy, 1);
 }
 
+/// A Retry-After that no clock reaches ends the order like any other that is too long.
+#[test]
+fn an_order_ends_at_a_retry_after_of_any_size() {
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            issuing: Duration::from_secs(3600),
+            retry_after: Some(u64::MAX.to_string()),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    proxy.wait_log("the CA asks to wait 18446744073709551615s more");
+    proxy.wait_log("retrying in 86400s");
+}
+
 /// RFC 9110 §10.2.3: Retry-After is a number of seconds or an HTTP-date, and RFC 8555 §6.6 and
 /// §7.4 use both forms alike: a processing order is fetched again no sooner than the date, and
 /// a rateLimited order is retried at it.
