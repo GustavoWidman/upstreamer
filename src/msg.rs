@@ -1429,19 +1429,18 @@ impl RequestHead {
             let raw = self.raw_target.get(&self.fields.buf);
             let path = self.path.get(&self.fields.buf);
             let mut paths = Vec::new();
-            let keep = match strip_prefix_ignore_case(raw, prefix) {
-                Some(rest @ [b'/', ..]) => match self.judged {
-                    false => cleans_to(split_query(rest).0, path),
-                    true => readings(split_query(rest).0).is_some_and(|(read, as_is)| {
-                        paths = read;
-                        as_is && paths[0] == path
-                    }),
-                },
-                _ => false,
-            };
-            match keep {
-                true => self.raw_target.start += prefix.len() as u32,
-                false => self.target = Target::Rebuilt,
+            let rest = strip_prefix_ignore_case(raw, prefix).and_then(without_host);
+            let kept = rest.filter(|rest| match self.judged {
+                false => cleans_to(split_query(rest).0, path),
+                true => readings(split_query(rest).0).is_some_and(|(read, as_is)| {
+                    paths = read;
+                    as_is && paths[0] == path
+                }),
+            });
+            let keep = kept.is_some();
+            match kept {
+                Some(rest) => self.raw_target.start = self.raw_target.end - rest.len() as u32,
+                None => self.target = Target::Rebuilt,
             }
             match keep && self.judged {
                 true => self.read_as(&paths),
@@ -1551,6 +1550,14 @@ fn cleans_to(raw: &[u8], clean: &[u8]) -> bool {
         scratch.clear();
         clean_path(raw, scratch).is_some_and(|span| span.get(scratch) == clean)
     })
+}
+
+/// The target `rest` with one slash in front, since some origins read a host after two. `None` for
+/// a slash and a backslash, which they read the same way.
+fn without_host(rest: &[u8]) -> Option<&[u8]> {
+    let name = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
+    let rest = &rest[name.checked_sub(1)?..];
+    (rest.get(1) != Some(&b'\\')).then_some(rest)
 }
 
 fn strip_prefix_ignore_case<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
@@ -1940,7 +1947,7 @@ pub(crate) mod tests {
             assert_eq!(out, upstream.as_bytes(), "{raw}");
         }
         for (raw, upstream) in [
-            ("/dir//a%2Bb?sig=x%2F", "//a%2Bb?sig=x%2F"),
+            ("/dir//a%2Bb?sig=x%2F", "/a%2Bb?sig=x%2F"),
             ("/dir/./x", "/./x"),
         ] {
             let mut h = head("GET", raw, "a");

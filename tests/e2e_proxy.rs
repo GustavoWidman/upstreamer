@@ -187,6 +187,18 @@ fn a_stripped_prefix_is_cut_from_the_forwarded_target() {
         client.get("/daemon/socket.io/?EIO=4&t=%2B").text(),
         "GET /socket.io/?EIO=4&t=%2B HTTP/1.1"
     );
+    for (asked, sent) in [
+        (
+            "/daemon//admin.vhost/a%2Bb?x=//y",
+            "/admin.vhost/a%2Bb?x=//y",
+        ),
+        ("/daemon////", "/"),
+        ("/daemon/\\admin.vhost/x", "/%5Cadmin.vhost/x"),
+        ("/daemon//\\admin.vhost/x", "/%5Cadmin.vhost/x"),
+    ] {
+        let seen = client.get(asked).text();
+        assert_eq!(seen, format!("GET {sent} HTTP/1.1"), "{asked}");
+    }
     assert_eq!(client.get("/other").status, 404);
 }
 
