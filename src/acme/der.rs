@@ -98,7 +98,11 @@ fn expect<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
 
 fn time(input: &mut &[u8]) -> Option<SystemTime> {
     let (tag, body) = next(input)?;
-    let text = std::str::from_utf8(body).ok()?.strip_suffix('Z')?;
+    let digits = body.strip_suffix(b"Z")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let text = std::str::from_utf8(digits).ok()?;
     let (year, rest) = match tag {
         UTC_TIME if text.len() == 12 => {
             let yy: i64 = text[..2].parse().ok()?;
@@ -107,9 +111,6 @@ fn time(input: &mut &[u8]) -> Option<SystemTime> {
         GENERALIZED_TIME if text.len() == 14 => (text[..4].parse().ok()?, &text[4..]),
         _ => return None,
     };
-    if !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
     let field = |i: usize| rest[i..i + 2].parse::<i64>().ok();
     let (month, day) = (field(0)?, field(2)?);
     let (hour, minute, second) = (field(4)?, field(6)?, field(8)?);
@@ -159,6 +160,25 @@ mod tests {
             leaf.names,
             ["a.example.com".into(), "b.example.com".into()] as [Box<str>; 2]
         );
+    }
+
+    #[test]
+    fn a_time_is_digits_and_nothing_else() {
+        let read = |tag, text: &str| {
+            let mut der = vec![tag, text.len() as u8];
+            der.extend_from_slice(text.as_bytes());
+            time(&mut der.as_slice())
+        };
+        assert_eq!(read(UTC_TIME, "250301000000Z"), Some(at(1_740_787_200)));
+        for (tag, text) in [
+            (UTC_TIME, "\u{20ac}123456789Z"),
+            (UTC_TIME, "1\u{e9}123456789Z"),
+            (UTC_TIME, "+50301000000Z"),
+            (GENERALIZED_TIME, "202\u{e9}123456789Z"),
+            (GENERALIZED_TIME, "+0250301000000Z"),
+        ] {
+            assert_eq!(read(tag, text), None, "{text}");
+        }
     }
 
     #[test]
