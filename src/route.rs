@@ -451,7 +451,7 @@ fn apply<'p>(
 fn transform<'p>(action: &'p Action, ex: &mut Exchange, fx: &mut Effects<'_>) -> Flow<'p> {
     match action {
         Action::Set(assigns) => {
-            let mut spans: SmallVec<[ASpan; 8]> = SmallVec::new();
+            let mut spans: SmallVec<ASpan, 8> = SmallVec::new();
             for (_, template) in assigns.iter() {
                 spans.push(template.expand(ex));
             }

@@ -136,7 +136,7 @@ fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
 fn request(step: &ForwardPlan, ex: &Exchange) -> Exchange {
     let mut ask = ex.fork();
     // The step's edits describe the client's request.
-    let edits: SmallVec<[Option<ASpan>; 4]> = step
+    let edits: SmallVec<Option<ASpan>, 4> = step
         .headers
         .iter()
         .map(|op| op.value.as_ref().map(|value| value.expand_field(&mut ask)))
@@ -203,7 +203,7 @@ fn note_all(
     ex: &mut Exchange,
     answer: &ResponseHead,
     name: &[u8],
-    list: impl FnOnce(&mut Auth) -> &mut SmallVec<[ASpan; 2]>,
+    list: impl FnOnce(&mut Auth) -> &mut SmallVec<ASpan, 2>,
 ) {
     if let Some(auth) = &mut ex.auth {
         let list = list(auth);

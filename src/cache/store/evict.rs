@@ -4,7 +4,6 @@
 //! the youngest segment and the rest goes, so an object that is used stays and one that is not
 //! lasts one round. The thread takes one shard's lock at a time and copies with none held.
 
-use super::index::Slot;
 use super::segment::{Chore, Extent, Pool, Segment};
 use super::{Meta, Store};
 use std::sync::atomic::Ordering::Relaxed;
@@ -143,7 +142,7 @@ impl<M: Meta> Store<M> {
         let mut gone = Vec::new();
         let mut index = shard.lock();
         if let Some(slots) = index.slots.get_mut(&uri) {
-            slots.retain(|slot: &mut Slot<M>| {
+            slots.retain_mut(|slot| {
                 // A slot has the record or the body it had: a new object has both new.
                 let same = slot.record == *record || slot.body == *body;
                 if !same || !slot.touches(segment) {

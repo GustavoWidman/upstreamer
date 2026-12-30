@@ -148,7 +148,7 @@ impl UpstreamBody {
             return Ok(Some(piece));
         }
         let UpstreamBody { conn, track, .. } = self;
-        let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+        let mut data: SmallVec<Range<usize>, 4> = SmallVec::new();
         loop {
             let buf = own.as_deref_mut().map_or(&mut conn.buf, Lender::buf);
             data.clear();

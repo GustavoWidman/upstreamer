@@ -127,9 +127,9 @@ impl Outbox {
 
     /// The unwritten bytes as slices for one vectored write (the first of them, when there
     /// are more than `slices` holds inline).
-    pub fn slices<'a>(&'a self, slices: &mut SmallVec<[IoSlice<'a>; 16]>) {
+    pub fn slices<'a>(&'a self, slices: &mut SmallVec<IoSlice<'a>, 16>) {
         let mut push = |piece: &'a [u8]| {
-            if !piece.is_empty() && slices.len() < slices.inline_size() {
+            if !piece.is_empty() && slices.len() < SmallVec::<IoSlice<'a>, 16>::inline_size() {
                 slices.push(IoSlice::new(piece));
             }
         };

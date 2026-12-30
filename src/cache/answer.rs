@@ -352,7 +352,7 @@ impl<'a> Step<'a> {
     fn query(&self, ex: &mut Exchange, asked: Asked) -> Query {
         let rules = self.rules;
         let ops = &self.plan.proxy.headers;
-        let mut parts: SmallVec<[ASpan; 4]> = SmallVec::new();
+        let mut parts: SmallVec<ASpan, 4> = SmallVec::new();
         for &i in rules.keyed.iter() {
             parts.extend(ops[i].value.as_ref().map(|value| value.expand_field(ex)));
         }

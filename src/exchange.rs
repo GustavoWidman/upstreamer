@@ -89,7 +89,7 @@ pub(crate) struct PendingOp {
 /// What routing decided about the request's body and its response before a handler ran.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
-    pub ops: SmallVec<[PendingOp; 8]>,
+    pub ops: SmallVec<PendingOp, 8>,
     pub encode: EncodingSet,
     /// The coding of the compressed representation the client revalidates, whose suffix
     /// came off its If-None-Match: a 304 names that representation.
@@ -176,9 +176,9 @@ pub(crate) struct Auth {
     /// password was right or not.
     pub user: Option<ASpan>,
     /// The `Set-Cookie` values of auth servers' answers, for the final response.
-    pub cookies: SmallVec<[ASpan; 2]>,
+    pub cookies: SmallVec<ASpan, 2>,
     /// The `WWW-Authenticate` values of a refusal that went to the error routes.
-    pub challenges: SmallVec<[ASpan; 2]>,
+    pub challenges: SmallVec<ASpan, 2>,
 }
 
 /// What came of an auth step.
@@ -218,11 +218,11 @@ pub(crate) struct Exchange {
     pub trusted_peer: bool,
     pub site: Option<SiteId>,
     /// Indexed by [`VarId`]; sized to the plan's var count when the exchange starts.
-    pub vars: SmallVec<[Option<ASpan>; 8]>,
+    pub vars: SmallVec<Option<ASpan>, 8>,
     /// Capture groups of the regex in the current step's `when`; cleared before every step,
     /// so a `{re.N}` can never read a stale match (the compiler rejects `{re.N}` where no
     /// regex with N groups is in that step).
-    pub captures: SmallVec<[Option<ASpan>; 4]>,
+    pub captures: SmallVec<Option<ASpan>, 4>,
     pub arena: Arena,
     pub pending: Pending,
     pub error: Option<ErrorInfo>,

@@ -692,7 +692,7 @@ pub(crate) fn is_stored(fields: &Fields, name: &[u8], tag: Known) -> bool {
 /// The request fields a response varies on, sorted, each once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Vary {
-    names: SmallVec<[HeaderName; 2]>,
+    names: SmallVec<HeaderName, 2>,
 }
 
 /// The length written for a field the request does not have.

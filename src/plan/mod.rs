@@ -214,7 +214,7 @@ pub(crate) struct RouteLabel {
 #[derive(Debug)]
 pub(crate) struct ErrorRoutePlan {
     /// Empty = every status.
-    pub statuses: SmallVec<[Status; 4]>,
+    pub statuses: SmallVec<Status, 4>,
     pub routes: Block,
 }
 
@@ -767,7 +767,7 @@ pub(crate) struct UpstreamTls {
 #[derive(Debug)]
 pub(crate) struct FilesPlan {
     pub root: Template,
-    pub precompressed: SmallVec<[Encoding; 3]>,
+    pub precompressed: SmallVec<Encoding, 3>,
     pub etag_sidecar: Option<Box<[u8]>>,
     pub index: Box<[Box<[u8]>]>,
 }

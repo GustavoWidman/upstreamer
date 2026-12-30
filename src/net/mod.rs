@@ -545,8 +545,8 @@ impl Records {
     }
 
     /// The places of at most `limit` bytes of plaintext, to read into in order.
-    pub fn slots(&mut self, limit: usize) -> SmallVec<[IoSliceMut<'_>; 4]> {
-        let places: SmallVec<[Range<usize>; 4]> = self.places(limit).collect();
+    pub fn slots(&mut self, limit: usize) -> SmallVec<IoSliceMut<'_>, 4> {
+        let places: SmallVec<Range<usize>, 4> = self.places(limit).collect();
         let mut slots = SmallVec::new();
         let (mut rest, mut at) = (&mut self.buf[..], 0);
         for place in places {
@@ -989,7 +989,7 @@ impl TlsStream {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.seal_filling()?;
-        let places: SmallVec<[Range<usize>; 4]> = records.places(n).collect();
+        let places: SmallVec<Range<usize>, 4> = records.places(n).collect();
         let mut tx = self.tx.take().unwrap_or_else(take_ciphertext);
         let ready = self.session.ready_to_place(&mut tx, places.len() as u64);
         let ready = match ready {
@@ -1002,7 +1002,7 @@ impl TlsStream {
         if !ready {
             // TLS 1.2 at the end of its key's life: record by record, as any other write.
             self.tx = (!tx.is_empty()).then_some(tx);
-            let filled: SmallVec<[IoSlice<'_>; 4]> = records.filled(n).map(IoSlice::new).collect();
+            let filled: SmallVec<IoSlice<'_>, 4> = records.filled(n).map(IoSlice::new).collect();
             return self.write_all_vectored(&filled, last).await;
         }
         let stride = records.stride();

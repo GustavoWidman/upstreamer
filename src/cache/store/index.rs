@@ -23,7 +23,7 @@ const MARKED: Duration = Duration::from_secs(120);
 /// Marks a shard keeps. The one that ends first makes way.
 const MARKS: usize = 8;
 
-pub(super) type Slots<M> = SmallVec<[Slot<M>; 1]>;
+pub(super) type Slots<M> = SmallVec<Slot<M>, 1>;
 
 pub(super) struct Shard<M> {
     epoch: Epoch,

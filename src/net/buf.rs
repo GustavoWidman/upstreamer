@@ -181,7 +181,7 @@ pub(crate) fn lent_out() -> usize {
 pub(crate) struct Lender {
     buf: BytesMut,
     /// Pieces lent and not yet taken, last first.
-    lent: SmallVec<[Bytes; 4]>,
+    lent: SmallVec<Bytes, 4>,
 }
 
 impl Lender {

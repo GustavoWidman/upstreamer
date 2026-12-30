@@ -143,7 +143,7 @@ pub(crate) fn decide(
 
 /// The coding `set` and the client's Accept-Encoding agree on, if any.
 fn negotiated(set: EncodingSet, req: &RequestHead) -> Option<Encoding> {
-    let offered: SmallVec<[Encoding; 3]> = set.iter().collect();
+    let offered: SmallVec<Encoding, 3> = set.iter().collect();
     crate::files::negotiate::pick_encoding(
         req.fields.get(Known::AcceptEncoding),
         &offered,
@@ -167,8 +167,8 @@ pub(crate) fn strip_etag_suffix(set: EncodingSet, req: &mut RequestHead) -> Opti
         .strip_suffix(b"\"")
         .and_then(|v| v.strip_suffix(encoding.token()))
         .and_then(|v| v.strip_suffix(b"-"))?;
-    let mut stripped: SmallVec<[u8; 96]> = SmallVec::new();
-    stripped.extend_from_slice(tag);
+    let mut stripped: SmallVec<u8, 96> = SmallVec::new();
+    stripped.extend_from_slice_copy(tag);
     stripped.push(b'"');
     req.fields.set_known(Known::IfNoneMatch, &stripped);
     Some(encoding)
@@ -325,10 +325,10 @@ fn suffix_etag(encoding: Encoding, head: &mut ResponseHead) {
         && let Some(tag) = etag.strip_suffix(b"\"")
         && !etag.starts_with(b"W/")
     {
-        let mut suffixed: SmallVec<[u8; 96]> = SmallVec::new();
-        suffixed.extend_from_slice(tag);
+        let mut suffixed: SmallVec<u8, 96> = SmallVec::new();
+        suffixed.extend_from_slice_copy(tag);
         suffixed.push(b'-');
-        suffixed.extend_from_slice(encoding.token());
+        suffixed.extend_from_slice_copy(encoding.token());
         suffixed.push(b'"');
         head.fields.set_known(Known::ETag, &suffixed);
     }

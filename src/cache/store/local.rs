@@ -157,7 +157,7 @@ impl AsRef<[u8]> for Mapped {
 
 struct Page<M> {
     epoch: u64,
-    objects: SmallVec<[Rc<Object<M>>; 1]>,
+    objects: SmallVec<Rc<Object<M>>, 1>,
     /// Hit since the last sweep for room.
     hit: Cell<bool>,
 }
@@ -256,7 +256,7 @@ impl<M: Meta> Local<M> {
         }
         let epoch = shard.epoch();
         let latest = index.latest(uri, key, &matches).map(|slot| slot.version);
-        let mut copies: SmallVec<[Slot<M>; 1]> = SmallVec::new();
+        let mut copies: SmallVec<Slot<M>, 1> = SmallVec::new();
         if let Some(slots) = index.slots.get_mut(&uri) {
             if let Some(at) = slots.iter().position(|s| Some(s.version) == latest) {
                 slots[at].used.mark();
