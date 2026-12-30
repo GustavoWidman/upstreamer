@@ -183,6 +183,10 @@ fn schema_error(pointer: String, e: &serde_json::Error) -> SchemaError {
     }
 }
 
+fn may_hold_a_password_hash(key: &str) -> bool {
+    key.contains('$')
+}
+
 fn pointer(path: &serde_path_to_error::Path) -> String {
     use serde_path_to_error::Segment;
     let mut out = String::new();
@@ -194,7 +198,7 @@ fn pointer(path: &serde_path_to_error::Path) -> String {
             }
             Segment::Map { key } | Segment::Enum { variant: key } => {
                 out.push('/');
-                if key.contains('$') {
+                if may_hold_a_password_hash(key) {
                     out.push_str("...");
                     continue;
                 }

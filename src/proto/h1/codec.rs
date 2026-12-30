@@ -7,7 +7,8 @@ pub(crate) struct Limits {
     pub max_header_fields: u16,
 }
 
-const FIELD_SLOTS: usize = 256;
+pub(crate) const MAX_HEADER_FIELDS: u16 = 256;
+const FIELD_SLOTS: usize = MAX_HEADER_FIELDS as usize;
 const MAX_CHUNK_EXT: u32 = 4 * 1024;
 const MAX_TRAILER: u32 = 32 * 1024;
 
@@ -714,7 +715,7 @@ pub mod harness {
 
     const WRITTEN: Limits = Limits {
         max_head_bytes: u32::MAX,
-        max_header_fields: FIELD_SLOTS as u16,
+        max_header_fields: MAX_HEADER_FIELDS,
     };
 
     fn out_framing(f: Framing) -> OutFraming {
@@ -896,7 +897,7 @@ pub mod harness {
     pub(crate) fn check_conversation(input: &[u8], output: &[u8]) {
         let limits = Limits {
             max_head_bytes: u32::MAX,
-            max_header_fields: FIELD_SLOTS as u16,
+            max_header_fields: MAX_HEADER_FIELDS,
         };
         let mut methods = Vec::new();
         let mut head = RequestHead::new();
