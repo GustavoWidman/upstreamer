@@ -488,7 +488,7 @@ fn frame(bytes: &[u8], out: &mut Vec<u8>) {
 /// others. Every byte that is no letter or digit counts as a `-`, since CGI, WSGI and PHP fold them
 /// into one. The first byte and the length settle nearly all names.
 pub(crate) fn steers(name: &[u8]) -> bool {
-    const NAMES: [&[u8]; 12] = [
+    const NAMES: [&[u8]; 10] = [
         b"x-forwarded-port",
         b"x-forwarded-prefix",
         b"x-forwarded-scheme",
@@ -499,8 +499,6 @@ pub(crate) fn steers(name: &[u8]) -> bool {
         b"x-original-host",
         b"x-host",
         b"x-http-method-override",
-        b"x-forwarded-host",
-        b"x-forwarded-proto",
     ];
     const LENGTHS: u32 = {
         let (mut lengths, mut i) = (0, 0);
@@ -513,10 +511,7 @@ pub(crate) fn steers(name: &[u8]) -> bool {
     if name.first() != Some(&b'x') || name.len() >= 32 || LENGTHS & 1 << name.len() == 0 {
         return false;
     }
-    let same = |a: &u8, b: &u8| a == b || *b == b'-' && !a.is_ascii_alphanumeric();
-    NAMES
-        .iter()
-        .any(|n| n.len() == name.len() && name.iter().zip(*n).all(|(a, b)| same(a, b)))
+    NAMES.iter().any(|n| spells(name, n))
 }
 
 impl Fields {
@@ -705,6 +700,14 @@ impl Fields {
                 let same = || tag != Known::Other || f.name.get(&self.buf) == name;
                 f.live && f.tag == tag && same()
             })
+            .map(|f| f.value.get(&self.buf))
+    }
+
+    /// The values of the fields that a server which folds names reads as `name`.
+    pub fn values_read_as<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.table
+            .iter()
+            .filter(move |f| f.live && spells(f.name.get(&self.buf), name))
             .map(|f| f.value.get(&self.buf))
     }
 
@@ -1542,7 +1545,7 @@ pub(crate) mod tests {
             "x-host",
             "x-original-url",
             "x_forwarded_port",
-            "x.forwarded-host",
+            "x.original-host",
         ] {
             assert!(steers(name.as_bytes()), "{name}");
         }

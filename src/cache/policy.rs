@@ -682,7 +682,7 @@ fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bo
         b"accept" => false,
         _ => {
             let mut present = false;
-            for line in request.values_named(name) {
+            for line in request.values_read_as(name) {
                 if present {
                     sink(b", ");
                 }
@@ -695,7 +695,7 @@ fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bo
     let mut present = false;
     let mut last = None;
     let (mut comma, mut space) = (false, false);
-    for line in request.values_named(name) {
+    for line in request.values_read_as(name) {
         present = true;
         let (mut quoted, mut escaped) = (false, false);
         for &b in line {
