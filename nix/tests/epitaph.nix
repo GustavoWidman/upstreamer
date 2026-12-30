@@ -17,7 +17,7 @@ let
   release = pkgs.fetchurl {
     name = "epitaph-${version}-x86_64.tar.gz";
     url = "https://github.com/GustavoWidman/epitaph-os/releases/download/v${version}/epitaph-x86_64.tar.gz";
-    hash = "sha256-z+OaKF99EW2LYbwEK4G84vD5ilyzU2E5pL4ecVeacAM=";
+    hash = "sha256-PEdMXK/1YG2qZRtjfkdQbgYdt46zgGciOXbvFBOGEyE=";
   };
   config = {
     version = 1;
