@@ -188,6 +188,32 @@ async fn forged_client_address_fields_reach_the_origin_as_the_clients_address() 
     }
 }
 
+/// An origin that reads `transfer_encoding` as Transfer-Encoding would end the request elsewhere
+/// than the proxy does, and take the rest of its body for a request of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_an_origin_can_read_as_a_framing_field_is_refused_over_every_protocol() {
+    let origin = echo();
+    let (_tls, port) = tls_proxy_to(&origin);
+    let plain = Proxy::start(site(json!([{ "proxy": origin.url() }])));
+    for name in ["transfer_encoding", "content_length", "transfer.encoding"] {
+        let request = |uri: String| {
+            let request = http::Request::get(uri).header(name, "chunked");
+            request.body(()).unwrap()
+        };
+        let over_h1 = plain
+            .client()
+            .roundtrip(&request_with(&[(name, "chunked")]));
+        assert_eq!(over_h1.status, 400, "{name}");
+        let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+        let over_h2 = h2.fetch(request(h2.uri("/"))).await.unwrap();
+        assert_eq!(over_h2.status, 400, "{name}");
+        let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+        let over_h3 = h3.fetch(request(h3.uri("/"))).await.unwrap();
+        assert_eq!(over_h3.status, 400, "{name}");
+    }
+    assert_eq!(origin.connections(), 0, "nothing reached the origin");
+}
+
 const UNDERSCORED: [(&str, &str); 14] = [
     ("x_forwarded_for", "192.0.2.1"),
     ("x-forwarded_for", "192.0.2.2"),

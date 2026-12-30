@@ -1,4 +1,5 @@
 use crate::msg::{Fields, Known, Method, RequestHead, ResponseHead, Status, Version};
+use crate::proto::framing_alias;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -164,19 +165,6 @@ fn trim_ows(v: &[u8]) -> &[u8] {
         .rposition(|&b| b != b' ' && b != b'\t')
         .map_or(start, |i| i + 1);
     &v[start..end]
-}
-
-fn framing_alias(name: &[u8]) -> bool {
-    let real: &[u8] = match name.len() {
-        14 => b"content-length",
-        17 => b"transfer-encoding",
-        _ => return false,
-    };
-    name.contains(&b'_')
-        && name.iter().zip(real).all(|(&a, &b)| {
-            let a = a.to_ascii_lowercase();
-            a == b || (a == b'_' && b == b'-')
-        })
 }
 
 fn copy_fields(
@@ -1421,6 +1409,7 @@ mod tests {
             b"POST / HTTP/1.1\r\nHost: a\r\nX: y\r\n\tTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent_Length: 4\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer.Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
             // TE in HTTP/1.0 (RFC 9112 §6.1: faulty framing)
             b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 50\r\n\r\n",
