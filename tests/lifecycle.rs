@@ -793,6 +793,11 @@ fn every_log_line_is_one_write() {
         String::from_utf8(buf[..n].to_vec()).unwrap()
     };
     let whole = |line: &str| line.starts_with('<') && line.find('\n') == Some(line.len() - 1);
+    // A build for Epitaph says how it serves connections before it serves any.
+    if cfg!(target_os = "epitaph") {
+        let queues = next();
+        assert!(whole(&queues) && queues.contains("queue"), "{queues:?}");
+    }
     let serving = next();
     // SAFETY: signals the child, which has not been waited for.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
