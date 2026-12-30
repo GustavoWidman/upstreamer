@@ -799,7 +799,11 @@ fn a_connection_that_dies_fails_what_cannot_be_sent_again() {
 
 #[test]
 fn a_malformed_response_is_a_502_and_malformed_trailers_a_reset() {
-    let origin = Origin::start(|stream, _| {
+    // Malformed trailers follow once the client has the head: a proxy that reads both at once
+    // has sent nothing yet, and answers 502.
+    let (head_read, head_seen) = mpsc::channel();
+    let head_seen = Mutex::new(head_seen);
+    let origin = Origin::start(move |stream, _| {
         let mut peer = Peer::accept(stream);
         while let Some((id, path)) = peer.next_request_path() {
             let mut section = vec![0x88];
@@ -816,6 +820,7 @@ fn a_malformed_response_is_a_502_and_malformed_trailers_a_reset() {
                 }
                 path => {
                     peer.frame(HEADERS, END_HEADERS, id, &section);
+                    head_seen.lock().unwrap().recv_timeout(PATIENCE).unwrap();
                     let mut last = Vec::new();
                     match path {
                         "/status" => last.push(0x88),
@@ -844,7 +849,20 @@ fn a_malformed_response_is_a_502_and_malformed_trailers_a_reset() {
             assert_eq!(client.get(path).await.unwrap().status, 502, "{path}");
         }
         for path in ["/status", "/upper", "/large"] {
-            let error = client.get(path).await.expect_err(path);
+            std::future::poll_fn(|cx| client.send.poll_ready(cx))
+                .await
+                .unwrap();
+            let request = Request::get(client.uri(path)).body(()).unwrap();
+            let (response, _) = client.send.send_request(request, true).unwrap();
+            let response = response.await.expect(path);
+            assert_eq!(response.status(), 200, "{path}");
+            head_read.send(()).unwrap();
+            let error = response
+                .into_body()
+                .data()
+                .await
+                .expect(path)
+                .expect_err(path);
             assert!(error.is_reset(), "{path}: {error}");
         }
     });
