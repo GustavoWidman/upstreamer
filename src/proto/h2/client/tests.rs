@@ -285,7 +285,15 @@ fn connection_errors() {
 
 #[test]
 fn malformed_responses_are_stream_errors() {
-    let table: [(&str, Vec<u8>); 13] = [
+    let table: [(&str, Vec<u8>); 14] = [
+        (
+            "a spelling of a framing field",
+            headers(
+                1,
+                &[(":status", "200"), ("transfer_encoding", "chunked")],
+                true,
+            ),
+        ),
         ("no status", headers(1, &[("a", "b")], true)),
         (
             "a status that is no number",

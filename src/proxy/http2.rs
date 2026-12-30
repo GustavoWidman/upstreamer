@@ -1,4 +1,5 @@
 mod links;
+mod trailers;
 
 pub(crate) use links::Links;
 
@@ -72,7 +73,7 @@ fn broken_body(broken: Broken) -> io::Error {
 pub(crate) struct Upload {
     stream: Rc<OriginStream>,
     allowance: Allowance,
-    cuts: bool,
+    snap: Rc<CoreSnapshot>,
     chunk: Bytes,
     begun: bool,
     rest: Rest,
@@ -114,7 +115,8 @@ impl Upload {
     }
 
     pub fn end(&mut self, trailers: Option<Box<Fields>>) {
-        self.rest = Rest::End(trailers.filter(|_| !self.cuts));
+        let admitted = |sent| trailers::admitted(&self.snap.plan, sent);
+        self.rest = Rest::End(trailers.and_then(admitted));
     }
 
     pub fn cancel(&self) {
@@ -273,7 +275,7 @@ async fn attempt(
     let mut upload = Box::new(Upload {
         stream: stream.clone(),
         allowance: Allowance::new(ex.pending.max_body, body),
-        cuts: snap.plan.identity.is_some(),
+        snap: snap.shared(),
         chunk: Bytes::new(),
         begun: false,
         rest: if empty { Rest::Over } else { Rest::Body },

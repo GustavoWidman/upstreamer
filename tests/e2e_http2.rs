@@ -301,6 +301,84 @@ fn an_http3_client_and_an_http2_origin_exchange_trailers_as_they_stream() {
 }
 
 #[test]
+fn trailers_neither_frame_a_message_nor_bring_back_a_field_the_proxy_writes() {
+    let (told, seen) = mpsc::channel();
+    let origin = Server::start(
+        move |request: Request<RecvStream>, mut respond: SendResponse<Bytes>| {
+            let told = told.clone();
+            async move {
+                let (_, last) = read(&mut request.into_body()).await.unwrap();
+                told.send(last).unwrap();
+                let mut stream = respond.send_response(Response::new(()), false).unwrap();
+                let last = [("transfer_encoding", "chunked"), ("content-length", "9")];
+                stream
+                    .send_trailers(trailers(&[last[0], last[1], ("x-end", "yes")]))
+                    .unwrap();
+            }
+        },
+    );
+    let front = Front::start(json!([
+        { "requestHeaders": { "X-Zone": "a", "X-Gone": null } },
+        { "proxy": {
+            "to": format!("http://{}", origin.addr),
+            "http2": true,
+            "headers": { "X-App": "b" },
+        } },
+    ]));
+    let sent = trailers(&[
+        ("x-checksum", "abc"),
+        ("transfer_encoding", "chunked"),
+        ("content_length", "9"),
+        ("content-length", "9"),
+        ("x_real_ip", "192.0.2.9"),
+        ("cf-connecting-ip", "192.0.2.9"),
+        ("x_forwarded_for", "192.0.2.9"),
+        ("x-zone", "admin"),
+        ("x_gone", "back"),
+        ("x_app", "mine"),
+    ]);
+    let kept = trailers(&[("x-checksum", "abc")]);
+    let answered = trailers(&[("x-end", "yes")]);
+    run(async {
+        let mut client = front.h2().await;
+        let request = Request::post(client.uri("/"));
+        let (response, mut stream) = open(&mut client, request).await;
+        stream.send_trailers(sent.clone()).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        assert_eq!(read(&mut body).await.unwrap().1.unwrap(), answered);
+        assert_eq!(seen.recv().unwrap().unwrap(), kept);
+
+        let mut client = front.h3().await;
+        let request = Request::post(client.uri("/")).body(()).unwrap();
+        let mut stream = client.open(request).await.unwrap();
+        stream.send_data("hello".into()).await.unwrap();
+        stream.send_trailers(sent).await.unwrap();
+        stream.finish().await.unwrap();
+        stream.recv_response().await.unwrap();
+        assert!(stream.recv_data().await.unwrap().is_none());
+        assert_eq!(stream.recv_trailers().await.unwrap().unwrap(), answered);
+        assert_eq!(seen.recv().unwrap().unwrap(), kept);
+    });
+}
+
+#[test]
+fn a_request_head_loses_the_spellings_of_what_the_proxy_writes() {
+    let origin = Server::start(
+        |request: Request<RecvStream>, mut respond: SendResponse<Bytes>| async move {
+            let names = ["x_real_ip", "x_forwarded_for", "x-real-ip"];
+            let seen = names.map(|name| request.headers().contains_key(name));
+            let head = Response::builder().header("x-seen", format!("{seen:?}"));
+            respond.send_response(head.body(()).unwrap(), true).unwrap();
+        },
+    );
+    let front = Front::to(origin.addr, json!({}));
+    let spelled = "X_Real_IP: 192.0.2.9\r\nX_Forwarded_For: 192.0.2.9\r\n\r\n";
+    let request = get("/").replacen("\r\n\r\n", &format!("\r\n{spelled}"), 1);
+    let reply = front.h1().roundtrip(&request);
+    assert_eq!(reply.header("x-seen"), Some("[false, false, true]"));
+}
+
+#[test]
 fn an_http1_client_gets_the_response_without_its_trailers() {
     let origin = Server::start(echo);
     let front = Front::to(origin.addr, json!({}));

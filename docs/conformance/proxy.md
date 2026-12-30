@@ -159,6 +159,7 @@ socket.
 |---|---|---|---|
 | RFC 9110 §6.5.1: "A recipient MUST NOT merge a trailer field into a header section unless ..." | MUST | covered | Trailers are never merged. Between HTTP/1.1 peers they pass byte for byte: `e2e_proxy::a_chunked_response_passes_through_byte_identical`, `e2e_proxy::a_chunked_request_passes_through_byte_identical` |
 | RFC 9110 §6.5.1: trailers across protocol versions are "in most cases ... simply discarded" | none | covered | They pass between HTTP/2 or HTTP/3 clients and HTTP/2 origins, with `TE: trailers`: `e2e_http2::a_request_and_its_response_keep_their_trailers_over_http2`, `e2e_http2::an_http3_client_and_an_http2_origin_exchange_trailers_as_they_stream`. Between HTTP/1.1 and another version, and toward HTTP/1.0 clients, they are discarded, and an HTTP/1.1 origin is sent no `TE: trailers`: `e2e_http2::an_http1_client_gets_the_response_without_its_trailers` |
+| RFC 9110 §6.5.1: many fields cannot be processed outside the header section, such as those that "describe message framing, routing, authentication, request modifiers" | none | covered | Between HTTP/2 or HTTP/3 clients and HTTP/2 origins, a trailer that reads as Content-Length or Transfer-Encoding is dropped both ways, and a client's lose what the proxy writes or the config edits: `e2e_http2::trailers_neither_frame_a_message_nor_bring_back_a_field_the_proxy_writes`, `lib::proxy::http2::trailers::tests::a_trailer_does_not_bring_back_a_field_the_proxy_removes_or_writes` |
 
 ## Gateway failures and Date
 
