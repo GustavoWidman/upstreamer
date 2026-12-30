@@ -149,6 +149,15 @@ jobs:
           - name: upgrade
             if: contains(env.CHECKS, '"vm-upgrade"')
             run: nix build -L --no-link --keep-going .#checks.x86_64-linux.{vm-upgrade,vm-upgrade-failures}
+          - name: upgrade from the last release and back
+            if: contains(env.CHECKS, '"vm-upgrade"')
+            env:
+              GH_TOKEN: ${{ github.token }}
+            run: |
+              gh release download --pattern upstreamer-x86_64-linux --output "$RUNNER_TEMP/released"
+              chmod +x "$RUNNER_TEMP/released"
+              built=$(nix build --no-link --print-out-paths .#legacyPackages.x86_64-linux.plain.upstreamer)
+              python3 nix/tests/upgrade-release.py "$RUNNER_TEMP/released" "$built/bin/upstreamer"
           - name: acme
             if: contains(env.CHECKS, '"vm-acme"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-acme
