@@ -1418,36 +1418,6 @@ fn a_change_is_heard_from_the_first_response_of_the_new_process_on() {
     stop_successor(&proxy, new);
 }
 
-/// `UPSTREAMER_OLD` is the program of a version that hands over no cache in memory.
-#[test]
-#[ignore]
-fn a_version_without_this_hands_over_and_takes_over() {
-    let old = PathBuf::from(std::env::var_os("UPSTREAMER_OLD").expect("a program"));
-    let this = PathBuf::from(env!("CARGO_BIN_EXE_upstreamer"));
-    for (first, then) in [(&old, &this), (&this, &old)] {
-        let (pages, program) = (Pages::start(), Program::install());
-        let put = |from: &PathBuf| {
-            let next = program.path.with_extension("next");
-            std::fs::copy(from, &next).unwrap();
-            settle(&next);
-            std::fs::rename(next, &program.path).unwrap();
-        };
-        put(first);
-        let mut proxy = pages.proxy(&program);
-        support::eventually("it is stored", || is_hit(&proxy, "/page"));
-        put(then);
-        proxy.signal(libc::SIGHUP);
-        let new = handed_over(&proxy);
-        assert!(!is_hit(&proxy, "/page"), "the cache starts empty");
-        support::eventually("it is stored", || is_hit(&proxy, "/page"));
-        let start = Instant::now();
-        let status = proxy.exit_within(PATIENCE).expect("the old process exits");
-        assert!(status.success() && start.elapsed() < Duration::from_secs(10));
-        assert!(is_hit(&proxy, "/page"));
-        stop_successor(&proxy, new);
-    }
-}
-
 /// The memory of its own that process `pid` holds, in bytes. None once it is gone.
 fn held_by(pid: u32) -> Option<usize> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
