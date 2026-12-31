@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "abi"
 version = "0.0.0"
-source = "git+https://github.com/GustavoWidman/epitaph-os?rev=58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b#58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=6ee42a9c5ff3058c04b0e6fdbb15a090ac31df90#6ee42a9c5ff3058c04b0e6fdbb15a090ac31df90"
 
 [[package]]
 name = "adler32furious"
@@ -530,7 +530,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "epitaph"
 version = "0.0.0"
-source = "git+https://github.com/GustavoWidman/epitaph-os?rev=58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b#58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=6ee42a9c5ff3058c04b0e6fdbb15a090ac31df90#6ee42a9c5ff3058c04b0e6fdbb15a090ac31df90"
 dependencies = [
  "abi",
 ]

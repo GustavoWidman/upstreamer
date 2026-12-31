@@ -99,6 +99,7 @@ RULES = [
     ("nix/module.nix", VMS | {"module"}),
     ("nix/examples/*", {"module"}),
     ("nix/pgo.nix", {"guided"}),
+    ("nix/epitaph-machine.nix", {"epitaph"}),
     (".github/workflows/binaries.yml", {"programs"}),
     (".github/workflows/advisories.yml", {"advisories"}),
     (".github/workflows/check.yml", CHECKS - {"guided"}),

@@ -13,7 +13,7 @@
     # The toolchain of Epitaph's targets and the crate for its queues. A release and no branch, as
     # Cargo.toml names its commit too: both move together, by hand.
     epitaph = {
-      url = "github:GustavoWidman/epitaph-os/v0.286.0";
+      url = "github:GustavoWidman/epitaph-os/v0.294.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # The benchmark's load generators and competing proxies, held at the revision the published

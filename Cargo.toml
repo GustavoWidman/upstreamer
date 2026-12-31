@@ -75,7 +75,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["runtime_de
 # The calls of Epitaph's own kernel, for a build for that system (src/net/queue.rs).
 # The commit is the one of the flake's epitaph input, which has the toolchain.
 [target.'cfg(target_os = "epitaph")'.dependencies]
-epitaph = { git = "https://github.com/GustavoWidman/epitaph-os", rev = "58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b" }
+epitaph = { git = "https://github.com/GustavoWidman/epitaph-os", rev = "6ee42a9c5ff3058c04b0e6fdbb15a090ac31df90" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("epitaph"))'] }
