@@ -192,6 +192,17 @@ impl Flow {
         core.bufs.put(buf);
         read
     }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    pub fn bytes(&mut self) -> io::Result<&[u8]> {
+        if let Some(mut pipe) = self.pipe.take() {
+            pipe.empty_into(&mut self.held)?;
+        }
+        Ok(&self.held)
+    }
 }
 
 /// A client's connection and the origin's, with what is on its way between them.
@@ -229,6 +240,13 @@ impl Link {
             idle: idle.map(|idle| idle.after),
             watch,
         }
+    }
+
+    pub fn idle(&self) -> Option<Idle> {
+        self.idle.map(|after| Idle {
+            after,
+            left: self.watch.left().unwrap_or(after).min(after),
+        })
     }
 
     /// Passes bytes on both ways until both ends have finished, one has failed, the idle time is

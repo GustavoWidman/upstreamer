@@ -1,10 +1,10 @@
 use crate::forward::flow::{End, Flow, Link, Stage};
-use crate::forward::proxy_protocol;
+use crate::forward::{moving, proxy_protocol};
 use crate::log::warning;
 use crate::metrics::ForwardCounters;
 use crate::net::Polled;
 use crate::net::listen::keepalive;
-use crate::plan::{ListenerKey, OriginId, PoolId, ProbePlan, Target, TcpPlan};
+use crate::plan::{ListenerKey, OriginId, OriginProtocol, PoolId, ProbePlan, Target, TcpPlan};
 use crate::proxy::{self, ProxyError, pool};
 use crate::runtime::handover::wire::Idle;
 use crate::runtime::{Core, CoreSnapshot, out_of_resources};
@@ -13,6 +13,7 @@ use crate::upstream::health::{self, Outcome};
 use crate::upstream::{Origin, Upstreams};
 use bytes::BytesMut;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -36,28 +37,63 @@ pub(crate) async fn serve(core: &Core, listener: ListenerKey, client: Polled, re
         link.to_origin = Flow::holding(BytesMut::from(&*header), Stage::Open);
     }
     drop(snap);
-    carry(core, link, &counters).await;
-    drop(held);
+    carry(core, listener.addr, link, &counters, held).await;
 }
 
-async fn carry(core: &Core, mut link: Link, counters: &ForwardCounters) {
-    let never = std::future::pending::<()>();
-    if let End::Broken = link.run(core, &counters.bytes, never).await {
+/// Carries a connection to its end here, or until a successor takes it over.
+pub(crate) async fn carry(
+    core: &Core,
+    listener: SocketAddr,
+    mut link: Link,
+    counters: &ForwardCounters,
+    held: Held,
+) {
+    let end = link.run(core, &counters.bytes, core.tunnels.turn()).await;
+    let broken = match end {
+        End::Paused(mut turn) => {
+            if moving::give(core, &mut turn, listener, &held.label, &mut link).await {
+                return;
+            }
+            drop(turn);
+            let never = std::future::pending::<()>();
+            matches!(link.run(core, &counters.bytes, never).await, End::Broken)
+        }
+        end => matches!(end, End::Broken),
+    };
+    if broken {
         link.abort().await;
     }
 }
 
-/// What a connection to an origin counts for: this core's gauge, and the balancing of all cores.
-struct Held {
+/// A connection's hold on its origin. The connection counts in this core's gauge and in the
+/// balancing of all cores while the origin is in the config.
+pub(crate) struct Held {
+    label: Arc<str>,
     _busy: Option<pool::Busy>,
-    _open: health::Open,
+    _open: Option<health::Open>,
 }
 
 impl Held {
     fn on(core: &Core, up: &Upstreams, id: OriginId) -> Held {
+        let origin = up.origin(id);
         Held {
+            label: origin.label.clone(),
             _busy: core.upstreams.busy(id, up.epoch),
-            _open: up.origin(id).health.count_open(),
+            _open: Some(origin.health.count_open()),
+        }
+    }
+
+    pub fn labelled(core: &Core, up: &Upstreams, label: &str) -> Held {
+        let known = up.origins().iter().position(|origin| {
+            origin.spec.protocol == OriginProtocol::Tcp && *origin.label == *label
+        });
+        match known {
+            Some(index) => Held::on(core, up, OriginId(index as u16)),
+            None => Held {
+                label: label.into(),
+                _busy: None,
+                _open: None,
+            },
         }
     }
 }

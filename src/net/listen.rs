@@ -125,10 +125,16 @@ impl Inherited {
     }
 
     pub fn adopt(self, kind: ListenerKind) -> io::Result<OwnedFd> {
-        let sock = socket2::Socket::from(self.fd);
-        tune(&sock, kind)?;
-        Ok(sock.into())
+        tuned(self.fd, kind)
     }
+}
+
+/// Gives a listening socket the options of `kind`. They belong to the socket, so a process that
+/// shares it may have set others.
+pub(crate) fn tuned(fd: OwnedFd, kind: ListenerKind) -> io::Result<OwnedFd> {
+    let sock = socket2::Socket::from(fd);
+    tune(&sock, kind)?;
+    Ok(sock.into())
 }
 
 #[cfg(test)]
@@ -175,7 +181,7 @@ pub(crate) fn setsockopt_int(
 }
 
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
-fn getsockopt_int(
+pub(crate) fn getsockopt_int(
     sock: &socket2::Socket,
     level: libc::c_int,
     name: libc::c_int,

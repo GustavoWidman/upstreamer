@@ -583,8 +583,8 @@ origin accepts a connection. With `proxyProtocol` the check sends the header tha
 An origin in two forwards has one check, so two different ones are an error.
 
 A reload keeps open connections with the origin they have, even when their forward is gone from
-the config. A stop waits for them until
-`timeouts.shutdown` and then cuts them.
+the config. An [upgrade](#upgrading-without-a-restart-linux) moves them to the new process. A stop
+waits for them until `timeouts.shutdown` and then cuts them.
 
 ## Response cache
 
@@ -1710,6 +1710,9 @@ refused and no request fails:
   duration of the whole tunnel. The access log line goes to the file of the same path if the
   new config still logs there, and the metrics go to the same site, route and origin. The new
   process also counts the tunnel as a connection of its listener.
+- A connection of a [forward](#forwards) moves in the same way, with the bytes that are on
+  their way in it. The new process passes it on under the forward it has at the same address.
+  Without one the connection stays, like a tunnel that cannot move.
 - A tunnel that cannot move runs on in the old process and is cut at the deadline, as at a
   stop. That is a tunnel to an `https://` origin, one whose listener the new config no longer
   has, one with a side that has closed, and every tunnel when either program is of a version

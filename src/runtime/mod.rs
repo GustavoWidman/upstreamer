@@ -497,7 +497,8 @@ impl Core {
                 }
             }
             None if bound.task.is_none() => {
-                let listener = Listener::new(bound.key, bound.socket.try_clone()?)?;
+                let socket = listen::tuned(bound.socket.try_clone()?, bound.key.kind)?;
+                let listener = Listener::new(bound.key, socket)?;
                 bound.task = Some(self.accept_on(listener));
             }
             None => {}
@@ -1948,6 +1949,31 @@ mod tests {
         assert_eq!(get(&mut idle).unwrap(), 1, "and serves its next request");
         let (head, closes) = exchange(&mut connect(addr));
         assert!(!closes, "and so does a new connection: {head}");
+        stop(workers, Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_takeover_that_failed_leaves_the_listener_of_a_forward_as_it_was() {
+        let addr = free_addr();
+        let plan = super::testing::plan_from(
+            1,
+            &serde_json::json!({
+                "version": 1,
+                "forwards": [{ "name": "db", "listen": [addr], "to": "127.0.0.1:9" }],
+            }),
+        );
+        let generation = Arc::new(Generation::standalone(plan, None, Arc::default()));
+        let workers = spawn_workers(&[0], generation).unwrap();
+        let shared = ask(&workers[0], ToCore::Sockets).remove(0);
+        let shared = socket2::Socket::from(shared.adopt(ListenerKind::Http).unwrap());
+        let waits_for_bytes = || {
+            listen::getsockopt_int(&shared, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT).unwrap() > 0
+        };
+        assert!(waits_for_bytes());
+        ask(&workers[0], ToCore::Pause);
+        assert!(ask(&workers[0], ToCore::Resume).is_empty());
+        assert!(!waits_for_bytes());
         stop(workers, Instant::now());
     }
 
