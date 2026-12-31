@@ -19,6 +19,9 @@
 //! listeners would leave some threads with two and others with none: each goes to the thread
 //! that has the fewest.
 //!
+//! `--udp <addr:port>`, on Linux, answers datagrams there too, on a socket per thread: each comes back
+//! as it is, or as the run of datagrams it asks for (`lib.rs`). `/__stats` counts one as a request.
+//!
 //! `--log-targets <file>` appends the request target of every counted request to the file, one
 //! per line, so a test can check that the URLs a load generator sent reached the origin intact.
 //! It writes once per request and is meant for checks, not measured runs.
@@ -30,6 +33,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
+use bench_origin::{Head as Message, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -107,17 +112,20 @@ fn page() -> &'static [u8] {
 
 struct Args {
     listen: Vec<SocketAddr>,
+    udp: Option<SocketAddr>,
     threads: usize,
 }
 
 fn parse_args() -> Args {
     let mut listen = Vec::new();
+    let mut udp = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let value = it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
         match flag.as_str() {
             "--listen" => listen.push(value.parse().expect("--listen <addr:port>")),
+            "--udp" => udp = Some(value.parse().expect("--udp <addr:port>")),
             "--threads" => threads = value.parse().expect("--threads <n>"),
             "--log-targets" => {
                 let file = std::fs::OpenOptions::new().create(true).append(true).open(&value).expect("--log-targets <file>");
@@ -130,22 +138,74 @@ fn parse_args() -> Args {
         listen.push("127.0.0.1:18080".parse().unwrap());
     }
     assert!(listen.len() <= MAX_LISTEN, "at most {MAX_LISTEN} --listen addresses");
-    Args { listen, threads }
+    Args { listen, udp, threads }
 }
 
-fn listener(addr: SocketAddr) -> std::net::TcpListener {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .unwrap();
+/// One of the sockets that share `addr`, one for each thread.
+fn shared(addr: SocketAddr, kind: socket2::Type) -> socket2::Socket {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), kind, None).unwrap();
     socket.set_reuse_address(true).unwrap();
     socket.set_reuse_port(true).unwrap();
     socket.set_nonblocking(true).unwrap();
     socket.bind(&addr.into()).unwrap();
+    socket
+}
+
+fn listener(addr: SocketAddr) -> std::net::TcpListener {
+    let socket = shared(addr, socket2::Type::STREAM);
     socket.listen(4096).unwrap();
     socket.into()
+}
+
+#[cfg(target_os = "linux")]
+fn datagrams(addr: SocketAddr) -> std::net::UdpSocket {
+    let socket = shared(addr, socket2::Type::DGRAM);
+    run::prepare(&socket).unwrap();
+    socket.into()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn datagrams(_: SocketAddr) -> std::net::UdpSocket {
+    panic!("--udp needs Linux")
+}
+
+/// Answers every datagram `socket` receives. Those that arrived as a run come from one client and
+/// ask for the same.
+#[cfg(target_os = "linux")]
+async fn answer_datagrams(socket: std::net::UdpSocket) -> std::io::Result<()> {
+    use tokio::io::Interest;
+    let socket = tokio::net::UdpSocket::from_std(socket)?;
+    let mut buffer = vec![0; 1 << 16];
+    let mut answers = vec![b'x'; run::MAX_BYTES];
+    loop {
+        let got = socket.async_io(Interest::READABLE, || run::receive(&socket, &mut buffer)).await?;
+        let messages = &buffer[..got.len];
+        let (mut count, mut sent) = (0, 0);
+        let mut reply = async |bytes: &[u8], each: usize| {
+            sent += bytes.len();
+            // A client that is gone is no reason to stop answering the others.
+            let _ = socket.async_io(Interest::WRITABLE, || run::send(&socket, Some(&got.from), bytes, each)).await;
+        };
+        if Message::read(messages).is_none_or(|message| message.answers == 0) {
+            count = messages.len().div_ceil(got.each.max(1));
+            reply(messages, got.each).await;
+        } else {
+            for message in messages.chunks(got.each).filter_map(Message::read) {
+                count += 1;
+                if let Some(len) = bench_origin::answer(message, &mut answers) {
+                    reply(&answers[..len], message.answer_bytes.into()).await;
+                }
+            }
+        }
+        REQUESTS.fetch_add(count as u64, Ordering::Relaxed);
+        BODY_BYTES_IN.fetch_add(messages.len() as u64, Ordering::Relaxed);
+        BODY_BYTES_OUT.fetch_add(sent as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn answer_datagrams(_: std::net::UdpSocket) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Makes the process's table of descriptors large while it has one thread. Linux doubles a full
@@ -180,6 +240,7 @@ fn main() {
         .into_iter()
         .map(|mut handed| {
             let std_listeners: Vec<_> = args.listen.iter().map(|&addr| listener(addr)).collect();
+            let udp = args.udp.map(datagrams);
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_io()
@@ -187,6 +248,12 @@ fn main() {
                     .unwrap();
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
+                    if let Some(udp) = udp {
+                        tokio::task::spawn_local(async move {
+                            let ended = answer_datagrams(udp).await;
+                            panic!("answering datagrams ended: {ended:?}");
+                        });
+                    }
                     let accepts: Vec<_> = std_listeners
                         .into_iter()
                         .enumerate()

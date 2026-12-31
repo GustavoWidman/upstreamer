@@ -1,11 +1,16 @@
 [package]
 name = "bench-origin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
+default-run = "bench-origin"
 
 [workspace]
+
+[[bin]]
+name = "bench-origin"
+path = "src/main.rs"
 
 [dependencies]
 httparse = "1"
