@@ -30,6 +30,7 @@ pkgs.runCommand "upstreamer.profdata"
     mkdir raw www
     head -c 1024 /dev/zero | tr '\0' a > www/small.html
     head -c 1048576 /dev/zero > upload
+    browser='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
     tls='"cert": "missing.pem", "key": "missing.key", "redirectHttp": false'
     h2='{ "to": "http://127.0.0.1:18080", "http2": true }'
@@ -47,7 +48,9 @@ pkgs.runCommand "upstreamer.profdata"
         { "name": "h1-to-h2", "hosts": ["*"], "listen": ["127.0.0.1:18082"],
           "routes": [{ "proxy": $h2 }] },
         { "name": "tls-to-h2", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18445"],
-          "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } }
+          "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } },
+        { "name": "logged", "hosts": ["*"], "listen": ["127.0.0.1:18083"],
+          "routes": [{ "proxy": "http://127.0.0.1:18080" }], "accessLog": "$PWD/access.log" }
       ],
       "forwards": [
         { "name": "tcp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18080" },
@@ -99,6 +102,10 @@ pkgs.runCommand "upstreamer.profdata"
     load 2500 -c16 --h1 --sni=localhost https://127.0.0.1:18445/bytes/1048576
     load 2500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18445/bytes/2
 
+    # A line in the access log for every request.
+    load 100000 -c64 --h1 -H "user-agent: $browser" -H 'referer: https://localhost/index.html' \
+      http://127.0.0.1:18083/bytes/1024
+
     # Forwards, which carry HTTP like any other bytes. The one for UDP leads to the HTTP/3 site.
     load 60000 -c64 --h1 -H 'Connection: close' http://127.0.0.1:18090/bytes/1024
     load 200000 -c64 --h1 http://127.0.0.1:18090/bytes/1024
@@ -131,7 +138,7 @@ pkgs.runCommand "upstreamer.profdata"
         -H 'sec-ch-ua: "Chromium";v="146", "Not)A;Brand";v="24", "Google Chrome";v="146"' \
         -H 'sec-ch-ua-mobile: ?0' \
         -H 'sec-ch-ua-platform: "Windows"' \
-        -H 'user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36' \
+        -H "user-agent: $browser" \
         -H 'accept: image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8' \
         -H 'sec-fetch-site: same-origin' \
         -H 'sec-fetch-mode: no-cors' \
