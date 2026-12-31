@@ -48,6 +48,10 @@ pkgs.runCommand "upstreamer.profdata"
           "routes": [{ "proxy": $h2 }] },
         { "name": "tls-to-h2", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18445"],
           "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } }
+      ],
+      "forwards": [
+        { "name": "tcp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18080" },
+        { "name": "udp", "protocol": "udp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18443" }
       ]
     }
     EOF
@@ -92,6 +96,14 @@ pkgs.runCommand "upstreamer.profdata"
     load 200000 -c16 -m8 --sni=localhost https://127.0.0.1:18445/bytes/1024
     load 2500 -c16 --h1 --sni=localhost https://127.0.0.1:18445/bytes/1048576
     load 2500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18445/bytes/2
+
+    # Forwards, which carry HTTP like any other bytes. The one for UDP leads to the HTTP/3 site.
+    load 60000 -c64 --h1 -H 'Connection: close' http://127.0.0.1:18090/bytes/1024
+    load 200000 -c64 --h1 http://127.0.0.1:18090/bytes/1024
+    load 5000 -c16 --h1 http://127.0.0.1:18090/bytes/1048576
+    load 5000 -c16 --h1 -d upload http://127.0.0.1:18090/bytes/2
+    load 100000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18090/bytes/1024
+    load 2500 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18090/bytes/1048576
 
     # Browsers: a connection for a few requests, each with the header fields a browser sends.
     # The connections open over some seconds: h2load would open all of them at once.
