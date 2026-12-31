@@ -219,7 +219,8 @@ DIRECT = Server(
     | {C.H2_ORIGIN: "no proxy stands between the client and the origin"},
     template=None,
     feature_na={Feature.CACHE: "the origin has no cache in front of it"},
-    scenario_na={"udp-clients": "it measures the proxy's CPU time, and there is none"},
+    scenario_na={"udp-clients": "it measures the proxy's CPU time, and there is none"}
+    | dict.fromkeys(("idle-tcp", "idle-udp"), "it measures the proxy's memory, and there is none"),
     argv=lambda ctx: [],
     port_override=t.ORIGIN_PORT,
     competitor=False,

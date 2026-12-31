@@ -13,7 +13,7 @@
   bench client   bench/client open loop against servers over a network path
   bench calibrate  the client's ceiling per path and protocol, written as the mix ladders
   bench mix      mix cells: every server climbs each cell's ladder of offered rates
-  bench full     netcheck, calibration, mix ladders, micro-scenarios, cache scenarios and idle-tls, resumable
+  bench full     netcheck, calibration, mix ladders, micro-scenarios, cache and idle scenarios, resumable
 """
 
 import argparse

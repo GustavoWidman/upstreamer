@@ -28,6 +28,7 @@ from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 # send them to the proxy's address.
 SNI = "localhost"
 IDLE_HOLD_S = 10
+IDLE_FORWARD_OPENING = 64
 OBJECT_DRAWS = 1 << 17
 FILL_CLIENTS = 16
 
@@ -332,6 +333,7 @@ def plan(
             "--host", host, "--port", str(target_port), "--sni", SNI,
             "--path", scenario.path, "--connections", str(scenario.connections),
             "--hold", str(IDLE_HOLD_S),
+            *(["--over", str(scenario.forward), "--concurrency", str(IDLE_FORWARD_OPENING)] if scenario.forward else []),
         ]
         return made("idle_client", argv)
     if scenario.loadgen == FORWARD_LOAD:

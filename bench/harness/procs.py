@@ -141,15 +141,14 @@ class Scope:
     def memory_peak(self) -> int | None:
         return self._read_int("memory.peak")
 
-    def memory_anon(self) -> int | None:
+    def memory_kinds(self) -> dict[str, int]:
+        """The scope's memory by kind: `anon`, the processes' own, `kernel`, what the kernel keeps for
+        them such as sockets, pipes and page tables, and `sock`, the bytes in the sockets' buffers."""
         try:
-            for line in (self.cgroup / "memory.stat").read_text().splitlines():
-                key, value = line.split()
-                if key == "anon":
-                    return int(value)
+            stat = dict(line.split() for line in (self.cgroup / "memory.stat").read_text().splitlines())
         except FileNotFoundError:
-            pass
-        return None
+            return {}
+        return {kind: int(stat[kind]) for kind in ("anon", "kernel", "sock") if kind in stat}
 
     def pss(self) -> int:
         """Sum of proportional set size over the scope's processes, in bytes."""

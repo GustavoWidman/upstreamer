@@ -68,6 +68,8 @@ BALANCE_SHARE_MIN = 0.2
 LOST_SHARE_MAX = 0.001
 ANSWERS = 16
 CACHE_FILL_PASSES_MAX = 10
+# A scope's memory by kind (Scope.memory_kinds), and their sum.
+KINDS = ("anon", "kernel", "sock", "total")
 # The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
 # searches a list of every key stored so far each time it stores a response.
 FILL_TIMEOUT_S = 240
@@ -712,7 +714,8 @@ class Runner:
         time.sleep(1)
 
         def memory() -> dict:
-            return {"pss": scope.pss(), "cgroup": scope.memory_current(), "anon": scope.memory_anon()}
+            kinds = scope.memory_kinds()
+            return {"pss": scope.pss(), "cgroup": scope.memory_current(), "total": sum(kinds.values()), **kinds}
 
         base = memory()
         o_before = self.origin.stats()
@@ -733,7 +736,7 @@ class Runner:
         th.join()
         fin = box["fin"]
         result = main.parse()
-        held = max(samples, key=lambda s: s["pss"])
+        held = max(samples, key=lambda s: s["total" if sc.forward else "pss"])
         idle = {
             "connections_target": sc.connections,
             "connections_reached_origin": connected,
@@ -741,10 +744,9 @@ class Runner:
             "pss_bytes": held["pss"],
             "cgroup_before_bytes": base["cgroup"],
             "cgroup_bytes": held["cgroup"],
-            "anon_before_bytes": base["anon"],
-            "anon_bytes": held["anon"],
-            "pss_per_conn_bytes": (held["pss"] - base["pss"]) / sc.connections,
-            "cgroup_per_conn_bytes": (held["cgroup"] - base["cgroup"]) / sc.connections,
+            **{f"{kind}_before_bytes": base[kind] for kind in KINDS},
+            **{f"{kind}_bytes": held[kind] for kind in KINDS},
+            **{f"{kind}_per_conn_bytes": (held[kind] - base[kind]) / sc.connections for kind in ("pss", "cgroup", *KINDS)},
         }
         flags = []
         if result.requests < sc.connections or connected < sc.connections:

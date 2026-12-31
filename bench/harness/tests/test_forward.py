@@ -52,7 +52,7 @@ class Tools(unittest.TestCase):
         tools.tools.cache_clear()
         self.addCleanup(tools.tools.cache_clear)
         manifest = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tools.json"
-        manifest.write_text(json.dumps({name: {"path": f"/{name}", "bin": f"/{name}/bin", "version": "1"} for name in ("origin", "socat", "wrk")}))
+        manifest.write_text(json.dumps({name: {"path": f"/{name}", "bin": f"/{name}/bin", "version": "1"} for name in ("origin", "python3", "socat", "wrk")}))
         self.enterContext(mock.patch.dict(os.environ, {"BENCH_TOOLS": str(manifest)}))
 
 
@@ -60,10 +60,16 @@ class Load(Tools):
     def argv(self, name: str) -> str:
         return " ".join(loadgen.plan(SCENARIOS[name], (0, 1, 2, 3), 10, Path("/run-dir"), "measure").argv)
 
+    def test_the_idle_ones_open_connections_or_clients_and_hold_them(self):
+        client = ("/python3/bin/python3 -m harness.idle_client --host 127.0.0.1 --port 19080 --sni localhost --path {} "
+                  "--connections 10000 --hold 10 --over {} --concurrency 64")
+        self.assertEqual(self.argv("idle-tcp"), client.format("/bytes/2", "tcp"))
+        self.assertEqual(self.argv("idle-udp"), client.format("", "udp"))
+
     def test_each_scenario_has_a_load_of_its_own(self):
         start = "/origin/bin/bench-forward {} --to 127.0.0.1:19080 --threads 4 --duration 10 "
         rounds, arrivals = start.format("rounds"), start.format("arrivals")
-        self.assertEqual({sc.name: self.argv(sc.name) for sc in FORWARD_SCENARIOS if sc.loadgen}, {
+        self.assertEqual({sc.name: self.argv(sc.name) for sc in FORWARD_SCENARIOS if sc.loadgen and not sc.idle}, {
             "tcp-connect": start.format("connections") + "--path /bytes/1024 --body-bytes 1024 --clients 64",
             "udp-small": rounds + "--bytes 64 --messages 1 --clients 64",
             "udp-burst": rounds + "--bytes 64 --messages 16 --clients 64",
@@ -106,9 +112,10 @@ class Validity(Tools):
 
 class Servers(Tools):
     def test_every_server_forwards_or_says_why_not(self):
+        left_out = {"udp-clients": {"direct", "socat"}, "idle-tcp": {"direct"}, "idle-udp": {"direct", "socat"}}
         for sc in FORWARD_SCENARIOS:
             running = {name for name, server in registry().items() if server.runs(sc)}
-            self.assertEqual(running, FORWARDERS[sc.forward] - ({"direct", "socat"} if sc.arrivals else set()), sc.name)
+            self.assertEqual(running, FORWARDERS[sc.forward] - left_out.get(sc.name, set()), sc.name)
             for name, server in registry().items():
                 self.assertNotEqual(server.not_applicable_reason(sc), "not supported", f"{name} {sc.name}")
         for name, server in registry().items():
