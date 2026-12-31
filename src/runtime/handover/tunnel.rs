@@ -1,41 +1,17 @@
+use super::wire::{
+    Count, Idle, MAX_BUFFER, MAX_NAME, Malformed, Reader, Sink, put_addr, put_bool, put_bytes,
+    put_idle,
+};
 use crate::net::TlsState;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::tls::record::{Direction, Material, State};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::time::Duration;
 use zeroize::Zeroizing;
 
 pub(crate) const VERSION: u8 = 1;
 
-#[cfg(not(target_os = "epitaph"))]
-pub(crate) const MAX_BUFFER: usize = 256 * 1024;
-#[cfg(target_os = "epitaph")]
-pub(crate) const MAX_BUFFER: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 pub(crate) const MAX_PATH: usize = 4096;
-pub(crate) const MAX_NAME: usize = 1024;
 pub(crate) const MAX_MESSAGE: usize = 4 * MAX_BUFFER + MAX_REQUEST + MAX_PATH + 4 * MAX_NAME + 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Malformed {
-    Version(u8),
-    Truncated,
-    TooLong(&'static str),
-    Invalid(&'static str),
-    Trailing,
-}
-
-impl std::fmt::Display for Malformed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Malformed::Version(version) => write!(f, "tunnel encoding version {version}"),
-            Malformed::Truncated => f.write_str("a tunnel cut short"),
-            Malformed::TooLong(part) => write!(f, "a tunnel whose {part} is too long"),
-            Malformed::Invalid(part) => write!(f, "a tunnel with an invalid {part}"),
-            Malformed::Trailing => f.write_str("bytes after a tunnel"),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct Tunnel<'a> {
@@ -44,12 +20,6 @@ pub(crate) struct Tunnel<'a> {
     pub to_client: &'a [u8],
     pub idle: Option<Idle>,
     pub account: Account<'a>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Idle {
-    pub after: Duration,
-    pub left: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,21 +89,12 @@ impl<'a> Tunnel<'a> {
         }
         put_bytes(out, self.to_origin, MAX_BUFFER, "bytes for the origin")?;
         put_bytes(out, self.to_client, MAX_BUFFER, "bytes for the client")?;
-        put_bool(out, self.idle.is_some());
-        if let Some(Idle { after, left }) = self.idle {
-            if left > after {
-                return Err(Malformed::Invalid("idle time left"));
-            }
-            for (time, part) in [(after, "idle"), (left, "idle time left")] {
-                let nanos = u64::try_from(time.as_nanos()).map_err(|_| Malformed::Invalid(part))?;
-                out.put(&nanos.to_be_bytes());
-            }
-        }
+        put_idle(out, self.idle)?;
         self.account.write(out)
     }
 
     pub fn decode(message: &'a [u8]) -> Result<Tunnel<'a>, Malformed> {
-        let mut input = Reader(message);
+        let mut input = Reader::new(message);
         match input.u8()? {
             VERSION => {}
             version => return Err(Malformed::Version(version)),
@@ -167,21 +128,9 @@ impl<'a> Tunnel<'a> {
         };
         let to_origin = input.bytes(MAX_BUFFER, "bytes for the origin")?;
         let to_client = input.bytes(MAX_BUFFER, "bytes for the client")?;
-        let idle = match input.bool("idle flag")? {
-            false => None,
-            true => {
-                let after = Duration::from_nanos(input.u64()?);
-                let left = Duration::from_nanos(input.u64()?);
-                if left > after {
-                    return Err(Malformed::Invalid("idle time left"));
-                }
-                Some(Idle { after, left })
-            }
-        };
+        let idle = input.idle()?;
         let account = Account::read(&mut input)?;
-        if !input.0.is_empty() {
-            return Err(Malformed::Trailing);
-        }
+        input.end()?;
         Ok(Tunnel {
             tls,
             to_origin,
@@ -205,18 +154,7 @@ impl<'a> Account<'a> {
             ListenerKind::Https => HTTPS,
             ListenerKind::Quic => return Err(Malformed::Invalid("listener")),
         }]);
-        match self.listener.addr {
-            SocketAddr::V4(addr) => {
-                out.put(&[4]);
-                out.put(&addr.ip().octets());
-            }
-            SocketAddr::V6(addr) => {
-                out.put(&[6]);
-                out.put(&addr.ip().octets());
-                out.put(&addr.scope_id().to_be_bytes());
-            }
-        }
-        out.put(&self.listener.addr.port().to_be_bytes());
+        put_addr(out, self.listener.addr);
         let Origin {
             label,
             host,
@@ -257,19 +195,7 @@ impl<'a> Account<'a> {
             HTTPS => ListenerKind::Https,
             _ => return Err(Malformed::Invalid("listener")),
         };
-        let (ip, scope) = match input.u8()? {
-            4 => (IpAddr::V4(Ipv4Addr::from(input.array::<4>()?)), 0),
-            6 => (
-                IpAddr::V6(Ipv6Addr::from(input.array::<16>()?)),
-                input.u32()?,
-            ),
-            _ => return Err(Malformed::Invalid("listener address")),
-        };
-        let port = input.u16()?;
-        let addr = match ip {
-            IpAddr::V4(_) => SocketAddr::new(ip, port),
-            IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)),
-        };
+        let addr = input.addr("listener address")?;
         let origin = Origin {
             label: input.str(MAX_NAME, "origin label")?,
             host: input.str(MAX_NAME, "origin host")?,
@@ -310,92 +236,6 @@ const STATUSES: std::ops::Range<u16> = 100..1000;
 const HTTP: u8 = 0;
 const HTTPS: u8 = 1;
 
-trait Sink {
-    fn put(&mut self, bytes: &[u8]);
-}
-
-impl Sink for Vec<u8> {
-    fn put(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-}
-
-struct Count(usize);
-
-impl Sink for Count {
-    fn put(&mut self, bytes: &[u8]) {
-        self.0 += bytes.len();
-    }
-}
-
-fn put_bool(out: &mut impl Sink, value: bool) {
-    out.put(&[u8::from(value)]);
-}
-
-fn put_bytes(
-    out: &mut impl Sink,
-    bytes: &[u8],
-    max: usize,
-    part: &'static str,
-) -> Result<(), Malformed> {
-    if bytes.len() > max {
-        return Err(Malformed::TooLong(part));
-    }
-    out.put(&(bytes.len() as u32).to_be_bytes());
-    out.put(bytes);
-    Ok(())
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], Malformed> {
-        let (taken, rest) = self.0.split_at_checked(len).ok_or(Malformed::Truncated)?;
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
-        Ok(self.take(N)?.try_into().expect("N bytes taken"))
-    }
-
-    fn u8(&mut self) -> Result<u8, Malformed> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Malformed> {
-        self.array().map(u16::from_be_bytes)
-    }
-
-    fn u32(&mut self) -> Result<u32, Malformed> {
-        self.array().map(u32::from_be_bytes)
-    }
-
-    fn u64(&mut self) -> Result<u64, Malformed> {
-        self.array().map(u64::from_be_bytes)
-    }
-
-    fn bool(&mut self, part: &'static str) -> Result<bool, Malformed> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Malformed::Invalid(part)),
-        }
-    }
-
-    fn bytes(&mut self, max: usize, part: &'static str) -> Result<&'a [u8], Malformed> {
-        let len = self.u32()? as usize;
-        if len > max {
-            return Err(Malformed::TooLong(part));
-        }
-        self.take(len)
-    }
-
-    fn str(&mut self, max: usize, part: &'static str) -> Result<&'a str, Malformed> {
-        std::str::from_utf8(self.bytes(max, part)?).map_err(|_| Malformed::Invalid(part))
-    }
-}
-
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
@@ -434,6 +274,8 @@ mod tests {
     use super::*;
     use crate::tls::record::Session;
     use proptest::prelude::*;
+    use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+    use std::time::Duration;
 
     fn material(len: usize) -> Material {
         let bytes: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();

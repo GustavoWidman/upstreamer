@@ -1,6 +1,7 @@
 pub(crate) mod channel;
 pub(crate) mod moving;
 pub(crate) mod tunnel;
+pub(crate) mod wire;
 
 use crate::cache::{self, Heir, Token};
 use crate::net::listen::{Inherited, SocketKind};

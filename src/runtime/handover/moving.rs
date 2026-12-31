@@ -1,5 +1,6 @@
 use super::channel::{Answer, Channel, FDS, Offer};
-use super::tunnel::{Account, Idle, Log, Metrics, Origin, Tunnel};
+use super::tunnel::{Account, Log, Metrics, Origin, Tunnel};
+use super::wire::Idle;
 use crate::log::warning;
 use crate::net::{Socket, TlsStream, Transport};
 use crate::observe;
@@ -25,7 +26,7 @@ pub(crate) struct Outbound {
     opened: Notify,
 }
 
-type Turn = OwnedMutexGuard<Option<Channel>>;
+pub(crate) type Turn = OwnedMutexGuard<Option<Channel>>;
 
 impl Outbound {
     pub fn open(&self, channel: Channel) {
@@ -34,7 +35,7 @@ impl Outbound {
         self.opened.notify_waiters();
     }
 
-    async fn turn(&self) -> Turn {
+    pub async fn turn(&self) -> Turn {
         let opened = self.opened.notified();
         tokio::pin!(opened);
         let mut watched = false;
@@ -85,7 +86,7 @@ async fn give(
     idle: Option<Idle>,
     account: Option<Account<'_>>,
 ) -> bool {
-    let (Some(channel), Some(account)) = (turn.as_mut(), account) else {
+    let Some(account) = account else {
         return false;
     };
     #[cfg(target_os = "epitaph")]
@@ -109,7 +110,20 @@ async fn give(
     let Ok(message) = message else {
         return false;
     };
-    match channel.offer(&message, [client, origin.fd()]).await {
+    offer(core, turn, &message, [client, origin.fd()]).await
+}
+
+/// Offers the successor a client's connection and an origin's, and says whether it took them.
+pub(crate) async fn offer(
+    core: &Core,
+    turn: &mut Turn,
+    message: &[u8],
+    fds: [BorrowedFd<'_>; FDS],
+) -> bool {
+    let Some(channel) = turn.as_mut() else {
+        return false;
+    };
+    match channel.offer(message, fds).await {
         Ok(Answer::Accepted) => true,
         Ok(Answer::Refused) => false,
         Err(e) => {
@@ -185,12 +199,7 @@ impl Adopted {
         }
         let Offer { message, fds } = offer;
         let tunnel = Tunnel::decode(&message).map_err(|e| e.to_string())?;
-        let [client, origin]: [OwnedFd; FDS] = fds
-            .try_into()
-            .map_err(|fds: Vec<OwnedFd>| format!("{} descriptors, not {FDS}", fds.len()))?;
-        for (fd, side) in [(&client, "client"), (&origin, "origin")] {
-            connected(fd.as_fd()).map_err(|e| format!("the {side}'s descriptor: {e}"))?;
-        }
+        let [client, origin] = both(fds)?;
         let listener = tunnel.account.listener;
         let snap = core.snapshot();
         if !snap.plan.listeners.iter().any(|spec| spec.key == listener) {
@@ -348,6 +357,16 @@ impl Owned {
         core.upstreams
             .busy(OriginId(origin as u16), snap.upstreams.epoch)
     }
+}
+
+pub(crate) fn both(fds: Vec<OwnedFd>) -> Result<[OwnedFd; FDS], String> {
+    let both: [OwnedFd; FDS] = fds
+        .try_into()
+        .map_err(|fds: Vec<OwnedFd>| format!("{} descriptors, not {FDS}", fds.len()))?;
+    for (fd, side) in both.iter().zip(["client", "origin"]) {
+        connected(fd.as_fd()).map_err(|e| format!("the {side}'s descriptor: {e}"))?;
+    }
+    Ok(both)
 }
 
 fn connected(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -667,7 +686,7 @@ mod tests {
 
             let mut cut = good();
             cut.pop();
-            assert_eq!(refusal(&new, cut, pair().await), "a tunnel cut short");
+            assert_eq!(refusal(&new, cut, pair().await), "a message cut short");
 
             new.draining.set(true);
             let reason = refusal(&new, good(), pair().await);
