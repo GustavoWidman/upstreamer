@@ -226,6 +226,11 @@ impl Listener {
                     let remote = addr
                         .as_socket()
                         .ok_or_else(|| io::Error::other("accepted a non-IP peer"))?;
+                    // Mostly no other is waiting. To Linux an accept that finds none is as much
+                    // work as eight polls, as it makes the new socket first.
+                    if !readable(guard.get_inner().as_raw_fd()) {
+                        guard.clear_ready();
+                    }
                     return Ok((wrap(fd)?, remote));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
@@ -234,6 +239,16 @@ impl Listener {
             }
         }
     }
+}
+
+fn readable(fd: std::os::fd::RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one entry and outlives the call. An error counts as readable.
+    unsafe { libc::poll(&mut poll, 1, 0) != 0 }
 }
 
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
