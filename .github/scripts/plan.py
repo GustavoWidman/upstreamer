@@ -90,6 +90,7 @@ RULES = [
     ("src/files/*", PROGRAM | {"vm-heimdall"}),
     ("src/forward/*", PROGRAM | {"vm-proxy"}),
     ("src/net/splice.rs", PROGRAM | {"vm-proxy"}),
+    ("src/net/udp.rs", PROGRAM | {"vm-proxy"}),
     ("src/discover/*", PROGRAM | {"kubernetes"}),
     ("src/*", PROGRAM),
     ("examples/*", CRATE | {"module"}),
