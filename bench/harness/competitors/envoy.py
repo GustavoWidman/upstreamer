@@ -16,6 +16,7 @@ CACHE_FILTER = "type.googleapis.com/envoy.extensions.filters.http.cache.v3.Cache
 CACHE_STORE = "type.googleapis.com/envoy.extensions.http.cache.simple_http_cache.v3.SimpleHttpCacheConfig"
 COMPRESSOR = "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor"
 GZIP = "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+FILE_LOG = "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog"
 H2_CLUSTER = "http2_protocol_options: { initial_stream_window_size: 65536, initial_connection_window_size: 1048576 }"
 ALWAYS = "{ default_value: { numerator: 100, denominator: HUNDRED }, runtime_key: %s }"
 
@@ -100,8 +101,17 @@ SERVER = Server(
         "--concurrency", str(ctx.workers),
         "--log-level", "warn",
         "--disable-hot-restart",
+        *(["--file-flush-interval-msec", "1000"] if F.ACCESS_LOG in ctx.features else []),
     ],
     features=frozenset(Feature),
+    access_log=f"""
+                access_log:
+                  - name: envoy.access_loggers.file
+                    typed_config: {{ "@type": {FILE_LOG}, path: "{{{{log}}}}" }}""",
+    access_log_tuning=(
+        "the file access logger with its default format; --file-flush-interval-msec 1000 (default 10000), and it writes "
+        "whenever 64 KiB are waiting",
+    ),
     feature_template="envoy-features.yaml",
     feature_values=features,
     origin_values=lambda ctx: {"origin_protocol": H2_CLUSTER if ctx.h2_origin else "http_protocol_options: {}"},

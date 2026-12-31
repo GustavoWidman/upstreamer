@@ -68,6 +68,10 @@ BALANCE_SHARE_MIN = 0.2
 LOST_SHARE_MAX = 0.001
 ANSWERS = 16
 CACHE_FILL_PASSES_MAX = 10
+# The share of the origin's requests an access log must hold, and how long its last lines may take:
+# servers write them in blocks.
+LOGGED_MIN = 0.999
+LOG_FLUSH_MAX_S = 5.0
 # A scope's memory by kind (Scope.memory_kinds), and their sum.
 KINDS = ("anon", "kernel", "sock", "total")
 # The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
@@ -260,6 +264,20 @@ def probe_forward(scenario: Scenario, port_override: int | None, workdir: Path, 
     return None
 
 
+def read_log(path: Path, lines: float, max_wait_s: float) -> dict:
+    """The lines and bytes of an access log, once it has `lines` or after `max_wait_s`."""
+    deadline = time.monotonic() + max_wait_s
+    found = size = 0
+    with path.open("rb") as f:
+        while True:
+            while block := f.read(1 << 20):
+                found += block.count(b"\n")
+                size += len(block)
+            if found >= lines or time.monotonic() > deadline:
+                return {"lines": found, "bytes": size}
+            time.sleep(0.1)
+
+
 def cache_missed(origin_requests: int, requests: int) -> bool:
     """Whether a cache scenario's window reached the origin too often to be a number about the cache."""
     return origin_requests > CACHE_ORIGIN_SHARE_MAX * requests
@@ -392,8 +410,8 @@ class Runner:
             return None
         self.net.ports_free("proxy", self.net.server_host, (t.H1_PORT, t.TLS_PORT, t.STATIC_PORT, *t.ADMIN_PORTS))
         ctx = Context(**self._ctx_args(spec, run_dir))
-        if spec.scenario.cached:
-            ctx.cache_dir.mkdir()
+        if ctx.scratch:
+            ctx.scratch.mkdir()
         server.write_config(ctx)
         return Scope(
             server.name,
@@ -402,7 +420,7 @@ class Runner:
             run_dir / "server.log",
             cwd=run_dir,
             env=server.env(ctx),
-            scratch=ctx.cache_dir if spec.scenario.cached else None,
+            scratch=ctx.scratch,
         )
 
     def _ctx_args(self, spec: RunSpec, run_dir: Path) -> dict:
@@ -494,6 +512,17 @@ class Runner:
         except RuntimeError as e:
             raise RuntimeError(f"{server.name} {e}") from None
 
+    def check_log(self, spec: RunSpec, run_dir: Path, requests: int, cut: int = 0) -> dict:
+        """The size of the server's access log, which must hold the `requests` the origin answered
+        since the server started, but for the `cut` whose client left before the answer. Raises when
+        it does not: a server that leaves lines out does less than the others."""
+        path = Path(Context(**self._ctx_args(spec, run_dir)).values()["log"])
+        least = LOGGED_MIN * requests - cut
+        log = read_log(path, least, LOG_FLUSH_MAX_S)
+        if log["lines"] < least:
+            raise RuntimeError(f"{spec.server.name} logged {log['lines']} of {requests} requests")
+        return log | {"requests": requests}
+
     def run(self, spec: RunSpec) -> dict:
         run_id = uuid.uuid4().hex[:12]
         run_dir = self.session.dir / "runs" / f"{spec.profile.name}-{spec.scenario.name}-{spec.server.name}-{spec.mode}-r{spec.rep}-{run_id}"
@@ -533,6 +562,8 @@ class Runner:
             record["upstreamer"] = {"rev": b.rev, "dirty": b.dirty, "src": str(b.src)}
         scope = None
         try:
+            assert self.origin
+            before = self.origin.stats()["requests"]
             scope = self.start_server(spec, run_dir)
             fill = self.wait_ready(spec, scope, run_dir)
             if spec.scenario.cached:
@@ -544,6 +575,10 @@ class Runner:
                 record.update(self._measure_idle(spec, scope, run_dir))
             else:
                 record.update(self._measure(spec, scope, run_dir, answer))
+            if spec.scenario.logged:
+                # The warm-up and the measured window each end with requests in flight.
+                record["access_log"] = self.check_log(
+                    spec, run_dir, self.origin.stats()["requests"] - before, cut=2 * spec.scenario.in_flight)
             record["status"] = "ok"
         except Exception as e:
             record["status"] = "failed"

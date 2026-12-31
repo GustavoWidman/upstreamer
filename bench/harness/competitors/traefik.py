@@ -8,13 +8,13 @@ from ..scenarios import (
     Forward,
 )
 from ..scenarios import Capability as C
-from ..servers import ALL, NO_FILES, TEMPLATES, Context, Server, exe, render
+from ..servers import ALL, NO_FILES, PLAIN, TEMPLATES, Context, Server, exe, render
 
 F = Feature
 
 
 def _argv(ctx: Context) -> list[str]:
-    kind = f"-{ctx.forward}" if ctx.forward else "-features" if ctx.features else ""
+    kind = f"-{ctx.forward}" if ctx.forward else "-features" if ctx.features - PLAIN else ""
     name = f"traefik-dynamic{kind}.yml"
     dynamic = (TEMPLATES / name).read_text()
     (ctx.run_dir / name).write_text(render(dynamic, SERVER.config_values(ctx)))
@@ -64,6 +64,8 @@ SERVER = Server(
     argv=_argv,
     env=lambda ctx: {"GOMAXPROCS": str(ctx.workers)},
     features=frozenset(Feature) - {F.LB_HASH, F.CACHE, F.GZIP},
+    access_log="\naccessLog:\n  filePath: {{log}}\n  bufferingSize: 1000\n",
+    access_log_tuning=("accessLog in the common format (the default) with bufferingSize 1000 lines (default 0: a write for each request)",),
     feature_na={
         F.LB_HASH: "no hash of a request header among its load-balancing strategies (wrr, p2c, leasttime, hrw on the client IP)",
         F.CACHE: "its HTTP cache middleware is part of Traefik Hub, not of the open source build",

@@ -11,7 +11,9 @@ SERVER = Server(
     }
     | dict.fromkeys(FORWARDS, NO_FORWARDS),
     template="ferron.kdl",
-    features=frozenset({Feature.CACHE, Feature.GZIP}),
+    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG}),
+    access_log='\n    log "{{log}}"',
+    access_log_tuning=("log with its default format, combined",),
     feature_template="ferron-cache.kdl",
     feature_values=lambda ctx: {"gzip": "dynamic_compressed" if Feature.GZIP in ctx.features else ""},
     stores_compressed=True,

@@ -9,6 +9,9 @@ SERVER = Server(
     not_applicable=dict.fromkeys(FORWARDS, NO_FORWARDS),
     feature_na={Feature.CACHE: "h2o has no cache for proxied responses"},
     template="h2o.yaml",
+    features=frozenset({Feature.ACCESS_LOG}),
+    access_log="access-log: {{log}}\n",
+    access_log_tuning=("access-log with its default format, combined; it has no buffer to set, so every request is a write",),
     origin_values=lambda ctx: {
         "origin_protocol": "\nproxy.http2.ratio: 100\nproxy.http2.force-cleartext: ON" if ctx.h2_origin else ""
     },

@@ -33,7 +33,14 @@ SERVER = Server(
     template="httpd.conf",
     argv=lambda ctx: [exe("httpd"), "-DFOREGROUND", "-f", str(ctx.config)],
     env=env,
-    features=frozenset({Feature.CACHE, Feature.GZIP}),
+    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG}),
+    access_log="""
+LoadModule log_config_module modules/mod_log_config.so
+BufferedLogs On
+LogFormat "%h %l %u %t \\"%r\\" %>s %b \\"%{Referer}i\\" \\"%{User-Agent}i\\"" combined
+CustomLog {{log}} combined
+""",
+    access_log_tuning=("CustomLog in the combined format with BufferedLogs On (default Off: a write for each request)",),
     feature_template="httpd-cache.conf",
     feature_values=lambda ctx: {"gzip": DEFLATE if Feature.GZIP in ctx.features else ""},
     stores_compressed=True,

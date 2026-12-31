@@ -65,19 +65,32 @@ def features(ctx: Context) -> dict[str, str]:
     }
 
 
+def _argv(ctx: Context) -> list[str]:
+    argv = [exe("haproxy"), "-f", str(ctx.config), "-db"]
+    if F.ACCESS_LOG in ctx.features:
+        return ["/bin/sh", "-c", 'exec "$@" >>"$0"', ctx.values()["log"], *argv]
+    return argv
+
+
 SERVER = Server(
     name="haproxy",
     tool="haproxy",
     capabilities=ALL - {C.STATIC, C.UDP_FORWARD},
     not_applicable={C.STATIC: NO_FILES, C.UDP_FORWARD: "haproxy passes on no UDP but syslog and QUIC"},
     template="haproxy.cfg",
-    argv=lambda ctx: [exe("haproxy"), "-f", str(ctx.config), "-db"],
+    argv=_argv,
     features=frozenset(Feature),
+    access_log="\n    log global\n    option httplog",
+    access_log_tuning=(
+        "option httplog to stdout in the raw format, as in a container, and stdout is the file: haproxy itself writes "
+        "to no file, and a syslog server would spend CPU time that no number here shows",
+    ),
     feature_template="haproxy-features.cfg",
     feature_values=features,
     origin_values=lambda ctx: {
         "origin_reuse": "\n    http-reuse always" if ctx.h2_origin else "",
         "origin_protocol": " proto h2" if ctx.h2_origin else "",
+        "log_target": "\n    log stdout format raw local0 info" if F.ACCESS_LOG in ctx.features else "",
     },
     origin_h2_tuning=(
         "proto h2 on the server line",
