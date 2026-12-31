@@ -35,6 +35,8 @@ from .scenarios import (
     CACHE_ORIGIN_SHARE_MAX,
     METRICS_SCRAPE_S,
     FORWARD_LOAD,
+    LARGE,
+    LARGE_FILE,
     SMALL,
     STATIC_FILE,
     Endpoint,
@@ -119,10 +121,11 @@ class Assets:
                 capture_output=True,
             )
             both.write_text(cert.read_text() + key.read_text())
-        page = www / STATIC_FILE
-        if not page.exists():
-            head = b"<!doctype html><title>bench</title><p>"
-            page.write_bytes(head + b"x" * (SMALL - len(head)))
+        for name, size in ((STATIC_FILE, SMALL), (LARGE_FILE, LARGE)):
+            page = www / name
+            if not page.exists():
+                head = b"<!doctype html><title>bench</title><p>"
+                page.write_bytes(head + b"x" * (size - len(head)))
         return cls(cert, key, both, www)
 
 

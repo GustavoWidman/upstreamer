@@ -716,6 +716,7 @@ numbers changes; the report never mixes versions.
 | `h3` | HTTP/3, 32 connections x 8 streams | h2load (ngtcp2) |
 | `tls-handshake` | Full TLS 1.3 handshake per request (new connection each time), 64 concurrent | oha (rustls) on load generator plus spare vCPUs |
 | `static-h2` | 1 KiB file from the server's own file server over TLS + HTTP/2 | h2load |
+| `static-large` | 1 MiB file from the server's own file server over TLS + HTTP/1.1, 32 connections | wrk / wrk2 |
 | `large-response` | 1 MiB response over TLS, keep-alive, 32 connections | wrk / wrk2 |
 | `large-response-h3` | 1 MiB response over HTTP/3, 32 connections | h2load (ngtcp2) |
 | `large-upload` | 1 MiB POST body over TLS, keep-alive, 32 connections | wrk / wrk2 |
