@@ -169,6 +169,7 @@ def summarize(records: list[dict]) -> dict:
                 "origin_thread_util_max": max(
                     [(r.get("origin") or {}).get("busiest_thread") or 0 for r in valid], default=None
                 ),
+                "pss_peak_bytes_median": _median([(r.get("proxy") or {}).get("pss_peak_bytes") for r in valid]),
                 "proxy_steal_median": _median([(u.get("proxy") or {}).get("steal_frac") for u in usage]),
                 "fallback": fallback,
                 "experimental": next((r["experimental"] for r in recs if r.get("experimental")), None),

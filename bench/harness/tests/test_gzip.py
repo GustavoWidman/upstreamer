@@ -187,7 +187,7 @@ class Pages(unittest.TestCase):
     def test_the_sizes_are_in_the_tables(self):
         summary = self.summary("nginx", "varnish")
         page = "\n".join(docs.micro_section(summary, "lan", "t", "i"))
-        self.assertIn("| proxy CPU µs/req | body, bytes |", page)
+        self.assertIn("| proxy CPU µs/req | peak memory | body, bytes |", page)
         self.assertRegex(page, r"\| varnish .*\| 14,001 \|")
         self.assertRegex(report.markdown(summary), r"\| nginx .*\| 14,300 \|")
 
