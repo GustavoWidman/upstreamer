@@ -90,6 +90,8 @@ PLANS = {
         Plan(lookup("large-response"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response", 5, 40),
         Plan(lookup("large-response-h3"), "HTTP/3, one stream at a time, 1 MiB response", 5, 40),
         Plan(lookup("large-upload"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body", 5, 40),
+        Plan(lookup("h1-origin-h2"), "h1 with cleartext HTTP/2 to the origin", 50, 200),
+        Plan(lookup("large-response-origin-h2"), "large-response with cleartext HTTP/2 to the origin", 5, 40),
         Plan(lookup("h1-all"), "h1 with health-checked round robin, a per-client rate limit and metrics", 50, 200),
         Plan(lookup("idle-tls"), "TLS keep-alive connections, one request each, then idle", 50, 500),
     )
