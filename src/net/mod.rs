@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 
 const MIN_SPARE: usize = 4096;
 const DIRECT_READ: usize = 2 * MAX_RECORD;
@@ -60,9 +60,12 @@ impl AsFd for Fd {
 
 impl Polled {
     pub fn from_fd(fd: OwnedFd) -> io::Result<Polled> {
-        Ok(Polled {
-            fd: register(Fd { fd, stall: 0 })?,
-        })
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        #[cfg(target_os = "linux")]
+        let interest = interest | Interest::PRIORITY;
+        // SAFETY: as in `register`.
+        let fd = unsafe { AsyncFd::register_with_interest(Fd { fd, stall: 0 }, interest) }?;
+        Ok(Polled { fd })
     }
     pub fn set_write_stall(&mut self, limit: Duration) {
         self.fd.get_mut().set_stall(limit);
@@ -236,9 +239,10 @@ impl Polled {
         let ready = self.fd.poll_read_ready(cx);
         ready.map_ok(|guard| guard.ready().is_read_closed())
     }
+    /// Reads what there is, up to an urgent byte at most. The next call goes on behind that.
     pub fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut BytesMut) -> Poll<io::Result<usize>> {
         let mut spare = ReadBuf::uninit(buf.spare_capacity_mut());
-        ready!(self.poll_read_buf(cx, &mut spare))?;
+        ready!(self.poll_read_until(cx, &mut spare, || !self.met_urgent()))?;
         let n = spare.filled().len();
         // SAFETY: the kernel initialised `n` bytes of the spare capacity.
         unsafe { buf.set_len(buf.len() + n) };
@@ -284,7 +288,35 @@ impl Polled {
     pub fn reset(self) {
         let _ = socket2::SockRef::from(self.fd.get_ref()).set_linger(Some(Duration::ZERO));
     }
+    /// Whether a read may have stopped short at an urgent byte. Linux tells of one along with what
+    /// is readable, so asking takes no system call. Elsewhere only another read can tell.
+    #[cfg(target_os = "linux")]
+    fn met_urgent(&self) -> bool {
+        let ready = std::pin::pin!(self.fd.ready(Interest::READABLE | Interest::PRIORITY));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(mut guard)) = ready.poll(&mut cx) else {
+            return false;
+        };
+        let urgent = guard.ready().is_priority();
+        if urgent {
+            guard.clear_ready_matching(tokio::io::Ready::PRIORITY);
+        }
+        urgent
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn met_urgent(&self) -> bool {
+        true
+    }
     fn poll_read_buf(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.poll_read_until(cx, buf, || true)
+    }
+    /// `drained` says whether a read that did not fill `buf` has left nothing behind.
+    fn poll_read_until(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+        drained: impl Fn() -> bool,
+    ) -> Poll<io::Result<()>> {
         loop {
             let mut guard = ready!(self.fd.poll_read_ready(cx))?;
             // SAFETY: the kernel only writes into the slice; `assume_init` covers what it wrote.
@@ -296,7 +328,7 @@ impl Polled {
                 want,
             ) {
                 Ok(n) => {
-                    if n < want {
+                    if n < want && drained() {
                         guard.clear_ready();
                     }
                     // SAFETY: `n` bytes were written by `read`.
