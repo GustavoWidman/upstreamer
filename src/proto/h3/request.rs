@@ -462,8 +462,8 @@ impl<Q: Quic> Outgoing<Q> {
         let frame = self.headers(
             None,
             |section| {
-                for (name, value, _) in trailers.live() {
-                    section.field(name, value);
+                for (name, value, _, guarded) in trailers.live_guarded() {
+                    section.field(name, value, guarded);
                 }
             },
             None,

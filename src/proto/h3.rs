@@ -439,10 +439,10 @@ async fn respond(
                     break;
                 }
             }
-            section.field(b"content-length", &digits[at..]);
+            section.field(b"content-length", &digits[at..], false);
         }
         if local {
-            section.field(b"date", &*core.clock.http_date.borrow());
+            section.field(b"date", &*core.clock.http_date.borrow(), false);
         }
     };
     const STALLED: &str = "the client took nothing for the keep-alive timeout";
@@ -528,12 +528,12 @@ async fn within<T>(
 }
 
 fn end_to_end(section: &mut qpack::Section<'_>, head: &ResponseHead, dated: bool) {
-    for (name, value, tag) in head.fields.live() {
+    for (name, value, tag, guarded) in head.fields.live_guarded() {
         match tag {
             Known::ContentLength => {}
             Known::Date if dated => {}
             tag if tag.hop_by_hop() => {}
-            _ => section.field(name, value),
+            _ => section.field(name, value, guarded),
         }
     }
 }
@@ -609,6 +609,7 @@ mod tests {
         head.fields.push(b"Transfer-Encoding", b"chunked");
         head.fields.push(b"Content-Length", b"10");
         head.fields.push(b"Set-Cookie", b"a=1");
+        head.fields.guard_last();
         head.fields.push(b"Date", b"Thu, 10 Dec 2026 21:00:00 GMT");
         head.fields.push(b"Set-Cookie", b"b=2");
         head.fields.push(b"X-Removed", b"x");
@@ -619,20 +620,21 @@ mod tests {
             super::qpack::section(&mut section, Some(head.status), |section| {
                 super::end_to_end(section, &head, dated);
             });
-            let fields = super::qpack::decoded(&section).into_iter();
+            let mut fields = Vec::new();
+            super::qpack::decode(&section, &mut Vec::new(), |name, value, guarded| {
+                let field = [name, value].map(|bytes| std::str::from_utf8(bytes).unwrap());
+                let end = if guarded { " (never indexed)" } else { "" };
+                fields.push(field.join(": ") + end);
+            })
+            .unwrap();
             fields
-                .map(|(name, value)| {
-                    let field = [name, value].map(|bytes| String::from_utf8(bytes).unwrap());
-                    field.join(": ")
-                })
-                .collect::<Vec<_>>()
         };
         assert_eq!(
             sent(false),
             [
                 ":status: 404",
                 "content-type: text/html",
-                "set-cookie: a=1",
+                "set-cookie: a=1 (never indexed)",
                 "date: Thu, 10 Dec 2026 21:00:00 GMT",
                 "set-cookie: b=2",
             ]
@@ -642,7 +644,7 @@ mod tests {
             [
                 ":status: 404",
                 "content-type: text/html",
-                "set-cookie: a=1",
+                "set-cookie: a=1 (never indexed)",
                 "set-cookie: b=2",
             ]
         );

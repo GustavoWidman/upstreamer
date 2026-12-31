@@ -3,7 +3,7 @@ use super::frame::{self, Reader, Step, Take};
 use super::quic::{Code, Gone, Quic, RecvStream, SendStream};
 use super::request::{NoHead, Outgoing, Request};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
-use crate::msg::{RequestHead, Status};
+use crate::msg::{Fields, RequestHead, Status};
 use crate::plan::{ListenerKey, ListenerKind, ServerParams};
 use crate::proto::head::{Limits, Verdict};
 use bytes::Bytes;
@@ -308,7 +308,8 @@ async fn connection(data: &[u8], seen: &Rc<Seen>) {
             _ => {}
         }
     }
-    assert!(sent <= MAX_OUTPUT, "the server sent {sent} bytes");
+    let most = MAX_OUTPUT + data.len() as u64;
+    assert!(sent <= most, "the server sent {sent} bytes");
 }
 
 fn is_response(bytes: &[u8]) -> bool {
@@ -317,8 +318,8 @@ fn is_response(bytes: &[u8]) -> bool {
     let mut frames = 0;
     loop {
         let judge = |ty| match ty {
-            frame::HEADERS if frames == 0 => Ok(Take::Whole { max: usize::MAX }),
-            frame::DATA if frames > 0 => Ok(Take::Pieces),
+            frame::HEADERS if frames < 2 => Ok(Take::Whole { max: usize::MAX }),
+            frame::DATA if frames == 1 => Ok(Take::Pieces),
             _ => Err(()),
         };
         match reader.step(judge) {
@@ -345,7 +346,7 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
         Err(_) => {
             count(&seen.late);
             drop(recv);
-            return respond(&mut send, 408).await;
+            return respond(&mut send, 408, None).await;
         }
     };
     let length = match verdict {
@@ -357,7 +358,7 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
         Verdict::Respond(status) => {
             count(&seen.refused);
             drop(recv);
-            return respond(&mut send, status.code()).await;
+            return respond(&mut send, status.code(), None).await;
         }
         Verdict::Run { length } => length,
     };
@@ -372,23 +373,24 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
     );
     count(&seen.run);
     let body = async {
-        let mut received = 0;
+        let (mut received, mut trailers) = (0, None);
         if let Some(mut body) = recv.body(length).await.ok()? {
             while let Some(data) = body.next_chunk().await.ok()? {
                 received += data.len() as u64;
                 seen.body.set(seen.body.get() + data.len() as u64);
             }
+            trailers = body.take_trailers();
         }
-        Some(received)
+        Some((received, trailers))
     };
     let received = tokio::time::timeout(SERVER.keep_alive, body).await;
     match received {
-        Ok(Some(received)) => {
+        Ok(Some((received, trailers))) => {
             assert!(
                 length.is_none_or(|length| length == received),
                 "a body of {received} bytes for a content-length of {length:?}"
             );
-            respond(&mut send, 200).await;
+            respond(&mut send, 200, trailers).await;
         }
         Ok(None) if recv.is_malformed() => {
             recv.stop(Code::MessageError);
@@ -399,7 +401,7 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
     }
 }
 
-async fn respond(send: &mut Outgoing<Client>, status: u16) {
+async fn respond(send: &mut Outgoing<Client>, status: u16, trailers: Option<Box<Fields>>) {
     const BODY: &[u8] = b"body\n";
     let status = Status::new(status).expect("a status code");
     if (send
@@ -408,6 +410,9 @@ async fn respond(send: &mut Outgoing<Client>, status: u16) {
         .is_ok()
         && send.data(Bytes::from_static(BODY)).await.is_ok()
     {
+        if let Some(trailers) = trailers {
+            let _ = send.trailers(&trailers).await;
+        }
         let _ = send.finish();
     }
 }
@@ -679,18 +684,30 @@ mod tests {
         assert_eq!((seen.run.get(), seen.refused.get()), (1, 0));
     }
 
+    fn post(trailers: &[u8]) -> Vec<u8> {
+        [
+            head(POST, &[]),
+            frame(0x00, b"hello"),
+            frame(0x01, &[&[0, 0][..], trailers].concat()),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_trailer_that_no_table_may_hold_stays_one_in_a_response() {
+        for first in [0x50 | 7, 0x70 | 7] {
+            let line = [first, 2, b'{', b'}'];
+            let seen = serve(&client(&[record(0, &post(&line))]));
+            let sent = seen.wrote(Id::Request(0));
+            let trailers = frame(0x01, &[&[0, 0][..], &line].concat());
+            assert!(sent.ends_with(&trailers), "{sent:x?}");
+        }
+    }
+
     #[test]
     fn a_request_with_trailers_is_run_and_malformed_trailers_reset_it() {
-        let post = |trailers: &[u8]| {
-            [
-                head(POST, &[]),
-                frame(0x00, b"hello"),
-                frame(0x01, &[&[0, 0][..], trailers].concat()),
-            ]
-            .concat()
-        };
         let seen = serve(&client(&[
-            record(0, &post(&line("x-checksum", "abc"))),
+            record(0, &post(&line("content-length", "5"))),
             record(1, &post(&line("X-Checksum", "abc"))),
             record(2, &post(&line("connection", "close"))),
             record(3, &[post(&[]), frame(0x21, b"ignored")].concat()),

@@ -55,23 +55,27 @@ impl Section<'_> {
         integer(self.out, 6, INDEXED, index);
     }
 
-    pub fn field(&mut self, name: &[u8], value: &[u8]) {
+    pub fn field(&mut self, name: &[u8], value: &[u8], guarded: bool) {
         let entries = entries(name);
         if (entries.is_none() && !head::token(name)) || !head::clean(Wire::H3, value) {
             return;
         }
         self.size += (name.len() + value.len()) as u64 + FIELD_OVERHEAD;
+        let (by_reference, by_name) = match guarded {
+            true => (NEVER_INDEXED_REFERENCE, NEVER_INDEXED_NAME),
+            false => (NAME_REFERENCE, LITERAL_NAME),
+        };
         let Some(entries) = entries else {
-            string(self.out, 3, LITERAL_NAME, name);
+            string(self.out, 3, by_name, name);
             return string(self.out, 7, 0, value);
         };
         let exact = entries
             .iter()
             .find(|&&index| STATIC[usize::from(index)].1 == value);
         match exact {
-            Some(&index) => integer(self.out, 6, INDEXED, index.into()),
-            None => {
-                integer(self.out, 4, NAME_REFERENCE, entries[0].into());
+            Some(&index) if !guarded => integer(self.out, 6, INDEXED, index.into()),
+            _ => {
+                integer(self.out, 4, by_reference, entries[0].into());
                 string(self.out, 7, 0, value);
             }
         }
@@ -81,6 +85,8 @@ impl Section<'_> {
 const INDEXED: u8 = 0b1100_0000;
 const NAME_REFERENCE: u8 = 0b0101_0000;
 const LITERAL_NAME: u8 = 0b0010_0000;
+const NEVER_INDEXED_REFERENCE: u8 = 0b0111_0000;
+const NEVER_INDEXED_NAME: u8 = 0b0011_0000;
 const STATUS: usize = 24;
 
 fn integer(out: &mut Vec<u8>, prefix: u32, flags: u8, value: usize) {
@@ -458,7 +464,7 @@ mod tests {
         let mut out = Vec::new();
         let size = super::section(&mut out, Some(status), |section| {
             for (name, value) in fields {
-                section.field(name.as_bytes(), value.as_bytes());
+                section.field(name.as_bytes(), value.as_bytes(), false);
             }
         });
         (out, size)
@@ -578,6 +584,31 @@ mod tests {
             section(200, &[("etag", "\"{}\"")]).0[3..],
             [0x50 | 7, 4, b'"', b'{', b'}', b'"']
         );
+    }
+
+    #[test]
+    fn a_field_that_no_table_may_hold_is_a_literal_that_says_so() {
+        for (name, value, line) in [
+            (
+                "x-key",
+                "{}",
+                &[0x3c, 0xf2, 0xb7, 0x52, 0xfa, 2, b'{', b'}'][..],
+            ),
+            ("etag", "{}", &[0x70 | 7, 2, b'{', b'}'][..]),
+            ("content-length", "0", &[0x70 | 4, 1, b'0'][..]),
+        ] {
+            let mut out = Vec::new();
+            super::section(&mut out, None, |section| {
+                section.field(name.as_bytes(), value.as_bytes(), true);
+            });
+            assert_eq!(out[2..], *line, "{name}");
+            let mut told = Vec::new();
+            decode(&out, &mut Vec::new(), |name, value, guarded| {
+                told.push((name.to_vec(), value.to_vec(), guarded));
+            })
+            .unwrap();
+            assert_eq!(told, [(name.into(), value.into(), true)]);
+        }
     }
 
     #[test]
@@ -731,8 +762,8 @@ mod tests {
         for value in values {
             let mut section = Vec::new();
             super::section(&mut section, Some(Status::OK), |section| {
-                section.field(b"x-any", &value);
-                section.field(b"etag", &value);
+                section.field(b"x-any", &value, false);
+                section.field(b"etag", &value, false);
             });
             assert_eq!(
                 decoded(&section)[1..],
