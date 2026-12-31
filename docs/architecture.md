@@ -56,6 +56,7 @@ command line.
 | `src/config/toml.rs` | TOML to the JSON value of the same document, with positions for diagnostics |
 | `src/config/toml/convert.rs` | the conversion in both directions. `upstreamer convert` reaches it through `upstreamer::convert` |
 | `src/main.rs` | the command line: `run`, `check`, `reload`, `purge`, `example` and `convert`, and the summary `check` prints |
+| `src/config/forward.rs`, `src/plan/compile/forward.rs` | the schema of `forwards`, and its lowering to `TcpPlan`s, listeners, origins and pools |
 | `src/config/trust.rs`, `src/config/acme.rs` | the schema of `trustedProxies` and of in-process ACME |
 | `src/plan/mod.rs` | the compiled plan's types and `Diagnostic` |
 | `src/plan/load.rs` | reading a config into a plan for `run` and `check`, locating diagnostics, `check`'s costs |
@@ -86,6 +87,10 @@ command line.
 | `src/proxy/pool.rs` | per-core idle upstream connections, requests in flight and failures per origin, per-pool state, by `Upstreams` epoch |
 | `src/proxy/http2.rs` | forwarding to an HTTP/2 origin: a request's try on a stream, what is left of its body beside the response |
 | `src/proxy/http2/links.rs` | a core's HTTP/2 connections to one origin, and the one dial at a time that adds to them |
+| `src/forward/tcp.rs` | a forward's connection: picking and dialling the origin, what it counts for, a health check |
+| `src/forward/flow.rs` | the bytes of a connection on their way, both directions in one task |
+| `src/forward/moving.rs` | a forward's connections that move during a handover, given and taken |
+| `src/forward/proxy_protocol.rs` | the PROXY protocol header an origin can be sent |
 | `src/upstream/mod.rs` | `Upstreams` (the origins and pool members of an epoch) and the control thread's `Registry` |
 | `src/upstream/balance.rs`, `health.rs`, `tables.rs`, `maglev.rs` | picking an origin, health cells and probes, per-policy member tables |
 | `src/key.rs` | request keys for hash balancing and limits |
@@ -119,6 +124,7 @@ command line.
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the keys and secrets that follow from the traffic secrets rustls derived |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/queue.rs` | connections on a queue of Epitaph's kernel, in builds for Epitaph only |
+| `src/net/splice.rs` | moving bytes between two sockets inside the kernel through a pipe, and a core's spare pipes (Linux) |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/quic.rs` | a QUIC listener on one core: the driver of its socket, its timers and its sends, over `quinn-proto` |
 | `src/net/quic/conn.rs`, `steer.rs` | QUIC connections and streams as tasks hold them; passing a datagram to the core that has its connection |
@@ -129,7 +135,8 @@ command line.
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
 | `src/runtime/handover/channel.rs` | the channel a tunnel is sent on, a Unix stream socket between a core of each process: one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
 | `src/runtime/handover/moving.rs` | tunnels that move during a handover, on the core that sends one and on the core that takes it |
-| `src/runtime/handover/tunnel.rs` | the bounded, versioned encoding of a tunnel without its sockets, as one message |
+| `src/runtime/handover/tunnel.rs`, `stream.rs` | the bounded, versioned encodings of a tunnel and of a forward's connection without their sockets, each as one message |
+| `src/runtime/handover/wire.rs` | the parts both messages are made of |
 | `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` and `upstreamer purge` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
 | `src/log.rs` | logging to stderr with journald priority prefixes |
@@ -174,7 +181,7 @@ Change one of these only together with every module that uses it.
   cleared before every step.
 - Config header operations cannot name framing headers (`msg::Known::framing`). The codec
   writes those.
-- Listeners and certificate names are derived from the sites.
+- Listeners are derived from the sites and the forwards, and certificate names from the sites.
 - `route::Outcome` borrows only the plan, and everything per request lives in the exchange.
 
 ## Rules the compiler does not check
@@ -222,7 +229,8 @@ Handover and restart:
 - `control::promote` stops every core from accepting, then tells the service manager, then the
   successor. In another order this process gets connections that came after the reload was
   reported.
-- `Core::pause` aborts the accept tasks, so `accept_loop` holds no connection at an `.await`.
+- `Core::pause` aborts the accept tasks, so `accept_loop` and `forward_loop` hold no connection at
+  an `.await`.
 - `control::SAVE` stays below the five seconds that `TimeoutStopSec` in `nix/module.nix` adds to
   the drain. Past them systemd kills the process before it has written the cache's index.
 
@@ -298,6 +306,39 @@ reads slowly holds up its own stream and no other.
 The kernel finds connections whose origin is gone without a word (TCP keepalive and
 TCP_USER_TIMEOUT). No PING is sent, since gRPC servers close connections that send many. A
 connection that stays silent through a request's `timeouts.responseHeader` gets no more requests.
+
+## Forwards
+
+A forward's listener has a kind of its own (`ListenerKind::Tcp`) and its own accept loop, so HTTP
+connections do no work for it. An accepted connection is one task from then on. It dials an origin,
+through the same balancing, health cells and pool of local ports as a request
+(`balance::pick`, `proxy::reach`), and then carries bytes both ways (`flow::Link::run`).
+
+- **Taking turns.** Requests end within moments, connections of a forward stay for hours. A core
+  sees few of them, so turns and open connections are counted over all cores: `Members::picks`
+  and `Health::open` are atomics that only a connection's start and end touch. A connection that
+  an origin refused goes to an ejected one before it goes to the same one again, where a request
+  does the opposite.
+- **Copying or splicing.** A direction starts by reading into a buffer of the core's pool and
+  writing it out at once. A read that fills the buffer (64 KiB) says that more is waiting, and the
+  direction goes on through a pipe with `splice`, which costs about half the CPU per byte. Below
+  that size the two system calls more and the pipe cost as much as the copy saves. A pipe that
+  comes back with less than 8 KiB ends it. When `splice` moves nothing, a read tells the end of
+  the stream from an urgent byte, where `splice` stops for good.
+- **What it holds.** A direction takes bytes only when it holds none, and holds a buffer or a pipe
+  only while the socket it writes to is full. An idle connection has neither. The kernel limits
+  what a user has in pipes, so a core that gets no pipe copies for the next ten seconds.
+- **The end of a direction** is passed on by shutting down the other socket's write side, once what
+  was held is written. A failure ends both. A reset loses what is still in a socket's buffer, and
+  a plain close would make a transfer that broke off look whole. So each end is reset once it has
+  received what was sent to it, or has taken nothing for 10 seconds.
+- **A failure met by a write** is not seen by the next read, which says that the stream has ended.
+  The direction that writes notes it for the other (`Stage::Lost`). `EPIPE` is the exception: the
+  peer had finished sending before it closed, so the end that the read sees is one.
+- **A turn** is at most 1 MiB in each direction. Then the core's other connections run.
+
+The sockets are ordinary ones on Epitaph too. Its queue hands out buffers, and a forward wants the
+bytes to stay in the kernel.
 
 ## Response cache
 
@@ -705,6 +746,15 @@ once and zeroed when dropped (`zeroize`), and in the kernel's buffer of the sock
 these two processes hold. Nothing writes it to a file or a log, and the reasons a successor logs
 for refusing a tunnel contain no byte of it. A key log (`SSLKEYLOGFILE`) is never consulted.
 
+A forward's connection moves on the same channels, in turn with the tunnels
+(`src/forward/moving.rs`). Its message starts with another version byte (`stream::VERSION`), so a
+successor that knows only tunnels refuses it and the connection stays. It carries the listener's
+address, the origin's label, and for each direction what it holds and whether its sender has
+finished. What is in a pipe is read back into the buffer first. One direction may have ended, and
+the other goes on in the successor. The successor serves the connection under the forward its own
+plan has at that address, and refuses it when there is none. A connection whose origin is no
+longer in the config moves all the same and counts for no origin.
+
 The systemd unit is `Type=notify-reload` with `ExecReload=upstreamer reload` and the default
 `NotifyAccess=main`:
 
@@ -830,6 +880,8 @@ build time, and a host names them with an `include` step, so Nix never reads the
 
 The module's options for features beyond virtual hosts are these:
 
+- `forwards`: ports of their own, which reach `check --expect-tcp`. The firewall opens them only with
+  a forward's `openFirewall`.
 - `metrics.*`: a `_metrics` site on its own listener. The module passes the listener's port to
   `check --expect-tcp` and keeps it out of the firewall unless `metrics.openFirewall`.
 - `kubernetes.*`: the package with the feature, and the kubeconfig as a systemd credential.
