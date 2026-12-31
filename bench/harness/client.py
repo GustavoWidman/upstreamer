@@ -575,8 +575,8 @@ def main(a, prepare_upstreamer) -> None:
             runner = Runner(session, net)
             targets = session.dir / f"origin-targets-{slug}.log" if a.log_targets else None
             try:
-                net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-                runner.origin = Origin(profile, session.dir, net, log_targets=targets)
+                net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+                runner.origin = Origin(profile, session.dir, session.assets, net, log_targets=targets)
                 for server in servers:
                     run_dir = session.dir / "runs" / f"client-{slug}-{server.name}"
                     run_dir.mkdir(parents=True)

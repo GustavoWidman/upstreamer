@@ -153,9 +153,9 @@ def main() -> None:
     print(f"session {session.dir}", flush=True)
     runner = Runner(session)
     pin_harness(profile)
-    wait_port_free(t.ORIGIN_PORT)
-    wait_port_free(t.ORIGIN_PORT2)
-    runner.origin = Origin(profile, session.dir)
+    for port in t.ORIGIN_PORTS:
+        wait_port_free(port)
+    runner.origin = Origin(profile, session.dir, session.assets)
     server = registry()[upstreamer.NAME]
     perf = tool("perf").exe("perf")
     results = session.dir / "gate.jsonl"

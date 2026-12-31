@@ -78,6 +78,8 @@ def _argv(ctx: Context) -> list[str]:
     return argv
 
 
+ORIGIN_TLS = " ssl verify required ca-file {{origin_ca}} sni str({{origin_name}}) verifyhost {{origin_name}} alpn http/1.1"
+
 SERVER = Server(
     name="haproxy",
     tool="haproxy",
@@ -95,9 +97,10 @@ SERVER = Server(
     feature_values=features,
     origin_values=lambda ctx: {
         "origin_reuse": "\n    http-reuse always" if ctx.h2_origin else "",
-        "origin_protocol": " proto h2" if ctx.h2_origin else "",
+        "origin_protocol": " proto h2" if ctx.h2_origin else ORIGIN_TLS if ctx.tls_origin else "",
         "log_target": "\n    log stdout format raw local0 info" if F.ACCESS_LOG in ctx.features else "",
     },
+    origin_tls_tuning=("ssl verify required on the server line, with ca-file, sni and verifyhost, and alpn http/1.1",),
     origin_h2_tuning=(
         "proto h2 on the server line",
         "http-reuse always: with safe, the default, a connection that carries HTTP/2 serves one client session at a time",

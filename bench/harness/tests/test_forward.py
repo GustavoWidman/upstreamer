@@ -42,7 +42,7 @@ def flags(name: str, result: loadgen.LoadResult, proxy_idle: float = 0.0, proxy:
     )
     usage = {"proxy": {"idle_frac": proxy_idle, "foreign_frac": 0.0, "steal_frac": 0.0}, "origin": {"idle_frac": 0.9}, "loadgen": {"idle_frac": 0.5}}
     out = {"origin": {"requests": at_origin or result.requests, "requests_by_address": [result.requests, 0],
-                      "body_bytes_in": result.requests * sc.request_bytes, "http2_requests": 0, "busiest_thread": 0.1},
+                      "body_bytes_in": result.requests * sc.request_bytes, "http2_requests": 0, "tls_requests": 0, "busiest_thread": 0.1},
            "system": {"foreign_cores": 0.0}}
     return runner.Runner._flags(None, spec, result, usage, out, 0)
 
@@ -124,8 +124,8 @@ class Servers(Tools):
 
     def test_they_are_a_group_of_their_own(self):
         self.assertEqual(pick_scenarios("forward"), list(FORWARD_SCENARIOS))
-        self.assertFalse(set(pick_scenarios("core,features,cache,origin-h2")) & set(FORWARD_SCENARIOS))
-        self.assertEqual(set(pick_scenarios("core,features,cache,origin-h2,forward")), set(SCENARIOS.values()))
+        self.assertFalse(set(pick_scenarios("core,features,cache,origin-h2,origin-tls")) & set(FORWARD_SCENARIOS))
+        self.assertEqual(set(pick_scenarios("core,features,cache,origin-h2,origin-tls,forward")), set(SCENARIOS.values()))
 
     def test_every_config_forwards_to_the_origin(self):
         for sc in FORWARD_SCENARIOS:

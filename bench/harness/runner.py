@@ -20,7 +20,7 @@ from pathlib import Path
 from . import loadgen, upstreamer
 from . import topology as t
 from .host import describe as describe_host
-from .network import LOOPBACK, Network, PathProfile, open_network
+from .network import ADDRESSES, BACK, LOCAL, LOOPBACK, Network, PathProfile, open_network
 from .procs import (
     CpuSnapshot,
     MemorySampler,
@@ -45,7 +45,7 @@ from .scenarios import (
     Scenario,
 )
 from .schedule import IDLE_RUN_S, micro_s
-from .servers import Context, Server
+from .servers import ORIGIN_CA, ORIGIN_NAME, Context, Server
 from .tools import tool, tools
 
 SCHEMA = 1
@@ -97,12 +97,27 @@ def git_state(path: Path) -> dict:
     return {"rev": git("rev-parse", "HEAD") or None, "dirty": bool(git("status", "--porcelain"))}
 
 
+def _certify(cert: Path, key: Path, subject: str, *more: str) -> None:
+    """Makes a P-256 key and its certificate, signed by itself unless `more` names a CA."""
+    subprocess.run(
+        [
+            tool("openssl").exe("openssl"),
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "3650",
+            "-subj", subject, *more, "-keyout", str(key), "-out", str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
 @dataclass
 class Assets:
     cert: Path
     key: Path
     cert_and_key: Path
     www: Path
+    origin_cert: Path
+    origin_key: Path
 
     @classmethod
     def ensure(cls, root: Path) -> "Assets":
@@ -112,28 +127,25 @@ class Assets:
         www.mkdir(parents=True, exist_ok=True)
         cert, key, both = tls / "cert.pem", tls / "key.pem", tls / "cert-and-key.pem"
         if not cert.exists():
-            subprocess.run(
-                [
-                    tool("openssl").exe("openssl"),
-                    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                    "-nodes", "-days", "3650", "-subj", "/CN=bench.test",
-                    "-addext", "subjectAltName=DNS:bench.test,DNS:localhost,IP:127.0.0.1",
-                    "-keyout", str(key), "-out", str(cert),
-                ],
-                check=True,
-                capture_output=True,
-            )
+            _certify(cert, key, "/CN=bench.test", "-addext", "subjectAltName=DNS:bench.test,DNS:localhost,IP:127.0.0.1")
             both.write_text(cert.read_text() + key.read_text())
+        origin_cert, origin_key, ca = tls / "origin-cert.pem", tls / "origin-key.pem", tls / ORIGIN_CA
+        if not origin_cert.exists():
+            # As names too: httpd and h2o look for an address among the names only.
+            addresses = ",".join(f"IP:{host},DNS:{host}" for host in (LOCAL, ADDRESSES["origin", BACK]))
+            _certify(ca, tls / "origin-ca-key.pem", "/CN=bench origin CA")
+            _certify(origin_cert, origin_key, f"/CN={ORIGIN_NAME}", "-CA", str(ca), "-CAkey", str(tls / "origin-ca-key.pem"),
+                     "-addext", "basicConstraints=critical,CA:FALSE", "-addext", f"subjectAltName=DNS:{ORIGIN_NAME},{addresses}")
         for name, size in ((STATIC_FILE, SMALL), (LARGE_FILE, LARGE)):
             page = www / name
             if not page.exists():
                 head = b"<!doctype html><title>bench</title><p>"
                 page.write_bytes(head + b"x" * (size - len(head)))
-        return cls(cert, key, both, www)
+        return cls(cert, key, both, www, origin_cert, origin_key)
 
 
 class Origin:
-    def __init__(self, profile: t.Profile, log_dir: Path, net: Network | None = None, log_targets: Path | None = None):
+    def __init__(self, profile: t.Profile, log_dir: Path, assets: Assets, net: Network | None = None, log_targets: Path | None = None):
         self.profile = profile
         self.net = net or Network()
         host = self.net.origin_host
@@ -143,6 +155,7 @@ class Origin:
             self.net.argv("origin", [
                 tool("origin").exe("bench-origin"), "--listen", f"{host}:{t.ORIGIN_PORT}",
                 "--listen", f"{host}:{t.ORIGIN_PORT2}", "--udp", f"{host}:{t.ORIGIN_PORT}",
+                "--listen-tls", f"{host}:{t.ORIGIN_TLS_PORT}", "--cert", str(assets.origin_cert), "--key", str(assets.origin_key),
                 "--threads", str(len(profile.origin)), *extra,
             ]),
             profile.origin,
@@ -294,10 +307,10 @@ def cache_missed(origin_requests: int, requests: int) -> bool:
     return origin_requests > CACHE_ORIGIN_SHARE_MAX * requests
 
 
-def wrong_origin_protocol(scenario: Scenario, requests: int, http2: int, slack: float = 0) -> bool:
-    """Whether the origin's `requests`, `http2` of them over HTTP/2, came over another protocol
-    than the scenario's."""
-    return abs(http2 - (requests if scenario.h2_origin else 0)) > slack
+def wrong_origin_protocol(scenario: Scenario, seen: dict, slack: float = 0) -> bool:
+    """Whether the requests the origin has `seen` came over another protocol than the scenario's."""
+    want = {"http2_requests": scenario.h2_origin, "tls_requests": scenario.origin_tls}
+    return any(abs(seen[k] - (seen["requests"] if all_of_them else 0)) > slack for k, all_of_them in want.items())
 
 
 def judge_answers(answers: list[dict], page: bytes, encoding: str, stored: bool = True) -> dict:
@@ -695,6 +708,7 @@ class Runner:
                 "body_bytes_in": o_after["body_bytes_in"] - o_before["body_bytes_in"],
                 "body_bytes_out": o_after["body_bytes_out"] - o_before["body_bytes_out"],
                 "http2_requests": o_after["http2_requests"] - o_before["http2_requests"],
+                "tls_requests": o_after["tls_requests"] - o_before["tls_requests"],
                 "connections": o_after["connections"] - o_before["connections"],
                 "connections_peak": o_after["connections_peak"],
                 "busiest_thread": max(
@@ -745,7 +759,7 @@ class Runner:
                 flags.append("work_mismatch")
             if sc.request_bytes and out["origin"]["body_bytes_in"] < result.requests * sc.request_bytes * 0.99:
                 flags.append("work_mismatch")
-            if wrong_origin_protocol(sc, origin_requests, out["origin"]["http2_requests"], slack):
+            if wrong_origin_protocol(sc, out["origin"], slack):
                 flags.append("work_mismatch")
         elif origin_requests > 10:
             flags.append("work_mismatch")
@@ -951,8 +965,8 @@ def matrix(
             if runner.origin:
                 runner.origin.stop()
             pin_harness(profile)
-            net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-            runner.origin = Origin(profile, session.dir, net)
+            net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+            runner.origin = Origin(profile, session.dir, session.assets, net)
             queue = by_profile[profile.name]
             for attempt in range(retries + 1):
                 again = []

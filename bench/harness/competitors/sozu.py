@@ -24,6 +24,7 @@ SERVER = Server(
     not_applicable={
         C.H3: "sozu has no QUIC listener",
         C.STATIC: NO_FILES,
+        C.TLS_ORIGIN: "sozu speaks no TLS to its backends",
     },
     feature_na={Feature.CACHE: "sozu has no response cache", Feature.GZIP: "sozu does not compress responses"},
     template="sozu.toml",

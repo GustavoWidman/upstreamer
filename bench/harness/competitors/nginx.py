@@ -61,6 +61,13 @@ def features(ctx: Context) -> dict[str, str]:
     }
 
 
+ORIGIN_TLS = """
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate {{origin_ca}};
+    proxy_ssl_server_name on;
+    proxy_ssl_name {{origin_name}};
+"""
+
 SERVER = Server(
     name="nginx",
     tool="nginx",
@@ -84,7 +91,14 @@ SERVER = Server(
     access_log_tuning=("the combined format, with buffer=32k and flush=1s (default: a write for each request)",),
     feature_template="nginx-features.conf",
     feature_values=features,
-    origin_values=lambda ctx: {"origin_http_version": "2" if ctx.h2_origin else "1.1"},
+    origin_values=lambda ctx: {
+        "origin_http_version": "2" if ctx.h2_origin else "1.1",
+        "origin_tls": ORIGIN_TLS if ctx.tls_origin else "",
+    },
+    origin_tls_tuning=(
+        "proxy_pass https:// with proxy_ssl_verify on (default off), proxy_ssl_trusted_certificate, and proxy_ssl_name with "
+        "proxy_ssl_server_name on; proxy_ssl_session_reuse on (default)",
+    ),
     origin_h2_tuning=("proxy_http_version 2; the upstream block and its keepalive 256 as for HTTP/1.1",),
     forward_templates={Forward.TCP: "nginx-tcp.conf", Forward.UDP: "nginx-udp.conf"},
     forward_values=lambda ctx: {"responses": "\n        proxy_responses 1;" if ctx.scenario.arrivals else ""},

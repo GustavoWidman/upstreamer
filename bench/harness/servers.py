@@ -27,6 +27,9 @@ ACCESS_LOG = "access.log"
 PLAIN = frozenset({Feature.ACCESS_LOG})
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "servers"
+# The CA of the origin's certificate, next to the proxy's own, and a name the certificate is for.
+ORIGIN_CA = "origin-ca.pem"
+ORIGIN_NAME = "origin.bench.test"
 
 
 @dataclass(frozen=True)
@@ -78,16 +81,29 @@ class Context:
         return self.scenario is not None and self.scenario.h2_origin
 
     @property
+    def tls_origin(self) -> bool:
+        return self.scenario is not None and self.scenario.origin_tls
+
+    @property
+    def origin_ca(self) -> Path:
+        """The certificate of the CA that signed the origin's."""
+        return self.cert.with_name(ORIGIN_CA)
+
+    @property
     def forward(self) -> Forward | None:
         return self.scenario.forward if self.scenario else None
 
     def values(self) -> dict[str, str]:
+        origin_port = t.ORIGIN_TLS_PORT if self.tls_origin else t.ORIGIN_PORT
         return {
             "host": self.host,
             "client_host": self.client_host,
             "origin_host": self.origin_host,
-            "origin_port": str(t.ORIGIN_PORT),
-            "origin": f"{self.origin_host}:{t.ORIGIN_PORT}",
+            "origin_port": str(origin_port),
+            "origin": f"{self.origin_host}:{origin_port}",
+            "origin_scheme": "https" if self.tls_origin else "http",
+            "origin_ca": str(self.origin_ca),
+            "origin_name": ORIGIN_NAME,
             "origin_port2": str(t.ORIGIN_PORT2),
             "origin2": f"{self.origin_host}:{t.ORIGIN_PORT2}",
             "h1_port": str(t.H1_PORT),
@@ -146,6 +162,7 @@ class Server:
     access_log_tuning: tuple[str, ...] = ()
     origin_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     origin_h2_tuning: tuple[str, ...] = ()
+    origin_tls_tuning: tuple[str, ...] = ()
     forward_templates: dict[Forward, str] = field(default_factory=dict)
     forward_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     forward_tuning: tuple[str, ...] = ()
@@ -212,7 +229,8 @@ class Server:
     def config_values(self, ctx: Context) -> dict[str, str]:
         if ctx.forward:
             return ctx.values() | self.forward_values(ctx)
-        values = ctx.values() | self.origin_values(ctx)
+        values = ctx.values()
+        values |= {name: render(value, values) for name, value in self.origin_values(ctx).items()}
         logged = Feature.ACCESS_LOG in ctx.features
         values["access_log"] = render(self.access_log, values) if logged else self.no_access_log
         if ctx.features - PLAIN:
@@ -224,6 +242,11 @@ class Server:
         if template:
             text = (TEMPLATES / template).read_text()
             ctx.config.write_text(render(text, self.config_values(ctx)))
+
+
+def trust_by_environment(ctx: Context) -> dict[str, str]:
+    """The CA of the origin's certificate for a proxy that trusts what the system does."""
+    return {"SSL_CERT_FILE": str(ctx.origin_ca)} if ctx.tls_origin else {}
 
 
 def exe(name: str, binary: str | None = None) -> str:
@@ -242,8 +265,8 @@ DIRECT = Server(
     name="direct",
     tool="origin",
     capabilities=frozenset({C.H1}) | FORWARDS,
-    not_applicable={c: "the origin speaks no TLS and no HTTP/3" for c in ALL - FORWARDS - {C.H1, C.H2_ORIGIN}}
-    | {C.H2_ORIGIN: "no proxy stands between the client and the origin"},
+    not_applicable={c: "the load has the origin's address without TLS" for c in ALL - FORWARDS - {C.H1, C.H2_ORIGIN, C.TLS_ORIGIN}}
+    | dict.fromkeys((C.H2_ORIGIN, C.TLS_ORIGIN), "no proxy stands between the client and the origin"),
     template=None,
     feature_na={Feature.CACHE: "the origin has no cache in front of it"},
     scenario_na={"udp-clients": "it measures the proxy's CPU time, and there is none"}

@@ -22,7 +22,7 @@ entryPoints:
 
 serversTransport:
   maxIdleConnsPerHost: 256
-
+{{origin_tls}}
 providers:
   file:
     filename: "{{run_dir}}/traefik-dynamic.yml"

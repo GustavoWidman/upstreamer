@@ -33,7 +33,7 @@ from .loadgen import plan as loadgen_plan
 from .procs import raise_nofile, run_pinned
 from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe, wrong_origin_protocol
 from .scenarios import Feature, client_key
-from .scenarios import CACHE_OBJECTS, CACHE_SCENARIOS, FEATURE_SCENARIOS, FORWARD_SCENARIOS, ORIGIN_H2_SCENARIOS, SCENARIOS, lookup
+from .scenarios import CACHE_OBJECTS, CACHE_SCENARIOS, FEATURE_SCENARIOS, FORWARD_SCENARIOS, ORIGIN_H2_SCENARIOS, ORIGIN_TLS_SCENARIOS, SCENARIOS, lookup
 from .servers import CACHE_ONLY, NO_FEATURES, registry
 from .tools import tool
 
@@ -55,12 +55,13 @@ def pick_servers(names: str) -> list:
 
 
 def pick_scenarios(names: str) -> list:
-    """A comma list of scenarios and of the groups `all`, `features`, `cache`, `origin-h2`, `forward`
-    and `core`, the scenarios in none of the others; one that is named twice runs once."""
+    """A comma list of scenarios and of the groups `all`, `features`, `cache`, `origin-h2`,
+    `origin-tls`, `forward` and `core`, the scenarios in none of the others; one that is named twice runs once."""
     groups = {
         "features": list(FEATURE_SCENARIOS),
         "cache": list(CACHE_SCENARIOS),
         "origin-h2": list(ORIGIN_H2_SCENARIOS),
+        "origin-tls": list(ORIGIN_TLS_SCENARIOS),
         "forward": list(FORWARD_SCENARIOS),
     }
     grouped = {s.name for group in groups.values() for s in group}
@@ -203,15 +204,15 @@ def cmd_serve(a: argparse.Namespace) -> None:
     net = open_network(path, session.dir / f"network-{path.name}.log", profile.loadgen)
     runner = Runner(session, net)
     pin_harness(profile)
-    net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-    runner.origin = Origin(profile, session.dir, net)
+    net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+    runner.origin = Origin(profile, session.dir, session.assets, net)
     configs: dict[tuple, list] = {}
     for sc in pick_scenarios(a.scenarios):
         reason = server.not_applicable_reason(sc)
         if reason:
             print(f"n/a   {sc.name}: {reason}")
         else:
-            configs.setdefault((sc.features, sc.origin_protocol, sc.forward, bool(sc.arrivals)), []).append(sc)
+            configs.setdefault((sc.features, sc.origin_protocol, sc.origin_tls, sc.forward, bool(sc.arrivals)), []).append(sc)
     scope = None
     failed = False
     try:
@@ -265,9 +266,9 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) 
     keys when the scenario sends keys), and a metrics scenario's endpoint answers a scrape."""
     if sc.reaches_origin:
         after = runner.origin.stats()
-        requests, http2 = (after[k] - before_probe[k] for k in ("requests", "http2_requests"))
-        if wrong_origin_protocol(sc, requests, http2):
-            return f"origin: {http2} of {requests} requests came over HTTP/2"
+        seen = {k: after[k] - before_probe[k] for k in ("requests", "http2_requests", "tls_requests")}
+        if wrong_origin_protocol(sc, seen):
+            return "origin: {http2_requests} of {requests} requests came over HTTP/2, {tls_requests} over TLS".format(**seen)
     if sc.balanced:
         before = runner.origin.stats()["requests_by_listener"]
         flags = loadgen_flags(sc)
@@ -292,7 +293,7 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) 
     if sc.logged:
         spec = RunSpec(server, sc, runner.origin.profile, "closed", None, 0, 0, 0)
         try:
-            runner.check_log(spec, run_dir, requests)
+            runner.check_log(spec, run_dir, seen["requests"])
         except (OSError, RuntimeError) as e:
             return f"access log: {e}"
     if Feature.METRICS in sc.features:
@@ -315,8 +316,8 @@ def cmd_profile(a: argparse.Namespace) -> None:
     net = open_network(path, session.dir / f"network-{path.name}.log", profile.loadgen)
     runner = Runner(session, net)
     pin_harness(profile)
-    net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-    runner.origin = Origin(profile, session.dir, net)
+    net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+    runner.origin = Origin(profile, session.dir, session.assets, net)
     out = a.out / "profiles" / f"{session.id}-{profile.name}-{sc.name}-{server.name}"
     out.mkdir(parents=True)
     scope = None
@@ -374,6 +375,8 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- access log: {line}")
         for line in server.origin_h2_tuning:
             print(f"- HTTP/2 to the origin: {line}")
+        for line in server.origin_tls_tuning:
+            print(f"- HTTPS to the origin: {line}")
         for line in server.forward_tuning:
             print(f"- forwards: {line}")
         for part, why in sorted(server.experimental.items()):

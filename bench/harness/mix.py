@@ -174,8 +174,8 @@ def started(st: Settings, c: Climb, run_dir: Path, wait_s: float):
     scope = sink_scope = None
     try:
         runner.quiet = settle(net, profile, st.progress, wait_s)
-        net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-        runner.origin = Origin(profile, run_dir, net)
+        net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+        runner.origin = Origin(profile, run_dir, session.assets, net)
         if server.launches:
             scope = runner.start_server(RunSpec(server, lookup("h2-tls"), profile, "open", None, c.rep, 0, 0), run_dir)
         else:
@@ -224,7 +224,7 @@ def run_climb(st: Settings, c: Climb, attempt: int, sink, wait_s: float) -> list
         nonlocal limit
         rec = client.run_one(ctx, c.protocol, rate, c.rep)
         rec.update(base, rung=i, narrowing=narrowing, quiet=ctx["quiet"],
-                   ports_held=ctx["net"].ports_held("proxy", (t.ORIGIN_PORT, t.ORIGIN_PORT2)))
+                   ports_held=ctx["net"].ports_held("proxy", t.ORIGIN_PORTS))
         if client.delayed(ctx["net"].profile) and not limit:
             limit = ctx["slo_p99_ms"] = rec.get("slo_p99_ms")
         write(rec)

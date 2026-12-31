@@ -23,7 +23,7 @@ from .scenarios import (
     Feature,
     Forward,
 )
-from .servers import ALL, UDP_IDLE_S, UDP_IDLE_SHORT_S, Context, Server
+from .servers import ALL, UDP_IDLE_S, UDP_IDLE_SHORT_S, Context, Server, trust_by_environment
 
 NAME = "upstreamer"
 ON_DISK = "upstreamer-disk"
@@ -98,7 +98,7 @@ def config(ctx: Context, on_disk: bool = False) -> dict:
     if ctx.forward:
         return {"version": 1, "workers": ctx.workers, "forwards": [_forward(ctx)]}
     features = ctx.features
-    origin = f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"
+    origin = "{origin_scheme}://{origin}".format(**ctx.values())
     proxy = _feature_routes(ctx) if features else [{"proxy": {"to": origin, "http2": True} if ctx.h2_origin else origin}]
     out = {
         "version": 1,
@@ -198,6 +198,7 @@ def server() -> Server:
         stores_compressed=STORES_COMPRESSED,
         template=None,
         argv=_argv,
+        env=trust_by_environment,
         competitor=False,
         version_override="source build",
         tuning=(
@@ -225,6 +226,7 @@ def server() -> Server:
         ),
         access_log_tuning=("accessLog on the site, in the one format it has: a JSON object for each request",),
         origin_h2_tuning=("http2 = true on the proxy step",),
+        origin_tls_tuning=("an https:// proxy target; upstreamer trusts what the system does, so the CA comes by SSL_CERT_FILE",),
         forward_tuning=(
             "one forward and no sites; TCP at its defaults",
             f"UDP: protocol udp, maxSessions {MAX_SESSIONS} (default 10000), timeouts.idle 60s (the default), 1s in udp-clients",

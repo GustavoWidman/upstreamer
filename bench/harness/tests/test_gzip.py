@@ -110,7 +110,7 @@ class Window(unittest.TestCase):
     def flags(self, result: loadgen.LoadResult, origin_requests: int = 0) -> list[str]:
         spec = SimpleNamespace(scenario=GZIP, mode="closed", rate=None, duration_s=2,
                                server=SimpleNamespace(launches=True), profile=SimpleNamespace(foreign_cores_max=1.5))
-        out = {"origin": {"requests": origin_requests, "requests_by_address": [origin_requests, 0], "http2_requests": 0, "busiest_thread": 0.0}, "system": {"foreign_cores": 0.0}}
+        out = {"origin": {"requests": origin_requests, "requests_by_address": [origin_requests, 0], "http2_requests": 0, "tls_requests": 0, "busiest_thread": 0.0}, "system": {"foreign_cores": 0.0}}
         return runner.Runner._flags(None, spec, result, IDLE, out, 0)
 
     def test_every_response_is_held_to_the_checked_size(self):

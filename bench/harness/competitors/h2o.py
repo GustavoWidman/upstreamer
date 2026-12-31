@@ -20,8 +20,10 @@ SERVER = Server(
     origin_values=lambda ctx: {
         "gzip": f"compress:\n  gzip: {ctx.gzip_level}\n" if ctx.gzip_level else "",
         "tunnel": "\nproxy.tunnel: ON" if Feature.WEBSOCKET in ctx.features else "",
-        "origin_protocol": "\nproxy.http2.ratio: 100\nproxy.http2.force-cleartext: ON" if ctx.h2_origin else ""
+        "origin_protocol": "\nproxy.http2.ratio: 100\nproxy.http2.force-cleartext: ON" if ctx.h2_origin
+        else '\nproxy.ssl.cafile: "{{origin_ca}}"' if ctx.tls_origin else "",
     },
+    origin_tls_tuning=("an https:// proxy.reverse.url with proxy.ssl.cafile; proxy.ssl.verify-peer ON (default)",),
     origin_h2_tuning=(
         "proxy.http2.ratio 100 with proxy.http2.force-cleartext ON, the only values that give a cleartext origin HTTP/2; "
         "proxy.http2.max-concurrent-streams 100 (default)",

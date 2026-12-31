@@ -222,8 +222,8 @@ def run_path(session: Session, path_name: str, profile: t.Profile, server) -> li
     run_dir = session.dir / "runs" / f"netcheck-{path.name.replace(':', '_')}"
     run_dir.mkdir(parents=True)
     try:
-        net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
-        runner.origin = Origin(profile, session.dir, net)
+        net.ports_free("origin", net.origin_host, t.ORIGIN_PORTS)
+        runner.origin = Origin(profile, session.dir, session.assets, net)
         spec = RunSpec(server, lookup("large-response"), profile, "closed", None, 0, 0, 0)
         scope = runner.start_server(spec, run_dir)
         runner.wait_ready(spec, scope, run_dir)

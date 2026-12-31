@@ -11,10 +11,11 @@ deflate.params = ( "gzip.level" => %d )
 SERVER = Server(
     name="lighttpd",
     tool="lighttpd",
-    capabilities=ALL - {C.H3, C.H2_ORIGIN, C.UDP_FORWARD},
+    capabilities=ALL - {C.H3, C.H2_ORIGIN, C.TLS_ORIGIN, C.UDP_FORWARD},
     not_applicable={
         C.H3: "lighttpd has no HTTP/3 or QUIC support",
         C.H2_ORIGIN: "mod_proxy speaks HTTP/1.1 to its backends",
+        C.TLS_ORIGIN: "mod_proxy speaks no TLS to its backends",
         C.UDP_FORWARD: "mod_sockproxy forwards TCP only",
     },
     feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},

@@ -28,7 +28,7 @@ def flags(scenario: str, http2_requests: int, busiest_thread: float = 0.1) -> li
                                 loadgen.Latency(), loadgen.Errors())
     usage = {"proxy": {"idle_frac": 0.0, "foreign_frac": 0.0, "steal_frac": 0.0}, "origin": {"idle_frac": 0.9}, "loadgen": {"idle_frac": 0.5}}
     out = {"origin": {"requests": REQUESTS, "requests_by_address": [REQUESTS, 0], "body_bytes_in": REQUESTS * sc.request_bytes,
-                      "http2_requests": http2_requests, "busiest_thread": busiest_thread}, "system": {"foreign_cores": 0.0}}
+                      "http2_requests": http2_requests, "tls_requests": 0, "busiest_thread": busiest_thread}, "system": {"foreign_cores": 0.0}}
     return runner.Runner._flags(None, spec, result, usage, out, 0)
 
 
@@ -107,9 +107,9 @@ class Page(unittest.TestCase):
 
         summary = report.summarize([record("upstreamer", 3000.0, 3), record("upstreamer", 3000.0, 3),
                                     record("nginx", 2000.0, 256), record("nginx", 2000.0, 260)])
-        comparison = "\n".join(docs.origin_h2_section(summary))
+        comparison = "\n".join(docs.origin_section(summary))
         self.assertIn("| HTTP/1.1 without TLS | 3,000 | 2,000 (nginx) | +50% |", comparison)
-        self.assertEqual(docs.origin_h2_section({"groups": []}), [])
+        self.assertEqual(docs.origin_section({"groups": []}), [])
         numbers = "\n".join(docs.micro_section(summary, "lan", "Every server", ""))
         self.assertIn("| origin connections |", numbers)
         self.assertRegex(numbers, r"\| \*\*upstreamer\*\* \| 3,000 \|.* 3 \|\n\| nginx \| 2,000 \|.* 258 \|")

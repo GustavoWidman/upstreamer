@@ -65,7 +65,11 @@ SERVER = Server(
     feature_na={F.LIMIT_CLIENT: NO_LIMIT, F.LIMIT_CONST: NO_LIMIT},
     feature_template="Caddyfile-features",
     feature_values=features,
-    origin_values=lambda ctx: {"origin_versions": "h2c" if ctx.h2_origin else "1.1"},
+    origin_values=lambda ctx: {
+        "origin_versions": "h2c" if ctx.h2_origin else "1.1",
+        "origin_tls": "\t\t\ttls_trust_pool file {{origin_ca}}\n\t\t\ttls_server_name {{origin_name}}\n" if ctx.tls_origin else "",
+    },
+    origin_tls_tuning=("tls_trust_pool file and tls_server_name in the http transport, versions 1.1 as without TLS",),
     origin_h2_tuning=("reverse_proxy transport http versions h2c, the rest of the transport as for HTTP/1.1",),
     stores_compressed=True,
     feature_tuning=(

@@ -15,7 +15,7 @@ from pathlib import Path
 from . import charts, report
 from . import topology as t
 from .network import PATHS
-from .scenarios import CACHE_OBJECTS, FORWARD_LOAD, ORIGIN_H2_PAIRS, SCENARIOS, Forward, Scenario, over_h2_origin
+from .scenarios import CACHE_OBJECTS, FORWARD_LOAD, ORIGIN_H2_PAIRS, ORIGIN_TLS_PAIRS, SCENARIOS, Forward, Scenario, over_h2_origin, over_tls_origin
 from .servers import registry
 from .upstreamer import CONTROLS, COPY, ON_DISK, OURS, SLOWED, SLOWED_BY
 
@@ -162,22 +162,26 @@ def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
     return lines
 
 
-def origin_h2_section(summary: dict, profile: str = "fleet") -> list[str]:
+def origin_section(summary: dict, profile: str = "fleet") -> list[str]:
+    """The scenarios with another protocol between the proxy and the origin, a table for each protocol."""
     groups = {g["scenario"]: g for g in summary.get("groups", [])
               if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
     titles = {"h1": "http/1.1 without tls", **dict(charts.SCENARIOS)}
-    rows = []
-    for pair in ORIGIN_H2_PAIRS:
-        g = groups.get(over_h2_origin(pair).name)
-        if g:
-            rows.append(_compared(_sentence(titles[pair]), _results(g)))
-    rows = [r for r in rows if r]
-    if not rows:
-        return []
-    return ["## HTTP/2 to the origin", "",
-            "Four of the tests above once more, with the proxy speaking HTTP/2 without TLS to the origin, as services "
-            "that speak gRPC need. The name of each row is what the client does. Requests per second.", "",
-            *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
+    lines = []
+    for title, pairs, over, text in (
+        ("HTTP/2 to the origin", ORIGIN_H2_PAIRS, over_h2_origin,
+         "Four of the tests above once more, with the proxy speaking HTTP/2 without TLS to the origin, as services that "
+         "speak gRPC need."),
+        ("HTTPS to the origin", ORIGIN_TLS_PAIRS, over_tls_origin,
+         "Two of the tests above once more, with TLS 1.3 between the proxy and the origin too. Every proxy checks the "
+         "origin's certificate."),
+    ):
+        shared = [(pair, groups[over(pair).name]) for pair in pairs if over(pair).name in groups]
+        rows = [row for pair, g in shared if (row := _compared(_sentence(titles[pair]), _results(g)))]
+        if rows:
+            lines += [f"## {title}", "", f"{text} The name of each row is what the client does. Requests per second.", "",
+                      *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
+    return lines
 
 
 def _forwarded(summary: dict) -> set[str]:
@@ -596,7 +600,7 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
              "`bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each "
              "competitor is configured.", ""]
     lines += comparison_section(summary)
-    lines += origin_h2_section(summary)
+    lines += origin_section(summary)
     lines += forward_section(summary)
     lines += cache_section(summary)
     lines += machine_section(summary, build)
