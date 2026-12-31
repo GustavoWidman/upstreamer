@@ -321,7 +321,8 @@ fn pick(
     let now = core.clock.mono.get();
     let picked = {
         let state = core.upstreams.pool(pool);
-        balance::pick(spec, members, up, &core.upstreams, &state, ex, tried, now)
+        let demand = balance::of_request(&core.upstreams, up.epoch, ex);
+        balance::pick(spec, members, up, &state, demand, tried, now)
     };
     picked.ok_or_else(|| {
         last.take().unwrap_or_else(|| {

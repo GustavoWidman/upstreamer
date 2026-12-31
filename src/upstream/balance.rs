@@ -1,8 +1,8 @@
 use crate::exchange::Exchange;
-use crate::plan::{BalancePlan, OriginId, PoolPlan};
+use crate::plan::{BalancePlan, KeyPlan, OriginId, PoolPlan};
 use crate::proxy::pool::Pools;
 use crate::upstream::maglev::mix;
-use crate::upstream::{Members, Select, Upstreams};
+use crate::upstream::{Epoch, Members, Select, Upstreams};
 use smallvec::SmallVec;
 use std::cell::Cell;
 
@@ -78,18 +78,39 @@ impl Candidates<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a pick goes by beside the pool: how much each origin has to do, and the hash of a key.
+pub(crate) struct Demand<L, H> {
+    pub load: L,
+    pub hash: H,
+}
+
 #[inline]
-pub(crate) fn pick(
+pub(crate) fn of_request<'a>(
+    local: &'a Pools,
+    epoch: Epoch,
+    ex: &'a mut Exchange,
+) -> Demand<impl Fn(OriginId) -> u32 + 'a, impl FnOnce(&KeyPlan) -> Option<u64> + 'a> {
+    Demand {
+        load: move |id| local.in_flight(id, epoch),
+        hash: move |key: &KeyPlan| crate::key::hash(key, ex, crate::key::FIXED_SEED),
+    }
+}
+
+#[inline]
+pub(crate) fn pick<L, H>(
     pool: &PoolPlan,
     members: &Members,
     upstreams: &Upstreams,
-    local: &Pools,
     state: &PoolLocal,
-    ex: &mut Exchange,
+    demand: Demand<L, H>,
     tried: &Tried,
     now: u32,
-) -> Option<OriginId> {
+) -> Option<OriginId>
+where
+    L: Fn(OriginId) -> u32,
+    H: FnOnce(&KeyPlan) -> Option<u64>,
+{
+    let Demand { load, hash } = demand;
     let c = Candidates {
         members,
         upstreams,
@@ -97,17 +118,15 @@ pub(crate) fn pick(
         now,
     };
     let index = match (&pool.balance, &members.select) {
-        (BalancePlan::Hash(key), Select::Maglev { table, fallback }) => {
-            match crate::key::hash(key, ex, crate::key::FIXED_SEED) {
-                Some(hash) => hashed(&c, table, hash).or_else(|| sequence(&c, state, fallback)),
-                None => sequence(&c, state, fallback),
-            }
-        }
-        (BalancePlan::P2c, Select::Sequence(seq)) => p2c(&c, local, state, seq),
-        (BalancePlan::LeastRequests, _) => least(&c, local, state),
+        (BalancePlan::Hash(key), Select::Maglev { table, fallback }) => match hash(key) {
+            Some(hash) => hashed(&c, table, hash).or_else(|| sequence(&c, state, fallback)),
+            None => sequence(&c, state, fallback),
+        },
+        (BalancePlan::P2c, Select::Sequence(seq)) => p2c(&c, load, state, seq),
+        (BalancePlan::LeastRequests, _) => least(&c, load, state),
         (_, Select::Sequence(seq)) => sequence(&c, state, seq),
         (_, Select::Maglev { fallback, .. }) => sequence(&c, state, fallback),
-        (_, Select::Weights) => least(&c, local, state),
+        (_, Select::Weights) => least(&c, load, state),
     }?;
     Some(members.origins[usize::from(index)])
 }
@@ -145,7 +164,12 @@ fn lighter(a: (u32, u16), b: (u32, u16)) -> bool {
 }
 
 #[inline]
-fn p2c(c: &Candidates<'_>, local: &Pools, state: &PoolLocal, seq: &[u16]) -> Option<u16> {
+fn p2c(
+    c: &Candidates<'_>,
+    load: impl Fn(OriginId) -> u32,
+    state: &PoolLocal,
+    seq: &[u16],
+) -> Option<u16> {
     let n = seq.len() as u64;
     if n < 2 {
         return sequence(c, state, seq);
@@ -164,10 +188,9 @@ fn p2c(c: &Candidates<'_>, local: &Pools, state: &PoolLocal, seq: &[u16]) -> Opt
     let (ok_a, ok_b) = (c.ok(a, pass), b != a && c.ok(b, pass));
     match (ok_a, ok_b) {
         (true, true) => {
-            let epoch = c.upstreams.epoch;
             let load = |i: u16| {
                 (
-                    local.in_flight(c.members.origins[usize::from(i)], epoch),
+                    load(c.members.origins[usize::from(i)]),
                     c.members.weights[usize::from(i)],
                 )
             };
@@ -179,14 +202,13 @@ fn p2c(c: &Candidates<'_>, local: &Pools, state: &PoolLocal, seq: &[u16]) -> Opt
     }
 }
 
-fn least(c: &Candidates<'_>, local: &Pools, state: &PoolLocal) -> Option<u16> {
+fn least(c: &Candidates<'_>, load: impl Fn(OriginId) -> u32, state: &PoolLocal) -> Option<u16> {
     let n = c.members.origins.len();
     if n == 0 {
         return None;
     }
     let start = state.cursor.get() as usize % n;
     state.cursor.set(((start + 1) % n) as u32);
-    let epoch = c.upstreams.epoch;
     for pass in PASSES {
         let mut best: Option<(u16, (u32, u16))> = None;
         for i in (start..n).chain(0..start) {
@@ -194,7 +216,7 @@ fn least(c: &Candidates<'_>, local: &Pools, state: &PoolLocal) -> Option<u16> {
             if weight == 0 || !c.ok(i as u16, pass) {
                 continue;
             }
-            let load = (local.in_flight(c.members.origins[i], epoch), weight);
+            let load = (load(c.members.origins[i]), weight);
             if best.is_none_or(|(_, b)| lighter(load, b)) {
                 best = Some((i as u16, load));
             }
@@ -300,9 +322,8 @@ pub mod bench {
                 &self.plan.pools[usize::from(id)],
                 self.upstreams.members(PoolId(id)),
                 &self.upstreams,
-                &self.pools,
                 &self.state,
-                &mut self.ex,
+                of_request(&self.pools, self.upstreams.epoch, &mut self.ex),
                 &self.tried,
                 0,
             );
@@ -389,9 +410,8 @@ mod tests {
                 &self.plan.pools[usize::from(self.id.0)],
                 self.up.members(self.id),
                 &self.up,
-                &self.pools,
                 &self.state,
-                &mut self.ex,
+                of_request(&self.pools, self.up.epoch, &mut self.ex),
                 tried,
                 now,
             );
