@@ -58,7 +58,7 @@ jobs:
         run: |
           sudo mkdir -p /usr/lib/debug/.build-id
           for debug in "$RUNNER_TEMP"/{head,base}-bin*-debug; do
-            sudo cp -rs "$debug/lib/debug/.build-id/." /usr/lib/debug/.build-id/
+            sudo cp -rsf "$debug/lib/debug/.build-id/." /usr/lib/debug/.build-id/
           done
       - name: Count
         run: |
