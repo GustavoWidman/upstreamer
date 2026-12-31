@@ -1,3 +1,5 @@
+use super::engine::SHARE_MIN;
+use crate::net::buf::LARGE;
 use bytes::Bytes;
 use std::collections::VecDeque;
 
@@ -17,6 +19,9 @@ impl Inbox {
     }
 
     pub fn copy(&mut self, piece: &[u8]) {
+        if self.small.is_empty() && piece.len() >= SHARE_MIN {
+            self.small.reserve(LARGE);
+        }
         self.small.extend_from_slice(piece);
     }
 

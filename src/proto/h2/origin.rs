@@ -4,7 +4,7 @@ use super::frame::Reason;
 use super::{MIN_READ, READS, TURNS};
 use crate::log::debug;
 use crate::msg::{Fields, ResponseHead};
-use crate::net::buf::SMALL;
+use crate::net::buf::{LARGE, SMALL};
 use crate::runtime::Core;
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -52,6 +52,7 @@ impl Connection {
                 conn: &shared,
                 io,
                 rx: None,
+                filled: false,
             }
             .run()
             .await;
@@ -185,6 +186,8 @@ struct Driver<'a, IO> {
     conn: &'a Connection,
     io: IO,
     rx: Option<BytesMut>,
+    /// The last read filled its buffer: more is there to read.
+    filled: bool,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
@@ -256,13 +259,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
     }
 
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let rx = self.rx.get_or_insert_with(|| self.core.bufs.take());
+        let filled = std::mem::take(&mut self.filled);
+        let rx = self.rx.get_or_insert_with(|| match filled {
+            true => self.core.bufs.take_large(),
+            false => self.core.bufs.take(),
+        });
         if rx.capacity() - rx.len() < MIN_READ {
-            rx.reserve(SMALL);
+            rx.reserve(if filled { LARGE } else { SMALL });
         }
         let mut spare = ReadBuf::uninit(rx.spare_capacity_mut());
         let polled = Pin::new(&mut self.io).poll_read(cx, &mut spare);
         let n = spare.filled().len();
+        self.filled = spare.remaining() == 0;
         // SAFETY: the transport initialised the `n` bytes it filled of the spare capacity.
         unsafe { rx.set_len(rx.len() + n) };
         if rx.is_empty()
@@ -278,6 +286,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
         let Some(rx) = self.rx.as_mut() else {
             return Ok(());
         };
+        let share = SHARE_MIN.max(rx.capacity() / 2);
         let mut engine = self.conn.engine.borrow_mut();
         while !engine.congested() {
             match engine.step(rx)? {
@@ -288,7 +297,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
                     slot,
                     start,
                     end,
-                } if end - start >= SHARE_MIN.max(rx.capacity() / 2) => {
+                } if end - start >= share => {
                     rx.advance(start);
                     let data = rx.split_to(end - start).freeze();
                     rx.advance(len - end);
@@ -331,36 +340,51 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
 mod tests {
     use super::super::client::put_line;
     use super::super::engine::OUT_HIGH;
-    use super::super::tests::settings;
+    use super::super::frame::{DATA, END_STREAM};
+    use super::super::tests::{frame, headers, settings};
     use super::*;
     use crate::msg::Status;
     use crate::runtime::testing;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn a_connection_full_of_requests_nobody_waits_for_is_closed() {
-        let core = testing::core(&testing::generation(1, &[testing::free_addr()]));
+    fn run(test: impl Future<Output = ()>) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        tokio::task::LocalSet::new().block_on(&rt, async {
-            let (io, mut origin) = tokio::io::duplex(1024);
-            let conn = Connection::start(core, io, 16 * 1024, Rc::default(), ());
-            origin.write_all(&settings(&[])).await.unwrap();
-            assert!(conn.started().await);
+        tokio::task::LocalSet::new().block_on(&rt, test);
+    }
 
-            let mut lines = Vec::new();
-            put_line(&mut lines, b"cookie", false, |out| out.resize(4096, b'c'));
-            let expect = Expect {
-                max_head: 16 * 1024,
-                max_fields: 100,
-                early_hints: false,
-                head_only: false,
-            };
+    async fn connected(pipe: usize) -> (Rc<Connection>, tokio::io::DuplexStream) {
+        let core = testing::core(&testing::generation(1, &[testing::free_addr()]));
+        let (io, mut origin) = tokio::io::duplex(pipe);
+        let conn = Connection::start(core, io, 16 * 1024, Rc::default(), ());
+        origin.write_all(&settings(&[])).await.unwrap();
+        assert!(conn.started().await);
+        (conn, origin)
+    }
+
+    fn get(conn: &Rc<Connection>, cookie: usize) -> OriginStream {
+        let mut lines = Vec::new();
+        put_line(&mut lines, b"cookie", false, |out| {
+            out.extend(vec![b'c'; cookie])
+        });
+        let expect = Expect {
+            max_head: 16 * 1024,
+            max_fields: 100,
+            early_hints: false,
+            head_only: false,
+        };
+        conn.open(true, &lines, true, expect, ResponseHead::new(Status::OK))
+    }
+
+    #[test]
+    fn a_connection_full_of_requests_nobody_waits_for_is_closed() {
+        run(async {
+            let (conn, mut origin) = connected(1024).await;
             let mut waiting = Vec::new();
             while conn.has_room() {
-                waiting.push(conn.open(true, &lines, true, expect, ResponseHead::new(Status::OK)));
+                waiting.push(get(&conn, 4096));
             }
             let last = waiting.pop();
             drop(waiting);
@@ -376,6 +400,28 @@ mod tests {
                 .expect("the connection closes")
                 .unwrap();
             assert!(taken.len() < OUT_HIGH && !conn.is_open());
+        });
+    }
+
+    #[test]
+    fn a_long_body_is_read_in_pieces_of_several_frames() {
+        run(async {
+            let (conn, mut origin) = connected(1 << 20).await;
+            let stream = get(&conn, 1);
+            let mut response = headers(1, &[(":status", "200")], false);
+            for n in 0..15 {
+                let ends = if n == 14 { END_STREAM } else { 0 };
+                response.extend(frame(DATA, ends, 1, &[n; 16 * 1024]));
+            }
+            origin.write_all(&response).await.unwrap();
+            stream.head().await.unwrap();
+            let (mut body, mut pieces) = (Vec::new(), 0);
+            while let Some(piece) = stream.data().await.unwrap() {
+                body.extend_from_slice(&piece);
+                pieces += 1;
+            }
+            let sent: Vec<u8> = (0..15).flat_map(|n| [n; 16 * 1024]).collect();
+            assert!(body == sent && pieces <= 6, "{pieces} pieces");
         });
     }
 }
