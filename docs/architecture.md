@@ -335,6 +335,9 @@ through the same balancing, health cells and pool of local ports as a request
   was held is written. A failure ends both. A reset loses what is still in a socket's buffer, and
   a plain close would make a transfer that broke off look whole. So each end is reset once it has
   received what was sent to it, or has taken nothing for 10 seconds.
+- **Short connections** cost what their system calls and packets cost. When a sender has finished,
+  its last bytes and the end that follows them leave in one packet. TCP keepalive, which finds an
+  origin that is gone without a word, is turned on once a connection is five seconds old.
 - **A failure met by a write** is not seen by the next read, which says that the stream has ended.
   The direction that writes notes it for the other (`Stage::Lost`). `EPIPE` is the exception: the
   peer had finished sending before it closed, so the end that the read sees is one.

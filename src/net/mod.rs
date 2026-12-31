@@ -210,6 +210,17 @@ impl Polled {
     pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
         sys_writev(self.fd.get_ref().as_raw_fd(), &[IoSlice::new(buf)])
     }
+    /// Writes what there is room for. When `more` follows at once, be it only the end of the
+    /// stream, Linux keeps a last packet that is not full for it.
+    pub fn try_send(&self, buf: &[u8], more: bool) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        let flags = if more { libc::MSG_MORE } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let (flags, _) = (0, more);
+        let fd = self.fd.get_ref().as_raw_fd();
+        // SAFETY: `buf` is valid for its length.
+        cvt(unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), flags) })
+    }
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.get_ref().as_fd()
     }
@@ -219,9 +230,11 @@ impl Polled {
             .as_socket()
             .ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
-    /// Ready once there is something to read, the end of the stream included.
-    pub fn poll_received(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.fd.poll_read_ready(cx).map_ok(drop)
+    /// Ready once there is something to read, the end of the stream included. It says whether the
+    /// peer has finished sending, so that all there is up to the end can be read at once.
+    pub fn poll_received(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let ready = self.fd.poll_read_ready(cx);
+        ready.map_ok(|guard| guard.ready().is_read_closed())
     }
     pub fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut BytesMut) -> Poll<io::Result<usize>> {
         let mut spare = ReadBuf::uninit(buf.spare_capacity_mut());
