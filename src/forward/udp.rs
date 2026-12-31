@@ -5,7 +5,7 @@ use crate::forward::origin::{Held, Search};
 use crate::log::warning;
 use crate::metrics::ForwardCounters;
 use crate::net::listen::UDP_BUFFER;
-use crate::net::udp::{BATCH, Batch, Datagrams, Peer, Sent};
+use crate::net::udp::{Address, BATCH, Batch, Datagrams, Peer, Sent};
 use crate::plan::{ListenerKey, UdpPlan};
 use crate::proxy::timer::Deadline;
 use crate::proxy::{self, ProxyError};
@@ -334,12 +334,13 @@ impl Session {
     ) -> End {
         let mut watch = Deadline::default();
         watch.set(Some(if trial { limit } else { self.left(core, limit) }));
+        let client = Address::of(&peer);
         poll_fn(|cx| {
             let batch = &mut *core.datagrams.borrow_mut();
             let answer = |batch: &Batch, n| {
                 self.used.set(core.clock.mono.get());
                 count(&self.counters.bytes.to_client, batch.len(0..n));
-                let sent = batch.pass_on(0..n, &table.socket, Some(&peer));
+                let sent = batch.pass_on(0..n, &table.socket, Some(&client));
                 self.counters.lost(sent.lost);
             };
             loop {
