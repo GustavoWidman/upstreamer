@@ -182,6 +182,26 @@ class Page(unittest.TestCase):
         self.assertIn("20.0 us", report.markdown(summary))
         self.assertIn("nginx [5.00% lost]", report.markdown(summary))
 
+    def test_idle_forwards_show_the_memory_the_kernel_keeps_for_them(self):
+        def record(server: str, own: int, kernel: int) -> dict:
+            total = own + kernel
+            return {
+                "profile": "fleet", "path": {"name": "lan"}, "scenario": "idle-udp", "scenario_version": 1, "mode": "closed",
+                "server": server, "status": "ok", "flags": [], "valid": True, "server_version": "1", "result": {"requests": 10_000},
+                "idle": {"pss_bytes": 1, "total_bytes": total * 10_240_000, "total_per_conn_bytes": total * 1024,
+                         "anon_per_conn_bytes": own * 1024, "pss_per_conn_bytes": 1},
+            }
+
+        summary = report.summarize([record("upstreamer", 1, 7), record("nginx", 10, 6)])
+        self.assertEqual(summary["groups"][0]["winner"], "upstreamer")
+        self.assertIn("| 10,000 idle UDP clients | 78.1 MiB | 156.2 MiB (nginx) | -50% |", "\n".join(docs.forward_section(summary)))
+        numbers = "\n".join(docs.micro_section(summary, "lan", "Every server", ""))
+        self.assertIn("| server | memory with the kernel's | lowest | highest | per client | of it the proxy's own |", numbers)
+        self.assertIn("| nginx | 156.2 MiB | 156.2 MiB | 156.2 MiB | 16.0 KiB | 10.0 KiB |", numbers)
+        (panel,) = charts.micro_panels(summary, "lan", "fleet", charts.FORWARDS)
+        self.assertEqual([row[2] for row in panel[2]], ["78 MiB", "156 MiB"])
+        self.assertIn("78.1 MiB", report.markdown(summary))
+
 
 if __name__ == "__main__":
     unittest.main()
