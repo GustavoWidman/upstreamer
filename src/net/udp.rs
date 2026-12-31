@@ -47,10 +47,13 @@ pub(crate) struct Sent {
 impl Datagrams {
     /// Takes a bound socket that hears from every client.
     pub fn listening(fd: OwnedFd) -> io::Result<Datagrams> {
-        let v6 = socket2::SockRef::from(&fd).local_addr()?.is_ipv6();
+        let bound = socket2::SockRef::from(&fd).local_addr()?.as_socket();
+        let v6 = bound.is_some_and(|addr| addr.is_ipv6());
+        // A socket bound to one address sends from it, and is spared the word on each datagram.
+        let any = bound.is_none_or(|addr| addr.ip().is_unspecified()).into();
         match v6 {
-            true => set(&fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?,
-            false => set(&fd, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)?,
+            true => set(&fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, any)?,
+            false => set(&fd, libc::IPPROTO_IP, libc::IP_PKTINFO, any)?,
         }
         #[cfg(target_os = "linux")]
         allow_fragments(&fd, v6);
@@ -725,7 +728,7 @@ mod tests {
                 for i in 0..n {
                     let peer = batch.peer(i).unwrap();
                     assert_eq!(peer.remote, client.local_addr().unwrap());
-                    assert_eq!(peer.local, Some(at.ip()));
+                    assert_eq!(peer.local, None, "the socket has one address only");
                 }
                 seen.extend(all(&batch, n));
                 assert_eq!(batch.pass_on(0..n, &to_origin, None), Sent::default());
