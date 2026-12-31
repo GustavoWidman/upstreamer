@@ -427,7 +427,7 @@ pub(crate) struct Field {
     pub tag: Known,
     pub live: bool,
     pub clean: bool,
-    guarded: bool,
+    pub guarded: bool,
     told: Told,
 }
 
