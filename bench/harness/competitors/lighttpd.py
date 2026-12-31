@@ -1,18 +1,21 @@
 from ..scenarios import Capability as C
-from ..scenarios import Feature
+from ..scenarios import Feature, Forward
 from ..servers import ALL, Server, exe
 
 SERVER = Server(
     name="lighttpd",
     tool="lighttpd",
-    capabilities=ALL - {C.H3, C.H2_ORIGIN},
+    capabilities=ALL - {C.H3, C.H2_ORIGIN, C.UDP_FORWARD},
     not_applicable={
         C.H3: "lighttpd has no HTTP/3 or QUIC support",
         C.H2_ORIGIN: "mod_proxy speaks HTTP/1.1 to its backends",
+        C.UDP_FORWARD: "mod_sockproxy forwards TCP only",
     },
     feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},
     template="lighttpd.conf",
     argv=lambda ctx: [exe("lighttpd"), "-D", "-f", str(ctx.config)],
+    forward_templates={Forward.TCP: "lighttpd-tcp.conf"},
+    forward_tuning=("mod_sockproxy, with the process and stream settings of the usual config",),
     tuning=(
         "server.max-worker = profile vCPUs (the vendor recommends 0, one event loop, but a single process cannot use a multi-vCPU profile)",
         "server.max-connections 16384 per worker process, server.max-fds 163840 (with HTTP/2 on, lighttpd lowers max-connections to a tenth of it); server.listen-backlog 4096",
@@ -30,6 +33,7 @@ SERVER = Server(
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Server_max-keep-alive-requestsDetails",
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Server_stream-request-bodyDetails",
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Mod_proxy",
+        "https://redmine.lighttpd.net/projects/lighttpd/wiki/Mod_sockproxy",
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Docs_SSL",
         "https://git.lighttpd.net/lighttpd/lighttpd1.4/src/tag/lighttpd-1.4.85/src/mod_proxy.c",
     ),

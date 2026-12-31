@@ -1,5 +1,5 @@
 from ..scenarios import CLIENT_HEADER, HEALTH_INTERVAL_S, HEALTH_PATH, METRICS_PATH, Feature
-from ..servers import ALL, Context, Server, exe
+from ..servers import ALL, FORWARDS, Context, Server, exe
 
 F = Feature
 CACHE_BUILD = "caddy-cache"
@@ -49,8 +49,8 @@ def features(ctx: Context) -> dict[str, str]:
 SERVER = Server(
     name="caddy",
     tool="caddy",
-    capabilities=ALL,
-    not_applicable={},
+    capabilities=ALL - FORWARDS,
+    not_applicable=dict.fromkeys(FORWARDS, "forwards TCP and UDP only with a third-party plugin, caddy-l4"),
     template="Caddyfile",
     cache_tool=CACHE_BUILD,
     argv=lambda ctx: [exe(program(ctx), "caddy"), "run", "--config", str(ctx.config), "--adapter", "caddyfile"],

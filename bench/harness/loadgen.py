@@ -6,7 +6,8 @@ coordinated omission); HTTP/2 and HTTP/3 run on h2load, whose percentiles
 come from the request times it samples. Its --log-file is not for load: every
 thread writes a line per request to one file, and the lock on that file caps
 the whole client. A scenario may name another tool: oha for full-handshake
-load, where its rustls client is far cheaper than wrk's OpenSSL client.
+load, where its rustls client is far cheaper than wrk's OpenSSL client, and
+bench-forward (bench/origin) for datagrams and for connections that carry one answer.
 """
 
 import json
@@ -16,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .network import Network
-from .scenarios import CACHE_SKEW, CLIENT_KEYS, Endpoint, Protocol, Scenario, client_key
+from .scenarios import CACHE_SKEW, CLIENT_KEYS, FORWARD_LOAD, Endpoint, Forward, Protocol, Scenario, client_key
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
@@ -105,7 +106,12 @@ class LoadResult:
     latency: Latency
     errors: Errors
     mismatched: int = 0
+    lost: int = 0
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def lost_share(self) -> float:
+        return self.lost / max(1, self.requests + self.lost)
 
     @property
     def rps(self) -> float:
@@ -116,6 +122,7 @@ class LoadResult:
         d["rps"] = self.rps
         d["bytes_per_s"] = self.bytes / self.duration_s if self.duration_s else 0.0
         d["errors"]["total"] = self.errors.total
+        d["lost_share"] = self.lost_share
         return d
 
 
@@ -139,6 +146,8 @@ class Plan:
             return _parse_idle(self, text)
         if self.tool == "oha":
             return _parse_oha(self, text)
+        if self.tool == FORWARD_LOAD:
+            return _parse_forward(self, text)
         return _parse_h2load(self, text)
 
 
@@ -267,6 +276,23 @@ end
     return path
 
 
+def forward_argv(
+    scenario: Scenario, host: str, port: int, threads: int, duration_s: float, clients: int, arrivals: int
+) -> list[str]:
+    """bench-forward's command for a scenario's load with that many clients, or arrivals a second."""
+    if scenario.forward is Forward.TCP:
+        mode, load = "connections", ["--path", scenario.path, "--body-bytes", str(scenario.response_bytes)]
+    else:
+        mode, load = "arrivals" if scenario.arrivals else "rounds", ["--bytes", str(scenario.request_bytes)]
+    if mode == "rounds" and scenario.answers:
+        load += ["--answers", str(scenario.answers), "--answer-bytes", str(scenario.response_bytes // scenario.answers)]
+    elif mode == "rounds":
+        load += ["--messages", str(scenario.streams)]
+    load += ["--rate", str(arrivals)] if mode == "arrivals" else ["--clients", str(clients)]
+    return [tool("origin").exe(FORWARD_LOAD), mode, "--to", f"{host}:{port}", "--threads", str(threads),
+            "--duration", f"{duration_s:g}", *load]
+
+
 def plan(
     scenario: Scenario,
     cpus: tuple[int, ...],
@@ -308,6 +334,11 @@ def plan(
             "--hold", str(IDLE_HOLD_S),
         ]
         return made("idle_client", argv)
+    if scenario.loadgen == FORWARD_LOAD:
+        if rate:
+            raise ValueError(f"{scenario.name} runs closed loop only")
+        return made(FORWARD_LOAD, forward_argv(
+            scenario, host, target_port, threads, duration_s, scenario.connections, scenario.arrivals))
     if scenario.loadgen == "oha":
         argv = [
             tool("oha").exe("oha"), "-z", f"{duration_s}s", "-c", str(scenario.connections),
@@ -521,6 +552,30 @@ def _parse_idle(p: Plan, text: str) -> LoadResult:
             read=max(0, r["opened"] - r["alive_after_hold"]),
         ),
         notes=[f"opened {r['opened']} in {r['open_seconds']:.1f}s; {r['alive_after_hold']} answered again after {r['hold_seconds']}s idle"],
+    )
+
+
+def _parse_forward(p: Plan, text: str) -> LoadResult:
+    m = re.search(r"BENCH_FORWARD (.*)", text)
+    if not m:
+        raise RuntimeError(f"{FORWARD_LOAD} printed no result:\n{text[-2000:]}")
+    r = json.loads(m.group(1))
+    connections = p.argv[1] == "connections"
+    return LoadResult(
+        tool=FORWARD_LOAD,
+        version=tool("origin").version,
+        argv=p.argv,
+        requests=r["answered"],
+        duration_s=r["duration_s"],
+        bytes=r["bytes"],
+        body_bytes=r["body_bytes"],
+        latency=Latency(**{f"{k}_ms": r[f"{k}_ms"] for k in ("p50", "p99", "p999", "max", "mean")}),
+        # A datagram may get lost on its way. An answer that never comes over TCP is a failure.
+        errors=Errors(
+            connect=r["connect_errors"], read=r["errors"], stream=r["wrong"], timeout=r["lost"] if connections else 0,
+        ),
+        lost=0 if connections else r["lost"],
+        notes=[f"clients arrived up to {r['behind_ms']:.1f} ms late"] if p.argv[1] == "arrivals" else [],
     )
 
 

@@ -70,7 +70,7 @@ class Servers(unittest.TestCase):
         for name, server in registry().items():
             reason = server.not_applicable_reason(ORIGIN_H2_SCENARIOS[0])
             if reason not in (None, CACHE_ONLY, CONTROL):
-                self.assertIn(name, ("direct", "lighttpd"))
+                self.assertIn(name, ("direct", "lighttpd", "socat"))
                 self.assertNotEqual(reason, "not supported")
 
     def test_only_these_scenarios_change_a_servers_config(self):
@@ -86,7 +86,8 @@ class Servers(unittest.TestCase):
 
     def test_upstreamer_speaks_http2_to_the_origin_in_these_scenarios_only(self):
         for name, sc in SCENARIOS.items():
-            steps = [route["proxy"] for site in upstreamer.config(context(name))["sites"] for route in site["routes"] if "proxy" in route]
+            sites = upstreamer.config(context(name)).get("sites", [])
+            steps = [route["proxy"] for site in sites for route in site["routes"] if "proxy" in route]
             self.assertEqual([isinstance(step, dict) and step.get("http2", False) for step in steps], [sc.h2_origin] * len(steps), name)
 
     def test_a_vendor_that_calls_it_experimental_is_marked(self):

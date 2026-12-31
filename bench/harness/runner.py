@@ -34,6 +34,7 @@ from .procs import (
 from .scenarios import (
     CACHE_ORIGIN_SHARE_MAX,
     METRICS_SCRAPE_S,
+    FORWARD_LOAD,
     SMALL,
     STATIC_FILE,
     Endpoint,
@@ -62,6 +63,9 @@ INVALID = (
 RATE_MISS = 0.95
 READY_TIMEOUT = 45.0
 BALANCE_SHARE_MIN = 0.2
+# Of the datagrams, without a proxy. What a proxy loses is a result: its clients wait for it, and
+# its CPU time counts for the datagrams that were answered.
+LOST_SHARE_MAX = 0.001
 ANSWERS = 16
 CACHE_FILL_PASSES_MAX = 10
 # The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
@@ -126,7 +130,8 @@ class Origin:
             "origin",
             self.net.argv("origin", [
                 tool("origin").exe("bench-origin"), "--listen", f"{host}:{t.ORIGIN_PORT}",
-                "--listen", f"{host}:{t.ORIGIN_PORT2}", "--threads", str(len(profile.origin)), *extra,
+                "--listen", f"{host}:{t.ORIGIN_PORT2}", "--udp", f"{host}:{t.ORIGIN_PORT}",
+                "--threads", str(len(profile.origin)), *extra,
             ]),
             profile.origin,
             log_dir / f"origin-{profile.name}.log",
@@ -209,6 +214,8 @@ def probe(
     succeed with the expected body size, else a reason. A compressed body has the size its server
     gives it, which Runner.check_answer looks at."""
     net = net or Network()
+    if scenario.loadgen == FORWARD_LOAD:
+        return probe_forward(scenario, port_override, workdir, net, host or net.server_host)
     slow = probe_transfer_s(scenario, net)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
             *loadgen.h2load_flags(scenario), *loadgen.h2load_target(scenario, host or net.server_host, port_override)]
@@ -227,6 +234,27 @@ def probe(
         return None if data > 0 else "probe got empty bodies"
     if data != 4 * scenario.response_bytes:
         return f"probe body size {data / 4:.0f} != {scenario.response_bytes}"
+    return None
+
+
+def probe_forward(scenario: Scenario, port_override: int | None, workdir: Path, net: Network, host: str) -> str | None:
+    """Return None when a tenth of a second of one client, or of a client every 10 ms, gets all it
+    asks for, else a reason."""
+    argv = loadgen.forward_argv(scenario, host, loadgen.port(scenario, port_override), 1, 0.1, clients=1, arrivals=100)
+    output = workdir / "probe.out"
+    with output.open("wb") as f:
+        try:
+            subprocess.run(net.argv("client", argv), stdout=f, stderr=subprocess.STDOUT, timeout=15, cwd=workdir)
+        except subprocess.TimeoutExpired:
+            return "probe timed out"
+    try:
+        result = loadgen.Plan(FORWARD_LOAD, argv, output, None, argv).parse()
+    except RuntimeError as e:
+        return f"probe failed: {e}"
+    if not result.requests or result.errors.total or result.lost:
+        return f"probe failed: {result.requests} answered, {result.lost} lost, {result.errors}"
+    if result.body_bytes != result.requests * scenario.response_bytes:
+        return f"probe body size {result.body_bytes / result.requests:.0f} != {scenario.response_bytes}"
     return None
 
 
@@ -378,7 +406,7 @@ class Runner:
     def _ctx_args(self, spec: RunSpec, run_dir: Path) -> dict:
         a = self.session.assets
         server = spec.server
-        config_name = (server.feature_template if spec.scenario.features else None) or server.template or f"{server.name}.conf"
+        config_name = server.template_for(spec.scenario) or server.template or f"{server.name}.conf"
         return dict(
             run_dir=run_dir,
             config=run_dir / config_name,
@@ -627,7 +655,7 @@ class Runner:
         flags = []
         if rc != 0:
             flags.append("loadgen_failed")
-        if result.errors.total:
+        if result.errors.total or not spec.server.launches and result.lost_share > LOST_SHARE_MAX:
             flags.append("errors")
         if result.requests == 0:
             flags.append("work_mismatch")
@@ -645,7 +673,7 @@ class Runner:
             if cache_missed(origin_requests, result.requests):
                 flags.append("cache_missed")
         elif sc.proxied:
-            slack = sc.in_flight * 2 + 0.01 * result.requests
+            slack = sc.in_flight * 2 + 0.01 * result.requests + result.lost
             if abs(origin_requests - result.requests) > slack:
                 flags.append("work_mismatch")
             if sc.request_bytes and out["origin"]["body_bytes_in"] < result.requests * sc.request_bytes * 0.99:
@@ -668,7 +696,7 @@ class Runner:
         if out["system"]["foreign_cores"] > spec.profile.foreign_cores_max:
             flags.append("foreign_load")
         if spec.server.launches:
-            if spec.mode == "closed" and usage["proxy"]["idle_frac"] > PROXY_IDLE_MAX:
+            if spec.mode == "closed" and not sc.arrivals and usage["proxy"]["idle_frac"] > PROXY_IDLE_MAX:
                 flags.append("proxy_below_saturation")
             if spec.mode == "closed" and usage["proxy"]["foreign_frac"] > PROXY_FOREIGN_MAX:
                 flags.append("foreign_load")

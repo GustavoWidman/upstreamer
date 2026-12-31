@@ -157,7 +157,7 @@ class Servers(unittest.TestCase):
                 if not server.runs(sc):
                     continue
                 ctx = context(sc.name)
-                text = render((TEMPLATES / server.template_for(ctx)).read_text(), server.config_values(ctx))
+                text = render((TEMPLATES / server.template_for(ctx.scenario)).read_text(), server.config_values(ctx))
                 on = any(w in text for w in ("gzip on;", "compression algo gzip", "encode gzip", "dynamic_compressed", "DEFLATE",
                                              "do_gzip", "http.compressor"))
                 self.assertEqual(on, Feature.GZIP in sc.features and server.name != "trafficserver", f"{server.name} {sc.name}")

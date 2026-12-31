@@ -200,7 +200,7 @@ class Servers(unittest.TestCase):
                 if not server.runs(sc):
                     continue
                 ctx = Context(root, root / "c", 2, "2-3", root / "cert", root / "key", root / "both", root / "www", root, sc)
-                template = (TEMPLATES / server.template_for(ctx)).read_text()
+                template = (TEMPLATES / server.template_for(ctx.scenario)).read_text()
                 text = render(template, server.config_values(ctx))
                 on = any(w in text for w in ("proxy_cache ", "cache-use", "CacheEnable", "cache_max_entries", "\tcache\n",
                                              "envoy.filters.http.cache"))

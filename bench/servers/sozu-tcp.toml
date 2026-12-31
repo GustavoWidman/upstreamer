@@ -1,0 +1,24 @@
+log_level = "warn"
+log_target = "stdout"
+worker_count = {{workers}}
+disable_cluster_metrics = true
+
+max_connections = 20000
+max_buffers = 40000
+buffer_size = 16393
+
+front_timeout = 60
+back_timeout = 60
+
+[[listeners]]
+protocol = "tcp"
+address = "{{host}}:{{h1_port}}"
+
+[clusters.origin]
+protocol = "tcp"
+frontends = [
+    { address = "{{host}}:{{h1_port}}" },
+]
+backends = [
+    { address = "{{origin}}" },
+]

@@ -1,0 +1,15 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+log:
+  level: WARN
+
+entryPoints:
+  forward:
+    address: "{{host}}:{{h1_port}}"
+
+providers:
+  file:
+    filename: "{{run_dir}}/traefik-dynamic-tcp.yml"
+    watch: false

@@ -1,0 +1,10 @@
+udp:
+  routers:
+    forward:
+      entryPoints: [forward]
+      service: origin
+  services:
+    origin:
+      loadBalancer:
+        servers:
+          - address: "{{origin}}"
