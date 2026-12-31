@@ -89,7 +89,7 @@ pub async fn echo(mut conn: Conn, listener: usize) -> std::io::Result<()> {
                     answer(&mut out, opcode, payload, frame.mask);
                     closed = opcode == CLOSE;
                     if !closed {
-                        count(listener, payload.len(), payload.len(), false);
+                        count(listener, payload.len(), payload.len(), conn.over());
                     }
                 }
             }
@@ -97,6 +97,7 @@ pub async fn echo(mut conn: Conn, listener: usize) -> std::io::Result<()> {
         }
         if !out.is_empty() {
             conn.stream.write_all(&out).await?;
+            conn.stream.flush().await?;
             out.clear();
         }
         if closed {

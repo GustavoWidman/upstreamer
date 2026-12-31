@@ -126,7 +126,7 @@ its group stay idle, so no other role uses its L3 cache.
 The origin (`bench/origin`) is a small server for HTTP/1.1 and cleartext
 HTTP/2: one thread per vCPU, each with its own `SO_REUSEPORT` listener per
 address. It answers on two addresses (ports 18080 and 18081), the second for the
-scenarios that balance over two origins.
+scenarios that balance over two origins, and over TLS on a third (port 18443).
 
 A connection that opens with the HTTP/2 preface is served as HTTP/2. A proxy
 that multiplexes holds two or three of them, and the kernel may give them all to

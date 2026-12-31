@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::hpack::{Decoder, Fields};
-use crate::{Answer, count};
+use crate::{Answer, Over, count};
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// What nginx, Go and Envoy servers allow is 128, 250 and unlimited; proxies open another
@@ -368,7 +368,7 @@ impl Connection {
 
     fn answer(&mut self, id: u32, answer: Answer, body_in: usize, window: i64) {
         let body = answer.body();
-        count(self.listener, body_in, body.len(), true);
+        count(self.listener, body_in, body.len(), Over::Http2);
         // :status 200 from the static table, and the rest as literals that join no table.
         let mut block = Vec::with_capacity(128);
         block.push(0x88);
