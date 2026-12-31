@@ -48,6 +48,10 @@ class Context:
     def features(self) -> frozenset[Feature]:
         return self.scenario.features if self.scenario else frozenset()
 
+    @property
+    def h2_origin(self) -> bool:
+        return self.scenario is not None and self.scenario.h2_origin
+
     def values(self) -> dict[str, str]:
         return {
             "host": self.host,
@@ -106,6 +110,8 @@ class Server:
     feature_template: str | None = None
     feature_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     feature_tuning: tuple[str, ...] = ()
+    origin_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
+    origin_h2_tuning: tuple[str, ...] = ()
     metrics_path: str = METRICS_PATH
     experimental: dict[Feature | C, str] = field(default_factory=dict)
     cache_tool: str | None = None
@@ -146,8 +152,9 @@ class Server:
             return self.feature_na.get(Feature.CACHE, "no cache configuration")
         if scenario.name in self.scenario_na:
             return self.scenario_na[scenario.name]
-        if not self.supports(scenario.requires):
-            return self.not_applicable.get(scenario.requires, "not supported")
+        for capability in scenario.requires:
+            if not self.supports(capability):
+                return self.not_applicable.get(capability, "not supported")
         missing = sorted(scenario.features - self.features)
         if missing and not scenario.cached and self.caches_only:
             return NO_FEATURES
@@ -156,14 +163,14 @@ class Server:
         return None
 
     def experimental_reason(self, scenario: Scenario) -> str | None:
-        parts = [*sorted(scenario.features), scenario.requires]
+        parts = [*sorted(scenario.features), *scenario.requires]
         return "; ".join(self.experimental[p] for p in parts if p in self.experimental) or None
 
     def template_for(self, ctx: Context) -> str | None:
         return self.feature_template if ctx.features else self.template
 
     def config_values(self, ctx: Context) -> dict[str, str]:
-        values = ctx.values()
+        values = ctx.values() | self.origin_values(ctx)
         if ctx.features:
             values |= self.feature_values(ctx)
         return values
@@ -189,7 +196,8 @@ DIRECT = Server(
     name="direct",
     tool="origin",
     capabilities=frozenset({C.H1}),
-    not_applicable={c: "the origin speaks cleartext HTTP/1.1 only" for c in ALL - {C.H1}},
+    not_applicable={c: "the origin speaks no TLS and no HTTP/3" for c in ALL - {C.H1, C.H2_ORIGIN}}
+    | {C.H2_ORIGIN: "no proxy stands between the client and the origin"},
     template=None,
     feature_na={Feature.CACHE: "the origin has no cache in front of it"},
     argv=lambda ctx: [],

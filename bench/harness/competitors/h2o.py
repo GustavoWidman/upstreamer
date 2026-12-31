@@ -1,3 +1,4 @@
+from ..scenarios import Capability as C
 from ..scenarios import Feature
 from ..servers import ALL, Server, exe
 
@@ -8,6 +9,14 @@ SERVER = Server(
     not_applicable={},
     feature_na={Feature.CACHE: "h2o has no cache for proxied responses"},
     template="h2o.yaml",
+    origin_values=lambda ctx: {
+        "origin_protocol": "\nproxy.http2.ratio: 100\nproxy.http2.force-cleartext: ON" if ctx.h2_origin else ""
+    },
+    origin_h2_tuning=(
+        "proxy.http2.ratio 100 with proxy.http2.force-cleartext ON, the only values that give a cleartext origin HTTP/2; "
+        "proxy.http2.max-concurrent-streams 100 (default)",
+    ),
+    experimental={C.H2_ORIGIN: "h2o's documentation calls HTTP/2 to backend servers experimental"},
     argv=lambda ctx: [exe("h2o"), "-c", str(ctx.config)],
     tuning=(
         "num-threads = profile vCPUs; tcp-reuseport ON (default OFF)",
@@ -23,6 +32,7 @@ SERVER = Server(
     sources=(
         "https://h2o.examp1e.net/configure/base_directives.html",
         "https://h2o.examp1e.net/configure/proxy_directives.html#proxy.timeout.keepalive",
+        "https://h2o.examp1e.net/configure/proxy_directives.html#proxy.http2.ratio",
         "https://h2o.examp1e.net/configure/http1_directives.html",
         "https://h2o.examp1e.net/configure/http2_directives.html#http2-idle-timeout",
         "https://h2o.examp1e.net/configure/http3_directives.html",

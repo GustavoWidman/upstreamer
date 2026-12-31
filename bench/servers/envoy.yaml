@@ -180,7 +180,7 @@ static_resources:
           common_http_protocol_options:
             idle_timeout: 60s
           explicit_http_config:
-            http_protocol_options: {}
+            {{origin_protocol}}
       load_assignment:
         cluster_name: origin
         endpoints:

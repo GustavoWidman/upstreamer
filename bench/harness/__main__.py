@@ -31,9 +31,9 @@ from .loadgen import h2load_flags as loadgen_flags
 from .loadgen import h2load_target
 from .loadgen import plan as loadgen_plan
 from .procs import raise_nofile, run_pinned
-from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe
+from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe, wrong_origin_protocol
 from .scenarios import Feature, client_key
-from .scenarios import CACHE_OBJECTS, CACHE_SCENARIOS, FEATURE_SCENARIOS, SCENARIOS, lookup
+from .scenarios import CACHE_OBJECTS, CACHE_SCENARIOS, FEATURE_SCENARIOS, ORIGIN_H2_SCENARIOS, SCENARIOS, lookup
 from .servers import CACHE_ONLY, NO_FEATURES, registry
 from .tools import tool
 
@@ -55,13 +55,14 @@ def pick_servers(names: str) -> list:
 
 
 def pick_scenarios(names: str) -> list:
-    """A comma list of scenarios and of the groups `all`, `core` (the scenarios without features),
-    `features` and `cache`; one that is named twice runs once."""
+    """A comma list of scenarios and of the groups `all`, `core` (the scenarios without features and
+    with HTTP/1.1 to the origin), `features`, `cache` and `origin-h2`; one that is named twice runs once."""
     groups = {
         "all": list(SCENARIOS.values()),
-        "core": [s for s in SCENARIOS.values() if s not in (*FEATURE_SCENARIOS, *CACHE_SCENARIOS)],
+        "core": [s for s in SCENARIOS.values() if s not in (*FEATURE_SCENARIOS, *CACHE_SCENARIOS, *ORIGIN_H2_SCENARIOS)],
         "features": list(FEATURE_SCENARIOS),
         "cache": list(CACHE_SCENARIOS),
+        "origin-h2": list(ORIGIN_H2_SCENARIOS),
     }
     return list({s.name: s for n in split(names) for s in groups.get(n) or [lookup(n)]}.values())
 
@@ -202,13 +203,13 @@ def cmd_serve(a: argparse.Namespace) -> None:
     pin_harness(profile)
     net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
     runner.origin = Origin(profile, session.dir, net)
-    configs: dict[frozenset, list] = {}
+    configs: dict[tuple, list] = {}
     for sc in pick_scenarios(a.scenarios):
         reason = server.not_applicable_reason(sc)
         if reason:
             print(f"n/a   {sc.name}: {reason}")
         else:
-            configs.setdefault(sc.features, []).append(sc)
+            configs.setdefault((sc.features, sc.origin_protocol), []).append(sc)
     scope = None
     failed = False
     try:
@@ -226,7 +227,8 @@ def cmd_serve(a: argparse.Namespace) -> None:
                 print(f"FAIL  {', '.join(sc.name for sc in scenarios)}: {e}")
                 continue
             for i, sc in enumerate(scenarios):
-                reason = probe(sc, server.port_override, run_dir, net, runner.target(server)) or serve_checks(sc, server, runner, run_dir)
+                before = runner.origin.stats()
+                reason = probe(sc, server.port_override, run_dir, net, runner.target(server)) or serve_checks(sc, server, runner, run_dir, before)
                 shown = reason
                 own = RunSpec(server, sc, profile, "closed", None, 0, 0, 0)
                 if sc.cached and reason is None:
@@ -255,10 +257,15 @@ def cmd_serve(a: argparse.Namespace) -> None:
     sys.exit(1 if failed else 0)
 
 
-def serve_checks(sc, server, runner: Runner, run_dir: Path) -> str | None:
-    """Beyond the probe: a balanced scenario reaches both origin addresses (over 64 requests, or
-    4 requests with each of 16 client keys when the scenario sends keys), and a metrics
-    scenario's endpoint answers a scrape."""
+def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) -> str | None:
+    """Beyond the probe: its requests reached the origin over the scenario's protocol, a balanced
+    scenario reaches both origin addresses (over 64 requests, or 4 requests with each of 16 client
+    keys when the scenario sends keys), and a metrics scenario's endpoint answers a scrape."""
+    if sc.reaches_origin:
+        after = runner.origin.stats()
+        requests, http2 = (after[k] - before_probe[k] for k in ("requests", "http2_requests"))
+        if wrong_origin_protocol(sc, requests, http2):
+            return f"origin: {http2} of {requests} requests came over HTTP/2"
     if sc.balanced:
         before = runner.origin.stats()["requests_by_listener"]
         flags = loadgen_flags(sc)
@@ -355,6 +362,8 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- n/a {cap}: {why}")
         for line in server.feature_tuning:
             print(f"- feature scenarios: {line}")
+        for line in server.origin_h2_tuning:
+            print(f"- HTTP/2 to the origin: {line}")
         for part, why in sorted(server.experimental.items()):
             print(f"- experimental {part}: {why}")
         for feature, why in sorted(server.feature_na.items()):
@@ -381,7 +390,7 @@ def main() -> None:
 
     def matrix_args(sp, servers="all", label="adhoc"):
         sp.add_argument("--profiles", default="fleet,wide")
-        sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features' and 'cache'")
+        sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features', 'cache' and 'origin-h2'")
         sp.add_argument("--servers", default=servers, help="'all', 'competitors' or a comma list")
         sp.add_argument("--reps", type=int, default=5)
         sp.add_argument("--mode", choices=["closed", "open", "both"], default="closed")
@@ -438,7 +447,7 @@ def main() -> None:
     sp.add_argument("--server", required=True)
     sp.add_argument("--profile", default="fleet")
     sp.add_argument("--hold", action="store_true", help="keep the last config running until Ctrl-C")
-    sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features' and 'cache'")
+    sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features', 'cache' and 'origin-h2'")
     sp.add_argument("--path", default=LOOPBACK.name, help="network path profile")
     sp.set_defaults(func=cmd_serve)
 

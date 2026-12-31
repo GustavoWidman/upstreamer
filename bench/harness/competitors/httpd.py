@@ -37,6 +37,13 @@ SERVER = Server(
     feature_template="httpd-cache.conf",
     feature_values=lambda ctx: {"gzip": DEFLATE if Feature.GZIP in ctx.features else ""},
     stores_compressed=True,
+    origin_values=lambda ctx: {
+        "origin_module": "proxy_http2_module modules/mod_proxy_http2.so" if ctx.h2_origin
+        else "proxy_http_module modules/mod_proxy_http.so",
+        "origin_scheme": "h2c" if ctx.h2_origin else "http",
+    },
+    origin_h2_tuning=("mod_proxy_http2 with an h2c:// ProxyPass target; the connection pool as for mod_proxy_http",),
+    experimental={C.H2_ORIGIN: "httpd's documentation calls mod_proxy_http2 experimental"},
     feature_tuning=(
         "cache: mod_cache with mod_cache_disk, the storage the caching guide describes for responses, in files under "
         "the run directory read through the page cache; CacheQuickHandler on (default) answers before any other phase",
@@ -71,5 +78,6 @@ SERVER = Server(
         "https://httpd.apache.org/docs/2.4/mod/mod_proxy.html#workers",
         "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslsessioncache",
         "https://httpd.apache.org/docs/2.4/mod/mod_http2.html",
+        "https://httpd.apache.org/docs/2.4/mod/mod_proxy_http2.html",
     ),
 )

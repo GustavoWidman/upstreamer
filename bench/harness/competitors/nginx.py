@@ -72,6 +72,8 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="nginx-features.conf",
     feature_values=features,
+    origin_values=lambda ctx: {"origin_http_version": "2" if ctx.h2_origin else "1.1"},
+    origin_h2_tuning=("proxy_http_version 2; the upstream block and its keepalive 256 as for HTTP/1.1",),
     stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the upstream block (round robin by default), least_conn, "
@@ -90,6 +92,7 @@ SERVER = Server(
         "trusted: realip with set_real_ip_from <the load generator's address> and real_ip_header X-Forwarded-For",
     ),
     sources=(
+        "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version",
         "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive",
         "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#hash",
         "https://nginx.org/en/docs/http/ngx_http_limit_req_module.html",

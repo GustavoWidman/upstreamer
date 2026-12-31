@@ -85,7 +85,8 @@ def _feature_routes(ctx: Context) -> list[dict]:
 
 def config(ctx: Context, on_disk: bool = False) -> dict:
     features = ctx.features
-    proxy = _feature_routes(ctx) if features else [{"proxy": f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"}]
+    origin = f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"
+    proxy = _feature_routes(ctx) if features else [{"proxy": {"to": origin, "http2": True} if ctx.h2_origin else origin}]
     out = {
         "version": 1,
         "workers": ctx.workers,
@@ -205,6 +206,7 @@ def server() -> Server:
             f"cache-gzip: {ENCODE}",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
+        origin_h2_tuning=("http2 = true on the proxy step",),
     )
 
 

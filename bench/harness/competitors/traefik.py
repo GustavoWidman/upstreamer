@@ -68,6 +68,8 @@ SERVER = Server(
     },
     feature_template="traefik-features.yml",
     feature_values=features,
+    origin_values=lambda ctx: {"origin_scheme": "h2c" if ctx.h2_origin else "http"},
+    origin_h2_tuning=("an h2c:// server URL in the service's loadBalancer",),
     feature_tuning=(
         "balanced cells: both origin addresses in the service's loadBalancer, strategy wrr (default) or p2c "
         "(two random choices, fewer in flight: the least-requests policy); passive health check at its default (off)",

@@ -14,6 +14,8 @@ SERVER = Server(
     feature_template="ferron-cache.kdl",
     feature_values=lambda ctx: {"gzip": "dynamic_compressed" if Feature.GZIP in ctx.features else ""},
     stores_compressed=True,
+    origin_values=lambda ctx: {"origin_protocol": "\n    proxy_http2_only" if ctx.h2_origin else ""},
+    origin_h2_tuning=("proxy_http2_only on both proxy sites: HTTP/2 with prior knowledge to an http:// backend",),
     feature_tuning=(
         "cache: the built-in in-memory cache on both proxy sites; cache_max_entries 65536 (default 1024, fewer than "
         "cache-h1-many's objects); cache_max_response_size at its 2 MiB default",

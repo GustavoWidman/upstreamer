@@ -5,8 +5,11 @@ from ..servers import ALL, Server, exe
 SERVER = Server(
     name="lighttpd",
     tool="lighttpd",
-    capabilities=ALL - {C.H3},
-    not_applicable={C.H3: "lighttpd has no HTTP/3 or QUIC support"},
+    capabilities=ALL - {C.H3, C.H2_ORIGIN},
+    not_applicable={
+        C.H3: "lighttpd has no HTTP/3 or QUIC support",
+        C.H2_ORIGIN: "mod_proxy speaks HTTP/1.1 to its backends",
+    },
     feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},
     template="lighttpd.conf",
     argv=lambda ctx: [exe("lighttpd"), "-D", "-f", str(ctx.config)],
