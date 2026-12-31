@@ -1,6 +1,6 @@
 [package]
 name = "bench-origin"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -20,6 +20,7 @@ libc = "0.2"
 sha1_smol = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [profile.release]
 codegen-units = 1

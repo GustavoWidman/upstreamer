@@ -19,6 +19,9 @@
 //! listeners would leave some threads with two and others with none: each goes to the thread
 //! that has the fewest.
 //!
+//! `--listen-tls <addr:port>`, with the PEM files `--cert` and `--key`, serves HTTP/1.1 over TLS 1.3 there
+//! (`tls.rs`). `/__stats` tells how many of the requests came that way.
+//!
 //! `--udp <addr:port>`, on Linux, answers datagrams there too, on a socket per thread: each comes back
 //! as it is, or as the run of datagrams it asks for (`lib.rs`). `/__stats` counts one as a request.
 //!
@@ -28,6 +31,7 @@
 
 mod h2;
 mod hpack;
+mod tls;
 mod ws;
 
 use std::net::SocketAddr;
@@ -38,7 +42,10 @@ use std::sync::{Mutex, OnceLock};
 use bench_origin::{Head as Message, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use tls::Stream;
 
 const MAX_BODY: usize = 64 << 20;
 const READ_CHUNK: usize = 64 << 10;
@@ -46,6 +53,7 @@ const MAX_HEAD: usize = 64 << 10;
 
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static HTTP2_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static TLS_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static OPEN: AtomicU64 = AtomicU64::new(0);
 static OPEN_PEAK: AtomicU64 = AtomicU64::new(0);
@@ -113,12 +121,15 @@ fn page() -> &'static [u8] {
 
 struct Args {
     listen: Vec<SocketAddr>,
+    listen_tls: Option<SocketAddr>,
+    acceptor: Option<TlsAcceptor>,
     udp: Option<SocketAddr>,
     threads: usize,
 }
 
 fn parse_args() -> Args {
     let mut listen = Vec::new();
+    let (mut listen_tls, mut cert, mut key) = (None, None, None);
     let mut udp = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut it = std::env::args().skip(1);
@@ -126,6 +137,9 @@ fn parse_args() -> Args {
         let value = it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
         match flag.as_str() {
             "--listen" => listen.push(value.parse().expect("--listen <addr:port>")),
+            "--listen-tls" => listen_tls = Some(value.parse().expect("--listen-tls <addr:port>")),
+            "--cert" => cert = Some(value),
+            "--key" => key = Some(value),
             "--udp" => udp = Some(value.parse().expect("--udp <addr:port>")),
             "--threads" => threads = value.parse().expect("--threads <n>"),
             "--log-targets" => {
@@ -139,7 +153,11 @@ fn parse_args() -> Args {
         listen.push("127.0.0.1:18080".parse().unwrap());
     }
     assert!(listen.len() <= MAX_LISTEN, "at most {MAX_LISTEN} --listen addresses");
-    Args { listen, udp, threads }
+    let acceptor = listen_tls.map(|_| {
+        let file = |path: Option<String>| path.expect("--listen-tls needs --cert and --key");
+        tls::acceptor(file(cert).as_ref(), file(key).as_ref())
+    });
+    Args { listen, listen_tls, acceptor, udp, threads }
 }
 
 /// One of the sockets that share `addr`, one for each thread.
@@ -240,7 +258,10 @@ fn main() {
     let workers: Vec<_> = handed
         .into_iter()
         .map(|mut handed| {
-            let std_listeners: Vec<_> = args.listen.iter().map(|&addr| listener(addr)).collect();
+            // One with TLS counts as the first address.
+            let plain = args.listen.iter().enumerate().map(|(index, &addr)| (index, listener(addr), None));
+            let tls = args.listen_tls.map(|addr| (0, listener(addr), args.acceptor.clone()));
+            let std_listeners: Vec<_> = plain.chain(tls).collect();
             let udp = args.udp.map(datagrams);
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -257,15 +278,17 @@ fn main() {
                     }
                     let accepts: Vec<_> = std_listeners
                         .into_iter()
-                        .enumerate()
-                        .map(|(index, std_listener)| {
+                        .map(|(index, std_listener, acceptor)| {
                             tokio::task::spawn_local(async move {
                                 let listener = TcpListener::from_std(std_listener).unwrap();
                                 loop {
                                     let Ok((stream, _)) = listener.accept().await else { continue };
                                     CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                                    let acceptor = acceptor.clone();
                                     tokio::task::spawn_local(async move {
-                                        let _ = serve(stream, index).await;
+                                        if let Err(e) = open(stream, index, acceptor).await {
+                                            eprintln!("a TLS handshake failed: {e}");
+                                        }
                                     });
                                 }
                             })
@@ -425,11 +448,21 @@ fn path_of(target: &str) -> &str {
     target.split('?').next().unwrap_or(target)
 }
 
-fn count(listener: usize, body_in: usize, body_out: usize, http2: bool) {
+/// What a connection speaks other than HTTP/1.1 without TLS.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Plain,
+    Tls,
+    Http2,
+}
+
+fn count(listener: usize, body_in: usize, body_out: usize, over: Over) {
     REQUESTS.fetch_add(1, Ordering::Relaxed);
-    if http2 {
-        HTTP2_REQUESTS.fetch_add(1, Ordering::Relaxed);
-    }
+    match over {
+        Over::Plain => 0,
+        Over::Tls => TLS_REQUESTS.fetch_add(1, Ordering::Relaxed),
+        Over::Http2 => HTTP2_REQUESTS.fetch_add(1, Ordering::Relaxed),
+    };
     if listener > 0 {
         LISTENER_REQUESTS[listener].fetch_add(1, Ordering::Relaxed);
     }
@@ -509,12 +542,19 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
 }
 
 struct Conn {
-    stream: TcpStream,
+    stream: Stream,
     buf: Vec<u8>,
     start: usize,
 }
 
 impl Conn {
+    fn over(&self) -> Over {
+        match self.stream {
+            Stream::Plain(_) => Over::Plain,
+            Stream::Tls(_) => Over::Tls,
+        }
+    }
+
     fn pending(&self) -> &[u8] {
         &self.buf[self.start..]
     }
@@ -589,10 +629,11 @@ fn stats_json() -> String {
     // The most at once since the counters were last read.
     let peak = OPEN_PEAK.swap(OPEN.load(Ordering::Relaxed), Ordering::Relaxed);
     format!(
-        "{{\"requests\":{},\"http2_requests\":{},\"requests_by_listener\":{:?},\"connections\":{},\"connections_peak\":{},\
+        "{{\"requests\":{},\"http2_requests\":{},\"tls_requests\":{},\"requests_by_listener\":{:?},\"connections\":{},\"connections_peak\":{},\
          \"thread_cpu_us\":{:?},\"body_bytes_in\":{},\"body_bytes_out\":{},\"non_get_requests\":{}}}",
         requests,
         HTTP2_REQUESTS.load(Ordering::Relaxed),
+        TLS_REQUESTS.load(Ordering::Relaxed),
         by_listener,
         CONNECTIONS.load(Ordering::Relaxed),
         peak,
@@ -603,9 +644,20 @@ fn stats_json() -> String {
     )
 }
 
-async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
+/// Serves a new connection until it ends. An error is one of its TLS handshake.
+async fn open(stream: TcpStream, listener: usize, acceptor: Option<TlsAcceptor>) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
+    let stream = match acceptor {
+        None => Stream::Plain(stream),
+        Some(acceptor) => Stream::Tls(Box::new(acceptor.accept(stream).await?)),
+    };
+    let _ = serve(stream, listener).await;
+    Ok(())
+}
+
+async fn serve(stream: Stream, listener: usize) -> std::io::Result<()> {
     let mut conn = Conn { stream, buf: Vec::with_capacity(2 * READ_CHUNK), start: 0 };
+    let over = conn.over();
     let mut out = Vec::with_capacity(READ_CHUNK);
     let mut open = None;
     loop {
@@ -617,14 +669,15 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
                         return Ok(());
                     }
                 }
-                Err(()) if open.is_none() && opens_http2(conn.pending()) => {
+                Err(()) if open.is_none() && over == Over::Plain && opens_http2(conn.pending()) => {
                     while conn.pending().len() < h2::PREFACE.len() {
                         if !conn.fill().await? {
                             return Ok(());
                         }
                     }
                     if conn.pending().starts_with(h2::PREFACE) {
-                        return hand_over(conn.stream, conn.buf.split_off(conn.start), listener);
+                        let Stream::Plain(stream) = conn.stream else { unreachable!("it is plain") };
+                        return hand_over(stream, conn.buf.split_off(conn.start), listener);
                     }
                 }
                 _ => {
@@ -644,10 +697,12 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
                  sec-websocket-accept: {accept}\r\n\r\n"
             );
             conn.stream.write_all(answer.as_bytes()).await?;
+            conn.stream.flush().await?;
             return ws::echo(conn, listener).await;
         }
         if head.expect_continue {
             conn.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            conn.stream.flush().await?;
         }
         let body_in = match head.framing {
             Framing::None => 0,
@@ -670,7 +725,7 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
             Some(answer) => {
                 open.get_or_insert_with(Open::new);
                 answer.fields(field);
-                count(listener, body_in, answer.bytes, false);
+                count(listener, body_in, answer.bytes, over);
                 answer.body()
             }
             None => {
@@ -691,6 +746,7 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
             conn.stream.write_all(&out).await?;
             conn.stream.write_all(body).await?;
         }
+        conn.stream.flush().await?;
         if head.close {
             conn.stream.shutdown().await?;
             return Ok(());
