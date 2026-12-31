@@ -4,6 +4,7 @@ use super::counters::{
 use super::{Control, Hub};
 use crate::cache::Cache;
 use crate::cache::store::Stats;
+use crate::decimal;
 use crate::exchange::{AuthResult, CacheResult};
 use crate::limit::Limiters;
 use crate::plan::{ListenerKey, ListenerKind};
@@ -599,7 +600,7 @@ fn sample(
     value: u64,
 ) {
     open(out, name, suffix, labels, extra);
-    integer(out, value);
+    decimal::push(out, value);
     out.push(b'\n');
 }
 
@@ -655,7 +656,7 @@ fn listener_sample(
         let _ = write!(out, ",result=\"{result}\"");
     }
     out.extend_from_slice(b"} ");
-    integer(out, n);
+    decimal::push(out, n);
     out.push(b'\n');
 }
 
@@ -682,41 +683,14 @@ fn histogram(out: &mut Vec<u8>, name: &str, labels: &str, cells: &[u64]) {
         sample(out, name, "_bucket", labels, Some(("le", le)), cumulative);
     }
     open(out, name, "_sum", labels, None);
-    micros_as_seconds(out, sum[0]);
+    decimal::push_seconds(out, sum[0]);
     out.push(b'\n');
     sample(out, name, "_count", labels, None, count);
 }
 
-fn integer(out: &mut Vec<u8>, mut n: u64) {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&digits[at..]);
-}
-
-fn micros_as_seconds(out: &mut Vec<u8>, us: u64) {
-    integer(out, us / 1_000_000);
-    let fraction = us % 1_000_000;
-    out.push(b'.');
-    let mut digits = [b'0'; 6];
-    let mut f = fraction;
-    for d in digits.iter_mut().rev() {
-        *d = b'0' + (f % 10) as u8;
-        f /= 10;
-    }
-    out.extend_from_slice(&digits);
-}
-
 fn seconds(out: &mut Vec<u8>, name: &str, micros: u64) {
     open(out, name, "", "", None);
-    micros_as_seconds(out, micros);
+    decimal::push_seconds(out, micros);
     out.push(b'\n');
 }
 

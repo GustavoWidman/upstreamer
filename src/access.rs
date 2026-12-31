@@ -1,6 +1,8 @@
+use crate::decimal::{self, padded};
 use crate::exchange::{ASpan, CacheResult, Exchange};
 use crate::msg::{Status, Version};
 use crate::plan::LogId;
+use crate::plan::template::write_ip;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -60,12 +62,19 @@ pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
         ..
     } = ex;
     arena.build(|out| {
-        let _ = write!(
-            out,
-            "\"remote_ip\":\"{}\",\"remote_port\":{},\"host\":",
-            client,
-            conn.remote.port()
-        );
+        let (mut agent, mut referer) = (None, None);
+        for (name, value, _) in req.fields.live() {
+            match name {
+                b"user-agent" if agent.is_none() => agent = Some(value),
+                b"referer" if referer.is_none() => referer = Some(value),
+                _ => {}
+            }
+        }
+        out.extend_from_slice(b"\"remote_ip\":\"");
+        write_ip(out, *client);
+        out.extend_from_slice(b"\",\"remote_port\":");
+        decimal::push(out, conn.remote.port().into());
+        out.extend_from_slice(b",\"host\":");
         push_str(out, req.host());
         out.extend_from_slice(b",\"method\":");
         push_str(out, req.method_bytes());
@@ -74,10 +83,9 @@ pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
         out.extend_from_slice(b",\"proto\":\"");
         out.extend_from_slice(proto(req.version));
         out.extend_from_slice(b"\",\"user_agent\":");
-        let field = |name: &[u8]| req.fields.live().find(|(n, _, _)| *n == name);
-        push_opt(out, field(b"user-agent").map(|(_, v, _)| v));
+        push_opt(out, agent);
         out.extend_from_slice(b",\"referer\":");
-        push_opt(out, field(b"referer").map(|(_, v, _)| v));
+        push_opt(out, referer);
         out.extend_from_slice(NO_AUTH);
     })
 }
@@ -116,14 +124,13 @@ impl Line<'_> {
         push_ts(out, self.ts);
         out.extend_from_slice(b"\",");
         out.extend_from_slice(self.request);
-        let _ = write!(
-            out,
-            ",\"status\":{},\"bytes\":{},\"duration\":{}.{:06},\"upstream\":",
-            self.status.code(),
-            self.bytes,
-            self.duration.as_secs(),
-            self.duration.subsec_micros()
-        );
+        out.extend_from_slice(b",\"status\":");
+        decimal::push(out, self.status.code().into());
+        out.extend_from_slice(b",\"bytes\":");
+        decimal::push(out, self.bytes);
+        out.extend_from_slice(b",\"duration\":");
+        decimal::push_seconds(out, self.duration.as_micros() as u64);
+        out.extend_from_slice(b",\"upstream\":");
         match self.upstream {
             None => out.extend_from_slice(b"null"),
             Some((host, port)) => {
@@ -136,7 +143,9 @@ impl Line<'_> {
                 if bracket {
                     out.push(b']');
                 }
-                let _ = write!(out, ":{port}\"");
+                out.push(b':');
+                decimal::push(out, port.into());
+                out.push(b'"');
             }
         }
         out.extend_from_slice(b",\"cache\":");
@@ -251,17 +260,20 @@ fn proto(version: Version) -> &'static [u8] {
 }
 
 fn push_ts(out: &mut Vec<u8>, since_epoch: Duration) {
-    let secs = since_epoch.as_secs() as i64;
-    let (year, month, day) = crate::runtime::civil(secs.div_euclid(86_400));
-    let s = secs.rem_euclid(86_400);
-    let _ = write!(
-        out,
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        s / 3600,
-        s / 60 % 60,
-        s % 60,
-        since_epoch.subsec_millis()
+    let (days, s) = (
+        since_epoch.as_secs() / 86_400,
+        (since_epoch.as_secs() % 86_400) as u32,
     );
+    let (year, month, day) = crate::runtime::civil(days as i64);
+    let mut text = *b"1970-01-01T00:00:00.000Z";
+    text[..4].copy_from_slice(&padded::<4>(year as u32));
+    text[5..7].copy_from_slice(&padded::<2>(month as u32));
+    text[8..10].copy_from_slice(&padded::<2>(day as u32));
+    text[11..13].copy_from_slice(&padded::<2>(s / 3600));
+    text[14..16].copy_from_slice(&padded::<2>(s / 60 % 60));
+    text[17..19].copy_from_slice(&padded::<2>(s % 60));
+    text[20..23].copy_from_slice(&padded::<3>(since_epoch.subsec_millis()));
+    out.extend_from_slice(&text);
 }
 
 fn push_opt(out: &mut Vec<u8>, value: Option<&[u8]>) {
@@ -279,6 +291,11 @@ fn push_str(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Nearly every string is plain. Without an early exit the compiler looks at 16 bytes at a time.
+    let is_plain = |b: &u8| matches!(b, 0x20..0x7f) & (*b != b'"') & (*b != b'\\');
+    if bytes.iter().fold(true, |plain, b| plain & is_plain(b)) {
+        return out.extend_from_slice(bytes);
+    }
     for chunk in bytes.utf8_chunks() {
         let valid = chunk.valid().as_bytes();
         let mut from = 0;
@@ -335,6 +352,17 @@ mod tests {
             b"\"\\u0000\\u0009\\u000a\\u001b\\u007f\""
         );
         assert_eq!(parsed(b"a\"b\\c\x01"), "a\"b\\c\u{1}");
+    }
+
+    #[test]
+    fn a_byte_to_escape_is_found_wherever_it_stands() {
+        for len in [1, 15, 16, 17, 40] {
+            for (at, byte) in (0..len).flat_map(|at| (0..=u8::MAX).map(move |b| (at, b))) {
+                let mut text = vec![b'a'; len];
+                text[at] = byte;
+                assert_eq!(parsed(&text), String::from_utf8_lossy(&text));
+            }
+        }
     }
 
     #[test]

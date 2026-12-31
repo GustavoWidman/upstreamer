@@ -1,3 +1,4 @@
+use crate::decimal;
 use crate::msg::{Fields, Known, Method, RequestHead, ResponseHead, Status, Version};
 use crate::proto::framing_alias;
 use std::mem::MaybeUninit;
@@ -565,20 +566,6 @@ pub(crate) enum OutFraming {
     None,
 }
 
-fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
-    let mut digits = [0u8; 20];
-    let mut i = digits.len();
-    loop {
-        i -= 1;
-        digits[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&digits[i..]);
-}
-
 fn push_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.extend_from_slice(name);
     out.extend_from_slice(b": ");
@@ -613,7 +600,7 @@ fn push_framing(out: &mut Vec<u8>, framing: OutFraming) {
     match framing {
         OutFraming::Length(n) => {
             out.extend_from_slice(b"content-length: ");
-            push_decimal(out, n);
+            decimal::push(out, n);
             out.extend_from_slice(b"\r\n");
         }
         OutFraming::Chunked | OutFraming::ChunkedPassthrough => {
@@ -637,7 +624,7 @@ pub(crate) fn write_response_head(
 ) {
     let status = head.status;
     out.extend_from_slice(b"HTTP/1.1 ");
-    push_decimal(out, u64::from(status.code()));
+    decimal::push(out, u64::from(status.code()));
     out.push(b' ');
     out.extend_from_slice(status.text().as_bytes());
     out.extend_from_slice(b"\r\n");
