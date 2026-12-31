@@ -93,6 +93,7 @@ PLANS = {
         Plan(lookup("h1-origin-h2"), "h1 with cleartext HTTP/2 to the origin", 50, 200),
         Plan(lookup("large-response-origin-h2"), "large-response with cleartext HTTP/2 to the origin", 5, 40),
         Plan(lookup("h1-all"), "h1 with health-checked round robin, a per-client rate limit and metrics", 50, 200),
+        Plan(lookup("h1-log"), "h1 with an access log", 50, 200),
         Plan(lookup("idle-tls"), "TLS keep-alive connections, one request each, then idle", 50, 500),
     )
 }
