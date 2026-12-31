@@ -352,8 +352,11 @@ through the same balancing, health cells and pool of local ports as a request
   peer had finished sending before it closed, so the end that the read sees is one.
 - **A turn** is at most 1 MiB in each direction. Then the core's other connections run.
 
-The sockets are ordinary ones on Epitaph too. Its queue hands out buffers, and a forward wants the
-bytes to stay in the kernel.
+On Epitaph both connections are on the core's queue, and a direction gives each piece that arrives
+to the other connection as the kernel lent it (`Queued::poll_pass_on`). It copies nothing and has no
+use for a pipe. While the receiver is behind, the piece stays where it is, and the sender gets no
+more credit. A connection that moves to another process leaves the queue first, and what had arrived
+is then held like any other bytes (`Link::leave_queue`).
 
 ### UDP
 
@@ -665,8 +668,9 @@ the runtime is one call however many connections had something to do in it.
   takes a turn at once, because its bytes belong to the caller.
 - A connection that sends faster than its peer reads is told so (`BEHIND`) and waits for
   `ROOM`, within the same stall limit as a polled socket.
-- Listeners, QUIC, tunnels that move to another process and everything on the control thread use
-  descriptors and the reactor. A tunnel that moves leaves the queue first. Turns go on until all
+- The connections of TCP forwards are on the queue as those of requests are.
+- Listeners, UDP forwards, QUIC, connections that move to another process and everything on the
+  control thread use descriptors and the reactor. A connection that moves leaves the queue first. Turns go on until all
   that arrived for it is in the program, and then its descriptor is an ordinary socket again.
 - Clients that do not read must not keep the queue's memory from the others, which then receive
   nothing. When the kernel asks for turns and has nothing to say several times in a row, unread
