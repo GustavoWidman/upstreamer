@@ -328,6 +328,9 @@ through the same balancing, health cells and pool of local ports as a request
   that size the two system calls more and the pipe cost as much as the copy saves. A pipe that
   comes back with less than 8 KiB ends it. When `splice` moves nothing, a read tells the end of
   the stream from an urgent byte, where `splice` stops for good.
+- **Urgent bytes** end a read early too, so a short read says that the socket is empty only when
+  none has come. On Linux epoll reports them (`EPOLLPRI`). Elsewhere a forward reads until the
+  kernel says that nothing is left.
 - **What it holds.** A direction takes bytes only when it holds none, and holds a buffer or a pipe
   only while the socket it writes to is full. An idle connection has neither. The kernel limits
   what a user has in pipes, so a core that gets no pipe copies for the next ten seconds.

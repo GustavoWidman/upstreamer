@@ -349,7 +349,7 @@ mod tests {
     use super::*;
     use crate::runtime::testing;
     use std::sync::Arc;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Mutex;
 
@@ -375,6 +375,29 @@ mod tests {
             let keepalive = socket2::SockRef::from(&origin).keepalive().unwrap();
             assert_eq!(keepalive, watched, "after {after:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn bytes_behind_an_urgent_one_do_not_wait_for_more() {
+        let core = testing::core(&testing::generation(1, &[]));
+        let (client, mut client_peer) = pair().await;
+        let (origin, mut origin_peer) = pair().await;
+        client_peer.write_all(b"abc").await.unwrap();
+        let urgent = socket2::SockRef::from(&client_peer).send_out_of_band(b"!");
+        assert_eq!(urgent.unwrap(), 1);
+        client_peer.write_all(b"def").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut link = Link::new(client, origin, None);
+        let bytes = Bytes::default();
+        let mut got = [0; 6];
+        let reading =
+            tokio::time::timeout(Duration::from_secs(5), origin_peer.read_exact(&mut got));
+        tokio::select! {
+            _ = link.run(&core, &bytes, std::future::pending::<()>()) => panic!("nobody has closed"),
+            read = reading => read.expect("all of it arrives").unwrap(),
+        };
+        assert_eq!(&got, b"abcdef");
     }
 
     #[tokio::test]
