@@ -280,9 +280,12 @@ protocol's state and does no IO, and a task of the core that owns the transport.
 an `OriginStream`, whose drop resets the stream unless it is over, and talks to the engine through
 it. What the requests of one turn of the core queue leaves in one write.
 
-A request goes to the oldest connection with room, so the later ones fall idle and are closed.
-When none has room one request dials and the others wait for it. A connection counts as open once
-the origin's SETTINGS arrived, which say how many streams it takes.
+A request goes to the oldest connection with room, so the later ones fall idle and are closed. When
+none has room one request dials and the others wait for it. A connection has no room while 256 KiB
+of requests and replies wait for its origin to read them, and it is closed when 64 KiB still wait
+and no stream is left that wants them. So the requests that clients give up on an origin that reads
+slowly, or not at all, do not add up in memory. A connection counts as open once the origin's
+SETTINGS arrived, which say how many streams it takes.
 
 The response's head can come before the request's end. `http2::forward` then returns with the
 rest of the request's body as an `Upload` in the response's body, since the client's connection

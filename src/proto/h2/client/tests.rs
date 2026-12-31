@@ -152,6 +152,25 @@ fn streams_have_ascending_odd_ids() {
 }
 
 #[test]
+fn requests_an_origin_does_not_read_are_queued_up_to_a_limit() {
+    let mut origin = Origin::started(&[]);
+    let mut last = None;
+    while origin.client.has_room() {
+        let slot = origin.open(true);
+        if let Some(given_up) = last.replace(slot) {
+            origin.client.release(given_up);
+        }
+        assert!(origin.client.out.len() < OUT_FULL + 1024);
+    }
+    assert!(origin.client.congested() && !origin.client.abandoned());
+    origin.client.release(last.unwrap());
+    assert!(origin.client.abandoned());
+
+    origin.received();
+    assert!(origin.client.has_room() && !origin.client.abandoned());
+}
+
+#[test]
 fn an_origin_bounds_the_streams_open_at_once() {
     let mut origin = Origin::started(&[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 2)]);
     origin.open(true);
