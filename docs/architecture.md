@@ -971,6 +971,11 @@ The flake is built from these files:
   release's kernels in `nix/epitaph-machine.nix`.
   Its `portable` package is the program a release carries: static on Linux, with nothing but
   macOS's own libraries on a Mac.
+- `nix/pgo.nix` trains the profile that a Linux build is compiled with: the instrumented program
+  serves a set of loads and counts what runs. The Epitaph build does so on Epitaph's kernel, in a
+  machine that `nix/epitaph-machine.nix` boots. On ARM the machine is emulated and gets a tenth
+  of each load. A profile fits one architecture only, because the names of the standard library's
+  functions differ between them.
 - `nix/shell.nix` is the dev shell.
 - `nix/module.nix` is the NixOS module.
 - `nix/examples/` holds example hosts and the checks that evaluate the module for them.
