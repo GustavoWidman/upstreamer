@@ -32,6 +32,7 @@ CACHE_TITLES = (
     ("cache-64k", "64 KiB, HTTP/1.1 over TLS"),
     ("cache-gzip", "64 KiB page compressed with gzip, HTTP/1.1 over TLS"),
     ("cache-1m", "1 MiB, HTTP/1.1 over TLS"),
+    ("cache-fill", "1 KiB that has to be fetched and stored, HTTP/1.1 without TLS"),
 )
 FILE_CACHES = ("nginx", "httpd")
 LOAD_TOOLS = (
@@ -145,7 +146,9 @@ def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
     if memory or files:
         lines += ["## Answers from the cache", "",
                   "Every response is stored before the test begins and stays fresh past its end, so the origin gets "
-                  "no request. Requests per second.", "",
+                  "no request. The last row is the opposite: nobody asked for any of its responses before, so each comes "
+                  "from the origin and is stored on its way, and once a cache is full it has to make room. Requests per "
+                  "second.", "",
                   *_figure("cache", "requests per second of each server that answers from its cache, in seven tests")]
         if "cache-gzip" in groups:
             lines += gzip_note(groups["cache-gzip"])

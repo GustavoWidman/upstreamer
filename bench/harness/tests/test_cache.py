@@ -20,6 +20,7 @@ from harness.servers import CACHE_ONLY, NO_FEATURES, TEMPLATES, Context, registr
 
 IDLE = {"proxy": {"idle_frac": 0.0, "foreign_frac": 0.0, "steal_frac": 0.0}, "origin": {"idle_frac": 0.9}, "loadgen": {"idle_frac": 0.5}}
 REQUESTS = 1_000_000
+FILL = SCENARIOS["cache-fill"]
 
 
 def flags(scenario: str, origin_requests: int, requests: int = REQUESTS) -> list[str]:
@@ -148,7 +149,7 @@ class Fill(unittest.TestCase):
 class Scenarios(unittest.TestCase):
     def test_same_load_as_the_uncached_scenario(self):
         pairs = {"cache-h1": "h1", "cache-h1-tls": "h1-tls", "cache-h2-tls": "h2-tls", "cache-h3": "h3",
-                 "cache-1m": "large-response", "cache-h1-many": "h1"}
+                 "cache-1m": "large-response", "cache-h1-many": "h1", "cache-fill": "h1"}
         for cached, plain in pairs.items():
             a, b = SCENARIOS[cached], SCENARIOS[plain]
             for f in ("endpoint", "protocol", "response_bytes", "connections", "streams"):
@@ -169,6 +170,39 @@ class Scenarios(unittest.TestCase):
             one = loadgen._wrk_script(SCENARIOS["cache-h1"], Path(d) / "y.lua").read_text()
         self.assertIn(f"for k = 1, {CACHE_OBJECTS} do", script)
         self.assertNotIn("request = function", one)
+
+
+class NewObjects(unittest.TestCase):
+    """The scenario `cache-fill`, whose every request is for an object the cache does not have."""
+
+    def test_no_window_asks_for_what_another_got(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = [loadgen._wrk_script(FILL, Path(d) / "x.lua", first_id=i).read_text() for i in loadgen.FRESH_IDS.values()]
+        self.assertNotEqual(*first)
+        warm, window = sorted(loadgen.FRESH_IDS.values())
+        self.assertGreater(window - warm, 128 * loadgen.IDS_PER_THREAD)
+
+    def test_every_request_reaches_the_origin_or_the_run_is_invalid(self):
+        self.assertEqual(flags("cache-fill", REQUESTS), [])
+        self.assertEqual(flags("cache-fill", REQUESTS // 2), ["work_mismatch"])
+
+    def stored(self, asked: int) -> float:
+        origin = SimpleNamespace(stats=mock.Mock(side_effect=[{"requests": 0}, {"requests": asked}]))
+        me = SimpleNamespace(origin=origin, net=SimpleNamespace(argv=lambda where, argv: argv), target=lambda server: "127.0.0.1")
+        n = 2 * loadgen.AGAIN
+        out = f"requests: {n} total, {n} succeeded\nstatus codes: {n} 2xx\ntraffic: 1MB (1) total, 1KB (1) headers, 1MB ({n * 1024}) data\n"
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(loadgen, "tool", lambda name: SimpleNamespace(exe=lambda name: name)), \
+                mock.patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=out)):
+            share = runner.Runner.check_stored(me, SimpleNamespace(scenario=FILL, server=SimpleNamespace(name="x")), Path(d), [5000, 9000])
+            urls = (Path(d) / "again.txt").read_text().split()
+        self.assertEqual(len(set(urls)), n)
+        self.assertTrue(urls[-1].endswith(f"/cache/{9000 - FILL.in_flight}/1024"), urls[-1])
+        return share
+
+    def test_the_last_responses_must_be_in_the_cache(self):
+        self.assertEqual(self.stored(0), 1.0)
+        with self.assertRaisesRegex(RuntimeError, "x stored 50% of the last responses"):
+            self.stored(loadgen.AGAIN)
 
 
 class Servers(unittest.TestCase):
