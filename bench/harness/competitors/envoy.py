@@ -1,4 +1,5 @@
 from ..scenarios import (
+    GZIP_LEVEL,
     CLIENT_HEADER,
     HEALTH_INTERVAL_S,
     HEALTH_PATH,
@@ -48,9 +49,10 @@ def features(ctx: Context) -> dict[str, str]:
         hcm.append("                xff_num_trusted_hops: 1")
     if F.GZIP in f:
         # A response passes the filters in reverse order: listed before the cache, this one sees each hit.
+        level = f", compression_level: COMPRESSION_LEVEL_{ctx.gzip_level}" if ctx.gzip_level else ""
         filters.append(
             "                  - { name: envoy.filters.http.compressor, typed_config: { "
-            f'"@type": {COMPRESSOR}, compressor_library: {{ name: gzip, typed_config: {{ "@type": {GZIP} }} }} }} }}'
+            f'"@type": {COMPRESSOR}, compressor_library: {{ name: gzip, typed_config: {{ "@type": {GZIP}{level} }} }} }} }}'
         )
     if F.CACHE in f:
         filters.append(
@@ -134,6 +136,7 @@ SERVER = Server(
     },
     feature_tuning=(
         "cache: envoy.filters.http.cache with SimpleHttpCache, its in-memory storage, as in the vendor's example",
+        f"gzip: the compressor filter as in cache-gzip, with COMPRESSION_LEVEL_{GZIP_LEVEL} (default 6)",
         "cache-gzip: the compressor filter with the gzip library and its defaults, before the cache filter in the chain, so "
         "the cache holds the origin's body and each hit is compressed. The cluster's http_filters, which would compress "
         "before the cache, are no use: the response then has a Vary header, which the cache does not store unless "

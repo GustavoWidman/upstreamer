@@ -49,6 +49,9 @@ def features(ctx: Context) -> dict[str, str]:
             f"  middlewares:\n    limit:\n      rateLimit:\n        average: {rate}\n        period: 1s\n"
             f"        burst: {rate}\n        sourceCriterion:\n          {criterion}"
         )
+    if F.GZIP in f:
+        out["router_extra"] = "      middlewares: [gzip]"
+        out["middlewares"] = "  middlewares:\n    gzip:\n      compress:\n        encodings: [gzip]"
     if F.METRICS in f:
         out["entrypoints_extra"] = f'  metrics:\n    address: "{v["host"]}:{v["admin_port"]}"'
         out["static_extra"] = "metrics:\n  prometheus:\n    entryPoint: metrics"
@@ -63,7 +66,7 @@ SERVER = Server(
     template="traefik.yml",
     argv=_argv,
     env=lambda ctx: {"GOMAXPROCS": str(ctx.workers)},
-    features=frozenset(Feature) - {F.LB_HASH, F.CACHE, F.GZIP},
+    features=frozenset(Feature) - {F.LB_HASH, F.CACHE},
     access_log="\naccessLog:\n  filePath: {{log}}\n  bufferingSize: 1000\n",
     access_log_tuning=("accessLog in the common format (the default) with bufferingSize 1000 lines (default 0: a write for each request)",),
     feature_na={
@@ -86,6 +89,7 @@ SERVER = Server(
         "limits: the rateLimit middleware with average and burst equal to the rate, period 1s, sourceCriterion "
         "requestHeaderName X-Client (or ipStrategy depth 1 behind a trusted peer), or requestHost for one bucket",
         "metrics: metrics.prometheus on a loopback entryPoint, /metrics",
+        "gzip: the compress middleware with encodings gzip, which has no level to set",
         "trusted: entryPoints forwardedHeaders.trustedIPs <the load generator's address>/32",
     ),
     tuning=(

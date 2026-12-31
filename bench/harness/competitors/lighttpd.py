@@ -1,6 +1,12 @@
 from ..scenarios import Capability as C
-from ..scenarios import Feature, Forward
+from ..scenarios import GZIP_LEVEL, Feature, Forward
 from ..servers import ALL, Server, exe
+
+DEFLATE = """server.modules += ( "mod_deflate" )
+deflate.mimetypes = ( "text/html" )
+deflate.allowed-encodings = ( "gzip" )
+deflate.params = ( "gzip.level" => %d )
+"""
 
 SERVER = Server(
     name="lighttpd",
@@ -13,7 +19,16 @@ SERVER = Server(
     },
     feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},
     template="lighttpd.conf",
-    features=frozenset({Feature.ACCESS_LOG}),
+    features=frozenset({Feature.ACCESS_LOG, Feature.GZIP}),
+    feature_template="lighttpd.conf",
+    origin_values=lambda ctx: {
+        "stream": "0" if ctx.gzip_level else "2",
+        "gzip": DEFLATE % ctx.gzip_level if ctx.gzip_level else "",
+    },
+    feature_tuning=(
+        f"gzip: mod_deflate for text/html with gzip.level {GZIP_LEVEL} (default 6); server.stream-response-body 0, as it "
+        "compresses only responses it has whole",
+    ),
     access_log='server.modules += ( "mod_accesslog" )\naccesslog.filename = "{{log}}"\n',
     access_log_tuning=("mod_accesslog with its default format, which is close to combined; it buffers its lines itself",),
     argv=lambda ctx: [exe("lighttpd"), "-D", "-f", str(ctx.config)],

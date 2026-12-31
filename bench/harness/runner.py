@@ -294,10 +294,12 @@ def wrong_origin_protocol(scenario: Scenario, requests: int, http2: int, slack: 
     return abs(http2 - (requests if scenario.h2_origin else 0)) > slack
 
 
-def judge_answers(answers: list[dict], page: bytes, encoding: str) -> dict:
+def judge_answers(answers: list[dict], page: bytes, encoding: str, stored: bool = True) -> dict:
     """What a server answers in a scenario with an encoding: the size of its compressed body and
     its headers. Raises unless every answer is a 200 that names the encoding and unpacks to the
-    origin's `page`, and all have the same size, which the window then holds each response to."""
+    origin's `page`, and `stored` answers all have the same size, which the window then holds each
+    response to. A server that compresses each response as it arrives may make every one a little
+    different."""
     for a in answers:
         headers = {k.lower(): v for k, v in a["headers"]}
         got = headers.get("content-encoding")
@@ -311,10 +313,10 @@ def judge_answers(answers: list[dict], page: bytes, encoding: str) -> dict:
             raise RuntimeError(f"answered a body that is not {encoding}: {e}") from None
         if unpacked != page:
             raise RuntimeError(f"answered {len(unpacked)} bytes that are not the origin's {len(page)}")
-    sizes = sorted({len(a["body"]) for a in answers})
-    if len(sizes) != 1:
-        raise RuntimeError(f"answered one page in different sizes: {sizes}")
-    return {"body_bytes": sizes[0], "headers": answers[-1]["headers"]}
+    sizes = sorted(len(a["body"]) for a in answers)
+    if stored and sizes[0] != sizes[-1]:
+        raise RuntimeError(f"answered one page in different sizes: {sorted(set(sizes))}")
+    return {"body_bytes": sizes[len(sizes) // 2], "headers": answers[-1]["headers"]}
 
 
 def fill_pass(scenario: Scenario, workdir: Path, net: Network, host: str, first: int = 0) -> None:
@@ -485,8 +487,8 @@ class Runner:
         )
 
     def check_answer(self, spec: RunSpec, run_dir: Path) -> dict | None:
-        """In a scenario with an encoding, reads what the filled cache answers (judge_answers);
-        raises when it is not the compressed page or the origin was asked for it."""
+        """In a scenario with an encoding, reads what the server answers (judge_answers); raises when
+        it is not the compressed page or a filled cache asked the origin for it."""
         sc, server = spec.scenario, spec.server
         if not sc.encoding:
             return None
@@ -510,10 +512,10 @@ class Runner:
         for a in answers:
             a["body"] = base64.b64decode(a["body"])
         asked = self.origin.stats()["requests"] - before
-        if asked:
+        if asked and sc.cached:
             raise RuntimeError(f"{server.name} sent {asked} of {ANSWERS} requests for a stored page to the origin")
         try:
-            return judge_answers(answers, page, sc.encoding)
+            return judge_answers(answers, page, sc.encoding, stored=sc.cached)
         except RuntimeError as e:
             raise RuntimeError(f"{server.name} {e}") from None
 

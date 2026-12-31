@@ -742,6 +742,7 @@ it.
 | `h1-metrics` | request metrics on, the endpoint scraped every 5 s during the run |
 | `h1-log` | an access log with a line for every request, in each server's own format |
 | `h1-all` | round robin over two health-checked addresses, a per-client limit keyed on the address a trusted peer forwards in `X-Forwarded-For`, metrics scraped |
+| `gzip` | every response compressed with gzip: one 64 KiB page of HTML from the origin over TLS 1.3, 32 connections, the load of `cache-gzip` |
 | `h2-tls-all` | `h1-all` over HTTP/2 |
 
 wrk sends each request with the next of 1024 client keys (`X-Client: c<k>`, or
@@ -764,6 +765,14 @@ lines before it writes them does so. haproxy writes to no file, so its log goes 
 standard output, which is one. The file lies in the run's directory and is deleted
 after the run. It must hold a line for at least 99.9% of the requests the origin
 answered, those in flight at the end aside, or the run fails.
+
+`gzip` is what compressing a page costs when no cache keeps the result. The level
+decides that cost, so every server that has a setting for it compresses at 5.
+upstreamer always does. traefik and ferron have no setting and keep their own,
+and the table shows the size each server sends. A server that compresses a page as
+it arrives makes every response a little different in length, so a response may be
+5% off the size of the ones checked before the window; the rest of the checks are
+those of [the compressed page](#cache-scenarios). sozu does not compress.
 
 Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is

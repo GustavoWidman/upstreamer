@@ -1,8 +1,8 @@
 import os
 
 from ..scenarios import Capability as C
-from ..scenarios import Feature
-from ..servers import ALL, FORWARDS, NO_FORWARDS, Server, exe
+from ..scenarios import GZIP_LEVEL, Feature
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Context, Server, exe, render
 
 # The event MPM closes every keep-alive connection of a child whose workers are
 # all busy. 1024 threads per child absorb the burst of 10k TLS handshakes in
@@ -20,9 +20,28 @@ def env(ctx) -> dict[str, str]:
     }
 
 
+CACHE_MODULES = """LoadModule cache_module modules/mod_cache.so
+LoadModule cache_disk_module modules/mod_cache_disk.so
+"""
 DEFLATE = """LoadModule filter_module modules/mod_filter.so
 LoadModule deflate_module modules/mod_deflate.so
 AddOutputFilterByType DEFLATE text/html"""
+CACHE = """
+CacheRoot {{cache_dir}}
+CacheDirLevels 2
+CacheDirLength 1
+CacheMaxFileSize 4194304
+CacheEnable disk /
+EnableSendfile On
+"""
+
+
+def features(ctx: Context) -> dict[str, str]:
+    gzip = DEFLATE if Feature.GZIP in ctx.features else ""
+    if ctx.gzip_level:
+        gzip += f"\nDeflateCompressionLevel {ctx.gzip_level}"
+    cached = Feature.CACHE in ctx.features
+    return {"gzip": gzip, "cache_modules": CACHE_MODULES if cached else "", "cache": render(CACHE, ctx.values()) if cached else ""}
 
 
 SERVER = Server(
@@ -41,8 +60,8 @@ LogFormat "%h %l %u %t \\"%r\\" %>s %b \\"%{Referer}i\\" \\"%{User-Agent}i\\"" c
 CustomLog {{log}} combined
 """,
     access_log_tuning=("CustomLog in the combined format with BufferedLogs On (default Off: a write for each request)",),
-    feature_template="httpd-cache.conf",
-    feature_values=lambda ctx: {"gzip": DEFLATE if Feature.GZIP in ctx.features else ""},
+    feature_template="httpd-features.conf",
+    feature_values=features,
     stores_compressed=True,
     origin_values=lambda ctx: {
         "origin_module": "proxy_http2_module modules/mod_proxy_http2.so" if ctx.h2_origin
@@ -58,6 +77,7 @@ CustomLog {{log}} combined
         "CacheDirLength 1; EnableSendfile On for cleartext hits, EnableMMAP on (default)",
         "cache: mod_cache_socache is the other storage; it copies each response out of a shared-memory segment under a mutex and "
         "is documented for small responses (CacheSocacheMaxSize 100 KB by default), so one storage could not run every scenario",
+        f"gzip: mod_deflate as in cache-gzip, without a cache, with DeflateCompressionLevel {GZIP_LEVEL} (default 6)",
         "cache-gzip: mod_deflate for text/html (AddOutputFilterByType) at zlib's default level. With CacheQuickHandler on, the "
         "cache saves a response behind every content filter, so it stores the compressed body, by its Vary: Accept-Encoding",
     ),

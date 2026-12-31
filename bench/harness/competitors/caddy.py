@@ -1,4 +1,4 @@
-from ..scenarios import CLIENT_HEADER, HEALTH_INTERVAL_S, HEALTH_PATH, METRICS_PATH, Feature
+from ..scenarios import CLIENT_HEADER, GZIP_LEVEL, HEALTH_INTERVAL_S, HEALTH_PATH, METRICS_PATH, Feature
 from ..servers import ALL, FORWARDS, Context, Server, exe
 
 F = Feature
@@ -32,7 +32,7 @@ def features(ctx: Context) -> dict[str, str]:
         glob.append("\tcache {\n\t\tttl 1h\n\t\totter {\n\t\t\tconfiguration {\n\t\t\t\tsize 65536\n\t\t\t}\n\t\t}\n\t}")
         handlers.append("\tcache")
     if F.GZIP in f:
-        handlers.append("\tencode gzip")
+        handlers.append(f"\tencode {{\n\t\tgzip {ctx.gzip_level}\n\t}}" if ctx.gzip_level else "\tencode gzip")
     if F.METRICS in f:
         glob.append("\tmetrics")
         sites.append(f"\nhttp://:{v['admin_port']} {{\n\tbind {v['host']}\n\tmetrics {METRICS_PATH}\n}}")
@@ -72,6 +72,7 @@ SERVER = Server(
         "cache: caddy has no cache of its own; the cache scenarios run a build of the same version with the Caddy project's "
         "cache-handler plugin (Souin) and its otter storage, an in-memory cache, and no other scenario does",
         "cache: otter size 65536 entries (default 10000, not more than cache-h1-many's objects); ttl 1h, equal to the origin's max-age",
+        f"gzip: encode with gzip at level {GZIP_LEVEL}",
         "cache-gzip: encode gzip at its default level. The plugin orders its cache directive before encode, so the cache is "
         "the outer of the two and stores the compressed body, by the Vary: Accept-Encoding that encode adds",
         "balanced cells: both origin addresses in reverse_proxy with lb_policy round_robin, least_conn, "

@@ -25,7 +25,7 @@ SERVER = Server(
         C.H3: "sozu has no QUIC listener",
         C.STATIC: NO_FILES,
     },
-    feature_na={Feature.CACHE: "sozu has no response cache"},
+    feature_na={Feature.CACHE: "sozu has no response cache", Feature.GZIP: "sozu does not compress responses"},
     template="sozu.toml",
     features=frozenset({Feature.ACCESS_LOG}),
     access_log='access_logs_target = "file://{{log}}"\n',

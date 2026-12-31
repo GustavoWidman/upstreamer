@@ -1,6 +1,16 @@
 from ..scenarios import Capability as C
 from ..scenarios import Feature
-from ..servers import ALL, FORWARDS, NO_FORWARDS, Server, exe
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Context, Server, exe
+
+
+def features(ctx: Context) -> dict[str, str]:
+    cached = Feature.CACHE in ctx.features
+    gzip = "dynamic_compressed" if Feature.GZIP in ctx.features else ""
+    return {
+        "cache_size": "    cache_max_entries 65536\n" if cached else "",
+        "steps": ("    cache\n" if cached else "") + f"    {gzip}\n",
+    }
+
 
 SERVER = Server(
     name="ferron",
@@ -14,14 +24,15 @@ SERVER = Server(
     features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG}),
     access_log='\n    log "{{log}}"',
     access_log_tuning=("log with its default format, combined",),
-    feature_template="ferron-cache.kdl",
-    feature_values=lambda ctx: {"gzip": "dynamic_compressed" if Feature.GZIP in ctx.features else ""},
+    feature_template="ferron-features.kdl",
+    feature_values=features,
     stores_compressed=True,
     origin_values=lambda ctx: {"origin_protocol": "\n    proxy_http2_only" if ctx.h2_origin else ""},
     origin_h2_tuning=("proxy_http2_only on both proxy sites: HTTP/2 with prior knowledge to an http:// backend",),
     feature_tuning=(
         "cache: the built-in in-memory cache on both proxy sites; cache_max_entries 65536 (default 1024, fewer than "
         "cache-h1-many's objects); cache_max_response_size at its 2 MiB default",
+        "gzip: dynamic_compressed, which has no level to set",
         "cache-gzip: dynamic_compressed on both proxy sites, which has no level to set. The cache module comes before the "
         "compression in ferron's order of modules, so it stores the compressed body, by its Vary: Accept-Encoding",
     ),

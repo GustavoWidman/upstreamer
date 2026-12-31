@@ -6,18 +6,13 @@
     tls_min_version "TLSv1.3"
     ocsp_stapling #false
     error_log_stderr
-    cache_max_entries 65536
-}
+{{cache_size}}}
 
 *:{{h1_port}} {
-    cache
-    {{gzip}}
-    proxy "http://{{origin}}"
+{{steps}}    proxy "http://{{origin}}"
 }
 
 *:{{tls_port}} {
     tls "{{cert}}" "{{key}}"
-    cache
-    {{gzip}}
-    proxy "http://{{origin}}"
+{{steps}}    proxy "http://{{origin}}"
 }

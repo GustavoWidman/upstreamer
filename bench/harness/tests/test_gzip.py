@@ -18,6 +18,7 @@ from harness.servers import TEMPLATES, Context, registry, render
 from .test_cache import IDLE, record
 
 GZIP = SCENARIOS["cache-gzip"]
+EACH = SCENARIOS["gzip"]
 PAGE = b"<p>one page</p>\n" * (GZIP.response_bytes // 16)
 PACKED = gzip.compress(PAGE, mtime=0)
 
@@ -50,6 +51,18 @@ class Answers(unittest.TestCase):
         ):
             with self.subTest(why), self.assertRaisesRegex(RuntimeError, why):
                 runner.judge_answers(answers, PAGE, "gzip")
+
+    def test_a_page_compressed_as_it_arrives_may_differ_a_little_in_size(self):
+        streamed = [answer(), answer(PACKED), answer(gzip.compress(PAGE, 0))]
+        got = runner.judge_answers(streamed, PAGE, "gzip", stored=False)
+        self.assertEqual(got["body_bytes"], sorted(len(a["body"]) for a in streamed)[1])
+        with self.assertRaisesRegex(RuntimeError, "not the origin's"):
+            runner.judge_answers([answer(gzip.compress(PAGE[:-1]))], PAGE, "gzip", stored=False)
+        self.assertEqual(loadgen.body_range(EACH, 15_000), (14_250, 15_750))
+        self.assertEqual(loadgen.body_range(GZIP, 15_000), (15_000, 15_000))
+
+    def test_only_a_filled_cache_must_leave_the_origin_alone(self):
+        self.assertEqual(self.check("gzip", asked=runner.ANSWERS)["body_bytes"], len(PACKED))
 
     def check(self, scenario: str = "cache-gzip", asked: int = 0, page: bytes = PAGE, **changes) -> dict | None:
         """Runner.check_answer where the origin sees `asked` requests during the fetch."""
@@ -104,7 +117,7 @@ class Window(unittest.TestCase):
         self.plan(body_bytes=14848)
         script = (Path(self.dir.name) / "main.lua").read_text()
         self.assertIn('wrk.headers["Accept-Encoding"] = "gzip"', script)
-        self.assertIn("#body == 14848", script)
+        self.assertIn("#body >= 14848 and #body <= 14848", script)
         with self.assertRaisesRegex(ValueError, "needs the size"):
             self.plan()
 
@@ -133,6 +146,33 @@ class Window(unittest.TestCase):
         text = "requests: 4 total, 4 started, 4 done, 4 succeeded, 0 failed\nstatus codes: 4 2xx, 0 3xx\ntraffic: 5KB (5000) total, 1KB (900) headers, 4KB ({}) data\n"
         self.assertIsNone(loadgen.answered(text.format(4000), 4, None))
         self.assertIn("empty", loadgen.answered(text.format(0), 4, None))
+
+
+class EachResponse(unittest.TestCase):
+    """The scenario `gzip`, where every response comes from the origin and is compressed."""
+
+    def test_the_load_is_that_of_the_cached_page(self):
+        for f in ("endpoint", "protocol", "path", "response_bytes", "connections", "streams"):
+            self.assertEqual(getattr(EACH, f), getattr(GZIP, f), f)
+        self.assertTrue(EACH.reaches_origin)
+
+    def test_the_servers_with_a_level_get_the_same_one(self):
+        level = {"nginx": "gzip_comp_level 5;", "haproxy": "tune.comp.maxlevel 5", "envoy": "COMPRESSION_LEVEL_5", "caddy": "gzip 5",
+                 "httpd": "DeflateCompressionLevel 5", "lighttpd": '"gzip.level" => 5', "h2o": "gzip: 5"}
+        fixed = {"traefik", "ferron", "upstreamer"}
+        self.assertEqual({name for name, server in registry().items() if server.runs(EACH)}, set(level) | fixed)
+        for name, line in level.items():
+            server = registry()[name]
+            def text(scenario: str) -> str:
+                ctx = context(scenario)
+                return render((TEMPLATES / server.template_for(ctx.scenario)).read_text(), server.config_values(ctx))
+            self.assertIn(line, text("gzip"), name)
+            for other in ("h1", "cache-gzip"):
+                if server.runs(SCENARIOS[other]):
+                    self.assertNotIn(line, text(other), f"{name} {other}")
+        for name in (*level, *fixed):
+            self.assertTrue(any(line.startswith("gzip: ") for line in registry()[name].feature_tuning), name)
+        self.assertIn("does not compress", registry()["sozu"].not_applicable_reason(EACH))
 
 
 class Servers(unittest.TestCase):
