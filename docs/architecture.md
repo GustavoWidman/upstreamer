@@ -374,7 +374,7 @@ passed on by the table's task, which hands a session nothing but the datagram's 
   been quiet for two seconds. Its socket is still the one the client knows, so late answers arrive.
   When the address is no longer served, sessions end at once: each holds the socket, and the kernel
   would go on giving it datagrams that nobody reads. Those of a forward end too when another takes
-  its address.
+  its address. For the same reason, HTTP/3 connections end when a forward takes theirs.
 
 ## Response cache
 

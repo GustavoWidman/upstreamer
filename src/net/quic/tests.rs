@@ -115,6 +115,20 @@ fn a_connection_closes_with_its_last_handle() {
 }
 
 #[test]
+fn a_stopped_endpoint_lets_go_of_its_socket_though_a_connection_is_open() {
+    on_core(async {
+        let Pair { endpoint, conn, .. } = pair(transport(IDLE)).await;
+        let socket = endpoint.socket();
+        endpoint.stop();
+        assert!(conn.accept_bi().await.is_err());
+        drop((conn, endpoint));
+        while socket.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
+#[test]
 fn a_handshake_given_up_closes_the_connection() {
     on_core(async {
         let (fd, addr) = socket();

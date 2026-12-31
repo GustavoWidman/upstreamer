@@ -447,7 +447,18 @@ impl Core {
                 table.keep(forward.map(|(_, plan)| &*plan.name));
             }
         }
+        // A forward gets each client's datagrams only once HTTP/3 has left its address.
+        let left: Vec<Endpoint> = gone
+            .iter()
+            .filter(|b| snap.plan.udp_at(b.key.addr).is_some())
+            .filter_map(|b| b.quic.clone())
+            .collect();
         close(gone).await;
+        let sockets: Vec<_> = left.iter().map(Endpoint::socket).collect();
+        for endpoint in left {
+            end(endpoint).await;
+        }
+        let _ = tokio::time::timeout(FREED_WITHIN, freed(&sockets)).await;
         let mut bound = kept;
         let mut failures = Vec::new();
         for spec in wanted.iter().filter(|l| !hold.covers(l.key.kind)) {
@@ -695,24 +706,14 @@ impl Core {
         let datagrams = async {
             let mut sockets = Vec::with_capacity(endpoints.len());
             for endpoint in endpoints {
-                if tokio::time::timeout_at(deadline, endpoint.wait_idle())
-                    .await
-                    .is_err()
-                {
-                    endpoint.close(H3_NO_ERROR, b"");
-                    let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
-                }
                 sockets.push(endpoint.socket());
+                let idle = tokio::time::timeout_at(deadline, endpoint.wait_idle()).await;
+                if idle.is_err() {
+                    end(endpoint).await;
+                }
             }
             if let Some(released) = drain.released {
-                // An endpoint's driver stops reading once the last handle on the endpoint is
-                // gone, the next time it runs.
-                let stopped = async {
-                    while sockets.iter().any(|socket| socket.strong_count() > 0) {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                };
-                let _ = tokio::time::timeout_at(deadline + CLOSE_GRACE, stopped).await;
+                let _ = tokio::time::timeout_at(deadline + CLOSE_GRACE, freed(&sockets)).await;
                 drop(released);
             }
         };
@@ -725,6 +726,9 @@ impl Core {
 const H3_NO_ERROR: quinn_proto::VarInt = quinn_proto::VarInt::from_u32(0x100);
 
 const CLOSE_GRACE: Duration = Duration::from_millis(100);
+
+/// How long a reload waits for the sockets of endpoints that it has ended.
+const FREED_WITHIN: Duration = Duration::from_secs(1);
 
 fn quic_config(
     config: Arc<rustls::ServerConfig>,
@@ -748,6 +752,21 @@ async fn close(listeners: Vec<Bound>) {
             task.abort();
             let _ = task.await;
         }
+    }
+}
+
+/// Ends an HTTP/3 endpoint and its connections, whose clients are told while it still runs.
+async fn end(endpoint: Endpoint) {
+    endpoint.close(H3_NO_ERROR, b"");
+    let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
+    endpoint.stop();
+}
+
+/// An endpoint's driver stops reading the next time it runs, and its socket goes with the tasks of
+/// its connections.
+async fn freed(sockets: &[Weak<crate::net::quic::Socket>]) {
+    while sockets.iter().any(|socket| socket.strong_count() > 0) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 

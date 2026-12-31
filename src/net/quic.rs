@@ -187,6 +187,7 @@ struct Shared {
     state: RefCell<EndpointState>,
     calls: Rc<Calls>,
     holders: Cell<usize>,
+    stopped: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -261,7 +262,7 @@ impl Calls {
 
 impl Shared {
     fn is_done(&self) -> bool {
-        self.holders.get() == 0 && self.state.borrow().conns.open == 0
+        self.stopped.get() || self.holders.get() == 0 && self.state.borrow().conns.open == 0
     }
 
     async fn called(&self) {
@@ -333,6 +334,7 @@ impl Endpoint {
             }),
             calls: Rc::default(),
             holders: Cell::new(1),
+            stopped: Cell::new(false),
         });
         let driver = Driver {
             shared: shared.clone(),
@@ -370,6 +372,12 @@ impl Endpoint {
         for conn in conns {
             conn.close(code, reason.clone());
         }
+    }
+
+    /// Stops reading, and leaves connections that are still open or closing without an endpoint.
+    pub(crate) fn stop(&self) {
+        self.0.stopped.set(true);
+        self.0.calls.wake();
     }
 
     pub(crate) async fn wait_idle(&self) {
