@@ -41,6 +41,7 @@ mod auth;
 mod body;
 mod cache;
 mod config;
+mod decimal;
 mod descriptors;
 mod discover;
 mod encode;
