@@ -5,7 +5,7 @@
 //! store for an hour (`Cache-Control: public, max-age=3600`), with a strong ETag
 //! made of the id and the size, so each id is an object of its own, and the `Date`
 //! caches compute its age from. `GET /page/<id>/<n>` is the same with n bytes of HTML that
-//! compress like a web page. Request bodies (Content-Length or chunked) are read and discarded.
+//! compress like a web page. A WebSocket at `/echo` gets every message back (`ws.rs`). Request bodies (Content-Length or chunked) are read and discarded.
 //! `GET /__stats` over HTTP/1.1 reports counters as JSON and is not counted itself.
 //!
 //! One thread per core, each with its own SO_REUSEPORT listener per address and
@@ -28,6 +28,7 @@
 
 mod h2;
 mod hpack;
+mod ws;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -447,6 +448,8 @@ struct Head {
     framing: Framing,
     close: bool,
     expect_continue: bool,
+    /// The key of a request to open a WebSocket at `/echo`.
+    websocket: Option<Vec<u8>>,
     /// None for the counters.
     answer: Option<Answer>,
 }
@@ -477,6 +480,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
     let mut framing = Framing::None;
     let mut close = req.version == Some(0);
     let mut expect_continue = false;
+    let mut websocket = None;
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("content-length") {
             let n = std::str::from_utf8(h.value).map_err(|_| ())?.trim().parse().map_err(|_| ())?;
@@ -491,11 +495,17 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
             }
         } else if h.name.eq_ignore_ascii_case("expect") && header_is(h.value, "100-continue") {
             expect_continue = true;
+        } else if h.name.eq_ignore_ascii_case("sec-websocket-key") {
+            websocket = Some(h.value.to_vec());
         }
     }
     let target = req.path.unwrap_or("/");
+    let upgrades = |h: &httparse::Header| h.name.eq_ignore_ascii_case("upgrade") && header_is(h.value, "websocket");
+    if websocket.is_some() && path_of(target) == "/echo" && req.headers.iter().any(upgrades) {
+        return Ok(Some(Head { len, framing, close, expect_continue, websocket, answer: None }));
+    }
     let answer = (path_of(target) != "/__stats").then(|| Answer::to(target, req.method == Some("GET")));
-    Ok(Some(Head { len, framing, close, expect_continue, answer }))
+    Ok(Some(Head { len, framing, close, expect_continue, websocket: None, answer }))
 }
 
 struct Conn {
@@ -626,6 +636,16 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
             }
         };
         conn.start += head.len;
+        if let Some(key) = head.websocket {
+            let _open = open.take().unwrap_or_else(Open::new);
+            let accept = ws::accept(&key);
+            let answer = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\
+                 sec-websocket-accept: {accept}\r\n\r\n"
+            );
+            conn.stream.write_all(answer.as_bytes()).await?;
+            return ws::echo(conn, listener).await;
+        }
         if head.expect_continue {
             conn.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
         }

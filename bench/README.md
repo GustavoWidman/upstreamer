@@ -140,6 +140,8 @@ request and ignores what a server open to the world would refuse.
   max-age=3600`, `Date` and a strong ETag made of the id and the size.
 - `GET /page/<id>/<n>` returns n bytes of HTML that compress as a web page does,
   with the same headers.
+- `/echo` takes the upgrade to a WebSocket and returns every message as it came.
+  Each counts as a request.
 - Request bodies (Content-Length or chunked) are read and discarded.
 - `/__stats` reports request and byte counters, with the requests each address
   took and those over HTTP/2, the most connections open at once since the last

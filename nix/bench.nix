@@ -16,7 +16,7 @@
       pkgs = import nixpkgs-bench { inherit system; };
       origin = pkgs.rustPlatform.buildRustPackage {
         pname = "bench-origin";
-        version = "0.3.0";
+        version = "0.4.0";
         src = ../bench/origin;
         cargoLock.lockFile = ../bench/origin/Cargo.lock;
       };
