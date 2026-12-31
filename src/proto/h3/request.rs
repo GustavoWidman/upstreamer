@@ -21,7 +21,7 @@ impl<Q: Quic> Request<Q> {
             recv: Incoming {
                 frames: Frames::new(Receiving::new(recv), Bytes::new()),
                 phase: Phase::Head,
-                max_section: 0,
+                limits: Limits { fields: 0, size: 0 },
                 malformed: false,
                 first: None,
                 declared: None,
@@ -112,7 +112,7 @@ pub(crate) enum Broken {
 pub(crate) struct Incoming<Q: Quic> {
     frames: Frames<Q::RecvStream>,
     phase: Phase,
-    max_section: usize,
+    limits: Limits,
     malformed: bool,
     first: Option<Bytes>,
     /// The request's Content-Length. RFC 9114 section 4.1.2 makes a body of another length
@@ -131,8 +131,8 @@ impl<Q: Quic> Incoming<Q> {
         request: &mut RequestHead,
         limits: Limits,
     ) -> Result<Verdict, NoHead> {
-        self.max_section = limits.size;
-        let (phase, max) = (self.phase, self.max_section);
+        self.limits = limits;
+        let (phase, max) = (self.phase, limits.size);
         let section = match self.frames.next(|ty| phase.judge(ty, max)).await {
             Ok(Some(Frame::Whole { payload, .. })) => payload,
             Err(Stop::TooLong(_)) => {
@@ -175,11 +175,11 @@ impl<Q: Quic> Incoming<Q> {
 
     pub async fn data(&mut self) -> Result<Option<Bytes>, Broken> {
         loop {
-            let (phase, max) = (self.phase, self.max_section);
-            match self.frames.next(|ty| phase.judge(ty, max)).await {
+            let (phase, limits) = (self.phase, self.limits);
+            match self.frames.next(|ty| phase.judge(ty, limits.size)).await {
                 Ok(Some(Frame::Piece(bytes))) => return Ok(Some(bytes)),
                 Ok(Some(Frame::Whole { payload, .. })) => {
-                    match with_scratch(|scratch| trailers(payload, max, &mut scratch.strings)) {
+                    match with_scratch(|scratch| trailers(payload, limits, &mut scratch.strings)) {
                         Ok(Some(trailers)) => {
                             self.trailers = trailers;
                             self.phase = Phase::Trailers;
@@ -267,10 +267,10 @@ fn fail<Q: Quic>(shared: &Shared<Q>, code: Code) -> NoHead {
 
 fn trailers(
     section: &[u8],
-    max: usize,
+    limits: Limits,
     strings: &mut Vec<u8>,
 ) -> Result<Option<Option<Box<Fields>>>, Undecodable> {
-    let mut trailers = Trailers::new(Wire::H3, max);
+    let mut trailers = Trailers::new(Wire::H3, limits);
     qpack::decode(section, strings, |name, value, guarded| {
         trailers.field(name, value, guarded);
     })?;
@@ -578,8 +578,10 @@ mod tests {
 
     #[test]
     fn trailers_are_fields_as_valid_as_a_heads_and_no_pseudo_header() {
+        let limits = |size| Limits { fields: 2, size };
         let kept = |fields: &[(&str, &str)], max| {
-            let trailers = trailers(&section(fields), max, &mut Vec::new()).expect("it decodes");
+            let trailers =
+                trailers(&section(fields), limits(max), &mut Vec::new()).expect("it decodes");
             trailers.map(|fields| fields.map_or(0, |fields| fields.live().count()))
         };
         assert_eq!(kept(&[], 0), Some(0));
@@ -587,6 +589,9 @@ mod tests {
         assert_eq!(kept(&checksum, 1024), Some(2));
         assert_eq!(kept(&checksum, 106), Some(2));
         assert_eq!(kept(&checksum, 105), None, "larger than a section");
+        let [first, second] = checksum;
+        let three = [first, second, ("x-another", "1")];
+        assert_eq!(kept(&three, 1024), None, "more fields than a head may have");
         for (fields, why) in [
             ([(":status!", "200")], "a pseudo-header field"),
             ([("X-Upper-Case", "v")], "an uppercase name"),
@@ -601,7 +606,7 @@ mod tests {
             assert_eq!(kept(&fields, 1024), None, "{why}");
         }
         assert!(
-            trailers(&[0, 0, 0x80], 1024, &mut Vec::new()).is_err(),
+            trailers(&[0, 0, 0x80], limits(1024), &mut Vec::new()).is_err(),
             "a section that does not decode"
         );
     }

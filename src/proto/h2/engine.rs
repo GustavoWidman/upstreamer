@@ -747,10 +747,7 @@ impl Engine {
                 .stream_error(id, Reason::RefusedStream)
                 .map(Opened::Not);
         }
-        let limits = Limits {
-            fields: self.max_fields,
-            size: MAX_HEADER_LIST,
-        };
+        let limits = self.limits();
         let mut builder = HeadBuilder::new(
             request,
             &mut self.stage,
@@ -815,6 +812,13 @@ impl Engine {
         })
     }
 
+    fn limits(&self) -> Limits {
+        Limits {
+            fields: self.max_fields,
+            size: MAX_HEADER_LIST,
+        }
+    }
+
     fn discard(&mut self, block: &[u8]) -> Result<(), Reason> {
         self.decoder
             .decode(block, |_, _| {})
@@ -822,7 +826,7 @@ impl Engine {
     }
 
     fn trailers(&mut self, slot: u32, block: Block, bytes: &[u8]) -> Result<Event, Reason> {
-        let mut trailers = Trailers::new(Wire::H2, MAX_HEADER_LIST);
+        let mut trailers = Trailers::new(Wire::H2, self.limits());
         self.decoder
             .decode_forms(bytes, |name, value, form| {
                 trailers.field(name, value, matches!(form, Form::NeverIndexed));

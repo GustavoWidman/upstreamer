@@ -1145,6 +1145,21 @@ fn trailers_that_expand_past_the_field_limit_are_a_stream_error() {
 }
 
 #[test]
+fn a_request_has_no_more_trailers_than_header_fields() {
+    let trailers: Vec<_> = ["a", "b", "c", "d"].map(|name| (name, "1")).into();
+    let mut client = Client::with(8, 3);
+    let (slot, ..) = client.open(1, &GET, false);
+    assert!(client.ok(&headers(1, &trailers[..3], true)).is_empty());
+    let kept = client.session.engine.take_trailers(slot).unwrap();
+    assert_eq!(kept.live().count(), 3);
+
+    let (slot, ..) = client.open(3, &GET, false);
+    let happened = client.ok(&headers(3, &trailers, true));
+    assert_eq!(cancelled(&happened), [slot]);
+    assert_eq!(client.sent(), [reset(3, Reason::Protocol)]);
+}
+
+#[test]
 fn rapid_resets_cancel_at_once_and_overdraw_the_budget() {
     let mut client = Client::new();
     let mut stream = 1;
