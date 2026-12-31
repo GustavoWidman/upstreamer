@@ -23,7 +23,7 @@ certificate = "{{cert}}"
 key = "{{key}}"
 
 [clusters.origin]
-protocol = "http"
+protocol = "http"{{origin_protocol}}
 frontends = [
     { address = "{{host}}:{{h1_port}}", hostname = "*", position = "POST" },
     { address = "{{host}}:{{tls_port}}", hostname = "*", position = "POST", certificate = "{{cert}}", key = "{{key}}" },

@@ -15,6 +15,7 @@ CACHE_FILTER = "type.googleapis.com/envoy.extensions.filters.http.cache.v3.Cache
 CACHE_STORE = "type.googleapis.com/envoy.extensions.http.cache.simple_http_cache.v3.SimpleHttpCacheConfig"
 COMPRESSOR = "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor"
 GZIP = "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
+H2_CLUSTER = "http2_protocol_options: { initial_stream_window_size: 65536, initial_connection_window_size: 1048576 }"
 ALWAYS = "{ default_value: { numerator: 100, denominator: HUNDRED }, runtime_key: %s }"
 
 
@@ -102,6 +103,11 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="envoy-features.yaml",
     feature_values=features,
+    origin_values=lambda ctx: {"origin_protocol": H2_CLUSTER if ctx.h2_origin else "http_protocol_options: {}"},
+    origin_h2_tuning=(
+        "explicit_http_config with http2_protocol_options in the cluster, with the 64 KiB stream and 1 MiB connection "
+        "windows of the edge best practices",
+    ),
     stores_compressed=False,
     metrics_path="/stats/prometheus",
     experimental={

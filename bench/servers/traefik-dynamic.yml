@@ -13,7 +13,7 @@ http:
     origin:
       loadBalancer:
         servers:
-          - url: "http://{{origin}}"
+          - url: "{{origin_scheme}}://{{origin}}"
 
 tls:
   options:

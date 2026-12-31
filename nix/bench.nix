@@ -56,6 +56,11 @@
         }
       );
 
+      # Apache's configure builds mod_proxy_http2 only when it is named.
+      httpd = pkgs.apacheHttpd.overrideAttrs (old: {
+        configureFlags = old.configureFlags ++ [ "--enable-proxy-http2" ];
+      });
+
       # nixpkgs stops at Traffic Server 9.2, which needs the first pcre and is marked broken for it.
       # Version 10 builds with cmake.
       trafficserver = pkgs.stdenv.mkDerivation (final: {
@@ -150,7 +155,7 @@
         envoy = pkgs.envoy-bin;
         traefik = pkgs.traefik;
         h2o = pkgs.h2o;
-        httpd = pkgs.apacheHttpd;
+        inherit httpd;
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;

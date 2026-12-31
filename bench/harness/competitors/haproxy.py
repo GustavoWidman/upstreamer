@@ -74,6 +74,14 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="haproxy-features.cfg",
     feature_values=features,
+    origin_values=lambda ctx: {
+        "origin_reuse": "\n    http-reuse always" if ctx.h2_origin else "",
+        "origin_protocol": " proto h2" if ctx.h2_origin else "",
+    },
+    origin_h2_tuning=(
+        "proto h2 on the server line",
+        "http-reuse always: with safe, the default, a connection that carries HTTP/2 serves one client session at a time",
+    ),
     stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the backend with balance roundrobin (the default is random), leastconn, "

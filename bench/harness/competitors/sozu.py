@@ -20,13 +20,15 @@ def _argv(ctx: Context) -> list[str]:
 SERVER = Server(
     name="sozu",
     tool="sozu",
-    capabilities=frozenset({C.H1, C.TLS, C.H2}),
+    capabilities=frozenset({C.H1, C.TLS, C.H2, C.H2_ORIGIN}),
     not_applicable={
         C.H3: "sozu has no QUIC listener",
         C.STATIC: NO_FILES,
     },
     feature_na={Feature.CACHE: "sozu has no response cache"},
     template="sozu.toml",
+    origin_values=lambda ctx: {"origin_protocol": "\nhttp2 = true" if ctx.h2_origin else ""},
+    origin_h2_tuning=("http2 = true on the cluster",),
     argv=_argv,
     tuning=(
         "worker_count = profile vCPUs; handle_process_affinity off (the harness pins with taskset)",

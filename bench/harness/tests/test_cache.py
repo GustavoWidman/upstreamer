@@ -31,7 +31,7 @@ def flags(scenario: str, origin_requests: int, requests: int = REQUESTS) -> list
     )
     result = loadgen.LoadResult("wrk", "", [], requests, 10.0, requests * (sc.response_bytes + 100), None,
                                 loadgen.Latency(), loadgen.Errors())
-    out = {"origin": {"requests": origin_requests, "requests_by_address": [origin_requests, 0]}, "system": {"foreign_cores": 0.0}}
+    out = {"origin": {"requests": origin_requests, "requests_by_address": [origin_requests, 0], "http2_requests": 0, "busiest_thread": 0.0}, "system": {"foreign_cores": 0.0}}
     return runner.Runner._flags(None, spec, result, IDLE, out, 0)
 
 

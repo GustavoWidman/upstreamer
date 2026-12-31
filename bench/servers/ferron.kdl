@@ -9,12 +9,12 @@
 }
 
 *:{{h1_port}} {
-    proxy "http://{{origin}}"
+    proxy "http://{{origin}}"{{origin_protocol}}
 }
 
 *:{{tls_port}} {
     tls "{{cert}}" "{{key}}"
-    proxy "http://{{origin}}"
+    proxy "http://{{origin}}"{{origin_protocol}}
 }
 
 *:{{static_port}} {

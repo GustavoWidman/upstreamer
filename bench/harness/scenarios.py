@@ -5,7 +5,7 @@ Bump a scenario's version whenever anything that changes its numbers changes
 versions.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 
@@ -17,6 +17,7 @@ class Capability(StrEnum):
     H2 = "h2"
     H3 = "h3"
     STATIC = "static"
+    H2_ORIGIN = "h2-origin"
 
 
 class Feature(StrEnum):
@@ -95,6 +96,7 @@ class Scenario:
     features: frozenset[Feature] = frozenset()
     key_header: str | None = None
     objects: int = 1
+    origin_protocol: Protocol = Protocol.H1
 
     @property
     def cached(self) -> bool:
@@ -128,16 +130,24 @@ class Scenario:
         return self.connections * self.streams
 
     @property
-    def requires(self) -> Capability:
+    def h2_origin(self) -> bool:
+        """Whether the proxy speaks HTTP/2 to the origin."""
+        return self.origin_protocol is Protocol.H2
+
+    @property
+    def requires(self) -> tuple[Capability, ...]:
+        """What the client's side of the scenario takes, then what the origin's side does."""
         if self.endpoint is Endpoint.STATIC:
-            return Capability.STATIC
-        if self.endpoint is Endpoint.H1:
-            return Capability.H1
-        return {
-            Protocol.H1: Capability.TLS,
-            Protocol.H2: Capability.H2,
-            Protocol.H3: Capability.H3,
-        }[self.protocol]
+            client = Capability.STATIC
+        elif self.endpoint is Endpoint.H1:
+            client = Capability.H1
+        else:
+            client = {
+                Protocol.H1: Capability.TLS,
+                Protocol.H2: Capability.H2,
+                Protocol.H3: Capability.H3,
+            }[self.protocol]
+        return (client, Capability.H2_ORIGIN) if self.h2_origin else (client,)
 
     @property
     def open_loop(self) -> bool:
@@ -375,6 +385,22 @@ CACHE_SCENARIOS = (
     ),
 )
 SCENARIOS |= {s.name: s for s in CACHE_SCENARIOS}
+
+ORIGIN_H2_PAIRS = ("h1", "h2-tls", "large-response", "large-upload")
+
+
+def over_h2_origin(name: str) -> Scenario:
+    """The scenario `name` with HTTP/2 between the proxy and the origin, without TLS and with prior
+    knowledge, as services that speak gRPC are reached. The load is the same, so the two compare."""
+    pair = SCENARIOS[name]
+    return replace(
+        pair, name=f"{name}-origin-h2", description=f"{pair.description}; cleartext HTTP/2 to the origin",
+        origin_protocol=Protocol.H2,
+    )
+
+
+ORIGIN_H2_SCENARIOS = tuple(over_h2_origin(name) for name in ORIGIN_H2_PAIRS)
+SCENARIOS |= {s.name: s for s in ORIGIN_H2_SCENARIOS}
 
 CHECKS = {
     s.name: s

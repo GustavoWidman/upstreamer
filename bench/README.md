@@ -35,8 +35,9 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
 `--scenarios` takes a comma list of scenarios and of these groups: `all`, `core`
-(the scenarios without proxy features), `features` (the feature scenarios and
-`h1-hdr`, their keyed reference) and `cache` (the cache scenarios).
+(the scenarios without proxy features and with HTTP/1.1 to the origin),
+`features` (the feature scenarios and `h1-hdr`, their keyed reference), `cache`
+(the cache scenarios) and `origin-h2` (those with HTTP/2 to the origin).
 
 Useful options: `--reps`, `--warmup` (s, default 3), `--duration` (s, default
 10), `--label`, `--quiet-wait` (s to wait for a quiet host before each run,
@@ -121,10 +122,17 @@ and CPU n+24 is the SMT sibling of CPU n.
 The proxy runs one thread per core. The siblings of its cores and the rest of
 its group stay idle, so no other role uses its L3 cache.
 
-The origin (`bench/origin`) is a small HTTP/1.1 server: one thread per vCPU,
-each with its own `SO_REUSEPORT` listener per address. It answers on two
-addresses (ports 18080 and 18081), the second for the scenarios that balance
-over two origins.
+The origin (`bench/origin`) is a small server for HTTP/1.1 and cleartext
+HTTP/2: one thread per vCPU, each with its own `SO_REUSEPORT` listener per
+address. It answers on two addresses (ports 18080 and 18081), the second for the
+scenarios that balance over two origins.
+
+A connection that opens with the HTTP/2 preface is served as HTTP/2. A proxy
+that multiplexes holds two or three of them, and the kernel may give them all to
+one listener, so each goes to the thread that serves the fewest. A thread
+answers 627,000 requests a second for 1 KiB on eight such connections (h2load on
+lab). The origin trusts the proxies: it reads the method and the path of a
+request and ignores what a server open to the world would refuse.
 
 - `GET /bytes/<n>` returns n bytes.
 - `GET /cache/<id>/<n>` returns n bytes with `Cache-Control: public,
@@ -133,7 +141,9 @@ over two origins.
   with the same headers.
 - Request bodies (Content-Length or chunked) are read and discarded.
 - `/__stats` reports request and byte counters, with the requests each address
-  took. The harness reads it around every measured window.
+  took and those over HTTP/2, the most connections open at once since the last
+  reading, and each thread's CPU time. The harness reads it around every measured
+  window.
 
 ### A new machine
 
@@ -744,6 +754,42 @@ Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is
 flagged `work_mismatch`.
 
+### HTTP/2 to the origin
+
+These scenarios are four of the others with HTTP/2 between the proxy and the
+origin, without TLS and with prior knowledge, as services that speak gRPC are
+reached. The client's side is the same to the last flag, so `h1-origin-h2`
+against `h1` is what the origin's protocol changes.
+
+| Scenario | Its pair |
+|---|---|
+| `h1-origin-h2` | `h1` |
+| `h2-tls-origin-h2` | `h2-tls`, HTTP/2 on both sides |
+| `large-response-origin-h2` | `large-response` |
+| `large-upload-origin-h2` | `large-upload` |
+
+| Server | HTTP/2 to the origin | Requests on one origin connection |
+|---|---|---|
+| upstreamer | `http2 = true` on the proxy step | many at once |
+| nginx | `proxy_http_version 2` | one at a time |
+| haproxy | `proto h2` on the server line, `http-reuse always` | many at once |
+| caddy | `versions h2c` in the http transport | many at once |
+| envoy | `http2_protocol_options` in the cluster | many at once |
+| traefik | an `h2c://` server URL | many at once |
+| h2o | `proxy.http2.ratio: 100` and `proxy.http2.force-cleartext: ON`. **Experimental** in its documentation | many at once |
+| httpd | `mod_proxy_http2` with an `h2c://` target. **Experimental** in its documentation | one at a time |
+| ferron | `proxy_http2_only` | one at a time |
+| sozu | `http2 = true` on the cluster | those of one client connection |
+
+lighttpd speaks only HTTP/1.1 to its backends. With haproxy's default,
+`http-reuse safe`, an origin connection serves one client connection at a time.
+On lab that cost it 26% more CPU per request in `h1-origin-h2` and 13% more in
+`h2-tls-origin-h2`.
+
+The report has the connections each server held to the origin beside its number.
+A run whose requests reached the origin over another protocol than the
+scenario's is flagged `work_mismatch`, in every scenario that proxies.
+
 ### Cache scenarios
 
 These scenarios measure how fast a server answers from its own cache. Each has
@@ -923,7 +969,9 @@ the end of the profile, and every attempt stays in the JSONL.
 ## What a record holds
 
 - Requests, req/s, bytes/s, latency p50/p99/p99.9/max/mean, errors (connect,
-  read, write, timeout, non-2xx, stream), origin request and body-byte deltas.
+  read, write, timeout, non-2xx, stream), origin request and body-byte deltas,
+  the most connections the origin had open at once and the CPU share of its
+  busiest thread.
 - Per role (proxy, origin, load generator), the cgroup CPU seconds, utilisation,
   and the idle, softirq, steal and foreign fractions of the role's vCPUs from
   `/proc/stat`.
@@ -949,7 +997,8 @@ A run is valid only without these:
   `cache-gzip`: any response off the size checked before the window), the origin's
   request count off the load generator's by more than twice the in-flight window
   plus 1% of the requests,
-  upload bytes missing at the origin, or (static) requests reaching the origin.
+  upload bytes missing at the origin, requests at the origin over another protocol
+  than the scenario's, or (static) requests reaching the origin.
   For `idle-tls`: fewer than 10,000 connections answered. One closed during the
   hold counts under `errors`.
 - `cache_missed`: in a cache scenario, the origin saw more than one in a
@@ -975,7 +1024,8 @@ These are notes and leave a run valid:
 
 - `proxy_below_saturation`: the proxy's vCPUs were over 10% idle in closed loop,
   so the proxy was not the limiter.
-- `origin_saturated`: the origin's vCPUs were under 20% idle.
+- `origin_saturated`: the origin's vCPUs were under 20% idle, or one of its threads
+  used over 80% of its own.
 - `loadgen_lagged`: `bench/client` sent later than it aims to.
 - `reordered`: TCP segments overtook each other on a path that lost none
   ([Network paths](#network-paths)).
@@ -1066,6 +1116,7 @@ follows its length, not its requests.
 |---|---|---|---|
 | `h1`, `h1-tls`, `h1-all` | 200 | `tls-handshake` | 50 |
 | `h2-tls`, `static-h2`, `h3` | 200 | `large-response`, `large-response-h3`, `large-upload` | 40 |
+| `h1-origin-h2` | 200 | `large-response-origin-h2` | 40 |
 | `idle-tls` | 500 connections | | |
 
 aws-lc's CPU jitter entropy source samples the clock until it has jittered

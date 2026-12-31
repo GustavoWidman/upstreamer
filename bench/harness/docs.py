@@ -15,7 +15,7 @@ from pathlib import Path
 from . import charts, report
 from . import topology as t
 from .network import PATHS
-from .scenarios import CACHE_OBJECTS, SCENARIOS
+from .scenarios import CACHE_OBJECTS, ORIGIN_H2_PAIRS, SCENARIOS, over_h2_origin
 from .servers import registry
 from .upstreamer import CONTROLS, COPY, ON_DISK, OURS, SLOWED, SLOWED_BY
 
@@ -152,6 +152,24 @@ def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
     return lines
 
 
+def origin_h2_section(summary: dict, profile: str = "fleet") -> list[str]:
+    groups = {g["scenario"]: g for g in summary.get("groups", [])
+              if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
+    titles = {"h1": "http/1.1 without tls", **dict(charts.SCENARIOS)}
+    rows = []
+    for pair in ORIGIN_H2_PAIRS:
+        g = groups.get(over_h2_origin(pair).name)
+        if g:
+            rows.append(_compared(_sentence(titles[pair]), _results(g)))
+    rows = [r for r in rows if r]
+    if not rows:
+        return []
+    return ["## HTTP/2 to the origin", "",
+            "Four of the tests above once more, with the proxy speaking HTTP/2 without TLS to the origin, as services "
+            "that speak gRPC need. The name of each row is what the client does. Requests per second.", "",
+            *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
+
+
 def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
     cells = {(c["path"], c["protocol"]): c for c in summary.get("mix", []) if c["profile"] == profile}
     groups = {g["scenario"]: g for g in summary.get("groups", [])
@@ -212,7 +230,8 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
                                               ["load generator", t.cpuranges(layout.loadgen)]]),
              machine.roles, "",
              "Every server presents the same ECDSA P-256 certificate over TLS 1.3, and every proxy forwards to the "
-             "same origin, a small HTTP/1.1 server in `bench/origin` that answers with the number of bytes asked for. "
+             "same origin, a small server in `bench/origin` that speaks HTTP/1.1 and HTTP/2 and answers with the number "
+             "of bytes asked for. "
              "Each competitor runs the settings its vendor documents for production, and "
              "`nix run .#bench -- tuning` prints them with their sources.", "",
              "The upstreamer measured is the nix package. The Linux programs of a release are the same code linked "
@@ -414,6 +433,8 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
                      f"{cpu:,.1f}" if cpu and s != "direct" else ""])
         if SCENARIOS[g["scenario"]].encoding:
             rows[-1].append(f"{v['body_bytes_median']:,.0f}")
+        if SCENARIOS[g["scenario"]].h2_origin:
+            rows[-1].append(f"{v['origin_connections_median']:,.0f}")
     return rows, used
 
 
@@ -441,6 +462,8 @@ def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]
             lines += _table(["server", "proxy memory (PSS)", "lowest", "highest", "per connection"], "lrrrr", rows)
         elif scenario.encoding:
             lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req", "body, bytes"], "lrrrrrr", rows)
+        elif scenario.h2_origin:
+            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req", "origin connections"], "lrrrrrr", rows)
         else:
             lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req"], "lrrrrr", rows)
         for mark, text in MARKS.items():
@@ -511,6 +534,7 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
              "`bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each "
              "competitor is configured.", ""]
     lines += comparison_section(summary)
+    lines += origin_h2_section(summary)
     lines += cache_section(summary)
     lines += machine_section(summary, build)
     lines += paths_section(summary)

@@ -235,6 +235,12 @@ def cache_missed(origin_requests: int, requests: int) -> bool:
     return origin_requests > CACHE_ORIGIN_SHARE_MAX * requests
 
 
+def wrong_origin_protocol(scenario: Scenario, requests: int, http2: int, slack: float = 0) -> bool:
+    """Whether the origin's `requests`, `http2` of them over HTTP/2, came over another protocol
+    than the scenario's."""
+    return abs(http2 - (requests if scenario.h2_origin else 0)) > slack
+
+
 def judge_answers(answers: list[dict], page: bytes, encoding: str) -> dict:
     """What a server answers in a scenario with an encoding: the size of its compressed body and
     its headers. Raises unless every answer is a 200 that names the encoding and unpacks to the
@@ -593,7 +599,12 @@ class Runner:
                 "requests": origin_requests,
                 "body_bytes_in": o_after["body_bytes_in"] - o_before["body_bytes_in"],
                 "body_bytes_out": o_after["body_bytes_out"] - o_before["body_bytes_out"],
+                "http2_requests": o_after["http2_requests"] - o_before["http2_requests"],
                 "connections": o_after["connections"] - o_before["connections"],
+                "connections_peak": o_after["connections_peak"],
+                "busiest_thread": max(
+                    a - b for a, b in zip(o_after["thread_cpu_us"], o_before["thread_cpu_us"])
+                ) / 1e6 / window,
                 "requests_by_address": [
                     a - b for a, b in zip(o_after["requests_by_listener"], o_before["requests_by_listener"])
                 ],
@@ -639,6 +650,8 @@ class Runner:
                 flags.append("work_mismatch")
             if sc.request_bytes and out["origin"]["body_bytes_in"] < result.requests * sc.request_bytes * 0.99:
                 flags.append("work_mismatch")
+            if wrong_origin_protocol(sc, origin_requests, out["origin"]["http2_requests"], slack):
+                flags.append("work_mismatch")
         elif origin_requests > 10:
             flags.append("work_mismatch")
         if sc.balanced and origin_requests:
@@ -650,7 +663,7 @@ class Runner:
                 flags.append("work_mismatch")
         if usage["loadgen"]["idle_frac"] < LOADGEN_IDLE_MIN and spec.mode == "closed":
             flags.append("loadgen_saturated")
-        if usage["origin"]["idle_frac"] < ORIGIN_IDLE_MIN:
+        if usage["origin"]["idle_frac"] < ORIGIN_IDLE_MIN or out["origin"]["busiest_thread"] > 1 - ORIGIN_IDLE_MIN:
             flags.append("origin_saturated")
         if out["system"]["foreign_cores"] > spec.profile.foreign_cores_max:
             flags.append("foreign_load")

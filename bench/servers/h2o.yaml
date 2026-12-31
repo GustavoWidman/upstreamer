@@ -9,7 +9,7 @@ http1-request-timeout: 75
 http1-request-io-timeout: 75
 http2-idle-timeout: 75
 
-proxy.timeout.keepalive: 60000
+proxy.timeout.keepalive: 60000{{origin_protocol}}
 
 hosts:
   "h1":

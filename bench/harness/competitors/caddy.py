@@ -63,6 +63,8 @@ SERVER = Server(
     feature_na={F.LIMIT_CLIENT: NO_LIMIT, F.LIMIT_CONST: NO_LIMIT},
     feature_template="Caddyfile-features",
     feature_values=features,
+    origin_values=lambda ctx: {"origin_versions": "h2c" if ctx.h2_origin else "1.1"},
+    origin_h2_tuning=("reverse_proxy transport http versions h2c, the rest of the transport as for HTTP/1.1",),
     stores_compressed=True,
     feature_tuning=(
         "cache: caddy has no cache of its own; the cache scenarios run a build of the same version with the Caddy project's "
