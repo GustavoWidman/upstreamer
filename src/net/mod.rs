@@ -75,6 +75,10 @@ impl Polled {
         sock.set_tcp_nodelay(true)?;
         #[cfg(any(target_os = "linux", target_os = "epitaph"))]
         search_every_port(&sock);
+        // macOS cuts the urgent pointer that it sends to 16 bits. With over 64 KiB queued ahead of
+        // an urgent byte, a receiver that takes that byte out of the stream takes others too.
+        #[cfg(target_vendor = "apple")]
+        sock.set_out_of_band_inline(true)?;
         match sock.connect(&addr.into()) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
