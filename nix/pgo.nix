@@ -51,12 +51,14 @@ pkgs.runCommand "upstreamer.profdata"
       ],
       "forwards": [
         { "name": "tcp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18080" },
-        { "name": "udp", "protocol": "udp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18443" }
+        { "name": "http3", "protocol": "udp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18443" },
+        { "name": "udp", "protocol": "udp", "listen": ["127.0.0.1:18091"], "to": "127.0.0.1:18085",
+          "timeouts": { "idle": "1s" } }
       ]
     }
     EOF
 
-    bench-origin --listen 127.0.0.1:18080 --threads 2 &
+    bench-origin --listen 127.0.0.1:18080 --udp 127.0.0.1:18085 --threads 2 &
     origin=$!
     upstreamer run --config upstreamer.json &
     proxy=$!
@@ -104,6 +106,23 @@ pkgs.runCommand "upstreamer.profdata"
     load 5000 -c16 --h1 -d upload http://127.0.0.1:18090/bytes/2
     load 100000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18090/bytes/1024
     load 2500 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18090/bytes/1048576
+
+    # Datagrams: one at a time from one client and from many, in runs, in long answers to a short
+    # question, and from clients that ask only once.
+    datagrams() {
+      log=$(bench-forward "$@" --to 127.0.0.1:18091 --threads 2)
+      echo "$log"
+      if ! grep -Eq '"answered":[0-9]{4,},.*"wrong":0,' <<< "$log"; then
+        echo "training load failed: bench-forward $*" >&2
+        exit 1
+      fi
+    }
+    datagrams rounds --duration 2 --clients 1
+    datagrams rounds --duration 3 --clients 64
+    datagrams rounds --duration 2 --clients 16 --messages 16
+    datagrams rounds --duration 2 --clients 8 --messages 16 --bytes 1400
+    datagrams rounds --duration 2 --clients 8 --answers 45 --answer-bytes 1400
+    datagrams arrivals --duration 4 --rate 4000
 
     # Browsers: a connection for a few requests, each with the header fields a browser sends.
     # The connections open over some seconds: h2load would open all of them at once.
