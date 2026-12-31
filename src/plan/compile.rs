@@ -1,6 +1,7 @@
 mod acme;
 mod auth;
 mod cache;
+mod forward;
 mod key;
 mod labels;
 mod limit;
@@ -72,7 +73,8 @@ pub(crate) fn compile(
     for (i, site) in config.sites.iter().enumerate() {
         sites.push(c.site(site, &config.listen, &format!("/sites/{i}")));
     }
-    let derived = c.listeners(config, &mut sites);
+    let mut derived = c.listeners(config, &mut sites);
+    let tcp = c.forwards(&config.forwards, &mut derived.listeners);
     c.observe(&mut sites);
     c.limits(&config.limits);
     let identity = c.identity();
@@ -93,6 +95,7 @@ pub(crate) fn compile(
         workers: config.workers,
         listeners: derived.listeners.into(),
         sites: sites.into(),
+        tcp: tcp.into(),
         origins: origins.into(),
         pools: pools.into(),
         sources: sources.into(),
@@ -1407,6 +1410,7 @@ pub(crate) fn kind_name(kind: ListenerKind) -> &'static str {
         ListenerKind::Http => "http",
         ListenerKind::Https => "https",
         ListenerKind::Quic => "quic",
+        ListenerKind::Tcp => "tcp",
     }
 }
 
@@ -1571,14 +1575,13 @@ fn path_patterns(patterns: &[String]) -> Result<Option<PathPatterns>, (usize, St
     }))
 }
 
-struct Origin {
-    https: bool,
+struct Address {
     host: Box<str>,
     port: u16,
     addr: OriginAddr,
 }
 
-fn parse_origin(to: &str) -> Result<Origin, String> {
+fn parse_origin(to: &str) -> Result<(bool, Address), String> {
     let bad = |why: &str| format!("upstream {to:?}: {why}");
     let (https, rest) = match to.split_once("://") {
         Some((s, rest)) if s.eq_ignore_ascii_case("http") => (false, rest),
@@ -1594,47 +1597,45 @@ fn parse_origin(to: &str) -> Result<Origin, String> {
     if authority.contains('@') {
         return Err(bad("an upstream has no user info"));
     }
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, after) = v6.split_once(']').ok_or_else(|| bad("unclosed `[`"))?;
+    let address = parse_address(authority, Some(if https { 443 } else { 80 }));
+    Ok((https, address.map_err(bad)?))
+}
+
+fn parse_address(address: &str, default_port: Option<u16>) -> Result<Address, &'static str> {
+    let (host, port) = if let Some(v6) = address.strip_prefix('[') {
+        let (h, after) = v6.split_once(']').ok_or("unclosed `[`")?;
         (h, after.strip_prefix(':'))
     } else {
-        match authority.rsplit_once(':') {
+        match address.rsplit_once(':') {
             Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
+            None => (address, None),
         }
     };
     let port = match port {
-        None => {
-            if https {
-                443
-            } else {
-                80
-            }
-        }
+        None => default_port.ok_or("no port")?,
         Some(p) => p
             .parse::<u16>()
             .ok()
             .filter(|&p| p != 0)
-            .ok_or_else(|| bad("not a port"))?,
+            .ok_or("not a port")?,
     };
     if host.is_empty() {
-        return Err(bad("no host"));
+        return Err("no host");
     }
     let addr = match host.parse::<IpAddr>() {
         Ok(ip) => OriginAddr::Ip(SocketAddr::new(ip, port)),
-        Err(_) if authority.starts_with('[') => return Err(bad("not an IPv6 address")),
+        Err(_) if address.starts_with('[') => return Err("not an IPv6 address"),
         Err(_) => {
             if !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
             {
-                return Err(bad("not a host name"));
+                return Err("not a host name");
             }
             OriginAddr::Name
         }
     };
-    Ok(Origin {
-        https,
+    Ok(Address {
         host: host.to_ascii_lowercase().into(),
         port,
         addr,
@@ -1669,7 +1670,7 @@ fn describe(w: &Where) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{KeyPlan, OriginId, Target};
+    use crate::plan::{KeyPlan, OriginId, OriginProtocol, Target};
     use std::collections::HashMap;
 
     struct Files(HashMap<PathBuf, String>);
@@ -1807,13 +1808,13 @@ mod tests {
 
     #[test]
     fn origins() {
-        let o = parse_origin("http://127.0.0.1:7979").unwrap();
-        assert!(!o.https);
+        let (https, o) = parse_origin("http://127.0.0.1:7979").unwrap();
+        assert!(!https);
         assert!(matches!(o.addr, OriginAddr::Ip(a) if a == "127.0.0.1:7979".parse().unwrap()));
-        let o = parse_origin("https://[::1]").unwrap();
+        let (_, o) = parse_origin("https://[::1]").unwrap();
         assert_eq!(o.port, 443);
         assert!(matches!(o.addr, OriginAddr::Ip(a) if a == "[::1]:443".parse().unwrap()));
-        let o = parse_origin("http://Storage:9000/").unwrap();
+        let (_, o) = parse_origin("http://Storage:9000/").unwrap();
         assert_eq!(&*o.host, "storage");
         assert!(matches!(o.addr, OriginAddr::Name));
         for bad in [
@@ -2220,8 +2221,8 @@ mod tests {
             &[],
         )
         .unwrap();
-        let http2: Vec<bool> = plan.origins.iter().map(|origin| origin.http2).collect();
-        assert_eq!(http2, [false, true]);
+        let protocols: Vec<_> = plan.origins.iter().map(|o| o.protocol).collect();
+        assert_eq!(protocols, [OriginProtocol::Http1, OriginProtocol::Http2]);
     }
 
     #[test]

@@ -152,7 +152,9 @@ impl<'a> Account<'a> {
         out.put(&[match self.listener.kind {
             ListenerKind::Http => HTTP,
             ListenerKind::Https => HTTPS,
-            ListenerKind::Quic => return Err(Malformed::Invalid("listener")),
+            ListenerKind::Quic | ListenerKind::Tcp => {
+                return Err(Malformed::Invalid("listener"));
+            }
         }]);
         put_addr(out, self.listener.addr);
         let Origin {

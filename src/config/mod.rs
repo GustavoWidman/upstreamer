@@ -1,6 +1,7 @@
 pub(crate) mod acme;
 pub(crate) mod auth;
 pub(crate) mod cache;
+pub(crate) mod forward;
 pub(crate) mod toml;
 pub(crate) mod trust;
 
@@ -32,7 +33,10 @@ pub(crate) struct Config {
     pub acme: Option<acme::AcmeSettings>,
     #[serde(default)]
     pub cache: Option<cache::StoreSettings>,
+    #[serde(default)]
     pub sites: Vec<Site>,
+    #[serde(default)]
+    pub forwards: Vec<forward::Forward>,
 }
 
 fn yes() -> bool {

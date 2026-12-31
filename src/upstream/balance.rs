@@ -23,6 +23,14 @@ impl PoolLocal {
         }
     }
 
+    /// The state of a pool whose next pick is the `turn`th.
+    pub fn at(turn: u32) -> PoolLocal {
+        PoolLocal {
+            cursor: Cell::new(turn),
+            rng: Cell::new(1),
+        }
+    }
+
     #[inline]
     fn random(&self) -> u64 {
         let mut x = self.rng.get();
@@ -35,35 +43,43 @@ impl PoolLocal {
 }
 
 #[derive(Clone, Copy)]
-struct Pass {
+pub(crate) struct Pass {
     ejected_ok: bool,
     tried_ok: bool,
 }
 
-const PASSES: [Pass; 4] = [
-    Pass {
-        ejected_ok: false,
-        tried_ok: false,
-    },
-    Pass {
-        ejected_ok: false,
-        tried_ok: true,
-    },
-    Pass {
-        ejected_ok: true,
-        tried_ok: false,
-    },
-    Pass {
-        ejected_ok: true,
-        tried_ok: true,
-    },
-];
+/// What a pick looks for, and then what it makes do with.
+type Passes = [Pass; 4];
+
+const BEST: Pass = Pass {
+    ejected_ok: false,
+    tried_ok: false,
+};
+const TRIED: Pass = Pass {
+    tried_ok: true,
+    ..BEST
+};
+const EJECTED: Pass = Pass {
+    ejected_ok: true,
+    ..BEST
+};
+const ANY: Pass = Pass {
+    ejected_ok: true,
+    tried_ok: true,
+};
+
+/// A request can fail at an origin that is fine, so that one is asked again before one that is out.
+const FOR_A_REQUEST: Passes = [BEST, TRIED, EJECTED, ANY];
+/// An origin that has just refused a connection refuses the next one too. One that is out may be
+/// back.
+pub(crate) const FOR_A_CONNECTION: Passes = [BEST, EJECTED, TRIED, ANY];
 
 struct Candidates<'a> {
     members: &'a Members,
     upstreams: &'a Upstreams,
     tried: &'a Tried,
     now: u32,
+    passes: Passes,
 }
 
 impl Candidates<'_> {
@@ -78,10 +94,12 @@ impl Candidates<'_> {
     }
 }
 
-/// What a pick goes by beside the pool: how much each origin has to do, and the hash of a key.
+/// What a pick goes by beside the pool: how much each origin has to do, the hash of a key, and
+/// which origins it falls back on.
 pub(crate) struct Demand<L, H> {
     pub load: L,
     pub hash: H,
+    pub passes: Passes,
 }
 
 #[inline]
@@ -93,6 +111,7 @@ pub(crate) fn of_request<'a>(
     Demand {
         load: move |id| local.in_flight(id, epoch),
         hash: move |key: &KeyPlan| crate::key::hash(key, ex, crate::key::FIXED_SEED),
+        passes: FOR_A_REQUEST,
     }
 }
 
@@ -110,12 +129,13 @@ where
     L: Fn(OriginId) -> u32,
     H: FnOnce(&KeyPlan) -> Option<u64>,
 {
-    let Demand { load, hash } = demand;
+    let Demand { load, hash, passes } = demand;
     let c = Candidates {
         members,
         upstreams,
         tried,
         now,
+        passes,
     };
     let index = match (&pool.balance, &members.select) {
         (BalancePlan::Hash(key), Select::Maglev { table, fallback }) => match hash(key) {
@@ -141,7 +161,7 @@ fn sequence(c: &Candidates<'_>, state: &PoolLocal, seq: &[u16]) -> Option<u16> {
     if cursor >= n {
         cursor %= n;
     }
-    for pass in PASSES {
+    for pass in c.passes {
         let mut at = cursor;
         for _ in 0..n {
             let i = seq[at];
@@ -184,8 +204,7 @@ fn p2c(
         .map(|k| seq[(from + k) % len])
         .find(|&x| x != a)
         .unwrap_or(a);
-    let pass = PASSES[0];
-    let (ok_a, ok_b) = (c.ok(a, pass), b != a && c.ok(b, pass));
+    let (ok_a, ok_b) = (c.ok(a, BEST), b != a && c.ok(b, BEST));
     match (ok_a, ok_b) {
         (true, true) => {
             let load = |i: u16| {
@@ -209,7 +228,7 @@ fn least(c: &Candidates<'_>, load: impl Fn(OriginId) -> u32, state: &PoolLocal) 
     }
     let start = state.cursor.get() as usize % n;
     state.cursor.set(((start + 1) % n) as u32);
-    for pass in PASSES {
+    for pass in c.passes {
         let mut best: Option<(u16, (u32, u16))> = None;
         for i in (start..n).chain(0..start) {
             let weight = c.members.weights[i];
@@ -239,7 +258,7 @@ fn hashed(c: &Candidates<'_>, table: &[u16], hash: u64) -> Option<u16> {
         let probe = h.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let slot = ((u128::from(probe) * u128::from(size)) >> 64) as usize;
         let member = table[slot];
-        if c.ok(member, PASSES[0]) {
+        if c.ok(member, BEST) {
             return Some(member);
         }
     }
@@ -585,26 +604,45 @@ mod tests {
         assert_eq!(one.pick_with(&only, 0), Some(OriginId(0)));
     }
 
+    fn eject(p: &Pool, i: u16) {
+        let local = crate::proxy::pool::OriginLocal::default();
+        let passive = crate::plan::PassivePlan {
+            max_fails: 1,
+            cooldown: 10,
+        };
+        crate::upstream::health::observe(
+            p.up.origin(OriginId(i)),
+            &local,
+            Some(&passive),
+            crate::upstream::health::Outcome::Failed,
+            0,
+        );
+    }
+
+    #[test]
+    fn a_connection_goes_to_an_ejected_origin_before_one_that_refused_it() {
+        for balance in ["roundRobin", "leastRequests"] {
+            let mut p = pool(urls(2), balance.into());
+            eject(&p, 1);
+            let tried: Tried = [OriginId(0)].into_iter().collect();
+            assert_eq!(p.pick_with(&tried, 0), Some(OriginId(0)), "a request");
+            let demand = Demand {
+                load: |_| 0,
+                hash: |_: &KeyPlan| None,
+                passes: FOR_A_CONNECTION,
+            };
+            let plan = &p.plan.pools[usize::from(p.id.0)];
+            let next = pick(plan, p.up.members(p.id), &p.up, &p.state, demand, &tried, 0);
+            assert_eq!(next, Some(OriginId(1)), "a connection");
+        }
+    }
+
     #[test]
     fn probe_down_members_are_never_picked_and_ejected_ones_only_when_all_are() {
         let mut p = pool(urls(3), "roundRobin".into());
         p.health(0).set_probe(true);
         assert_eq!(p.counts(300), [0, 150, 150]);
 
-        let local = crate::proxy::pool::OriginLocal::default();
-        let passive = crate::plan::PassivePlan {
-            max_fails: 1,
-            cooldown: 10,
-        };
-        let eject = |p: &Pool, i: u16| {
-            crate::upstream::health::observe(
-                p.up.origin(OriginId(i)),
-                &local,
-                Some(&passive),
-                crate::upstream::health::Outcome::Failed,
-                0,
-            )
-        };
         eject(&p, 1);
         assert_eq!(p.counts(10), [0, 0, 10]);
         eject(&p, 2);

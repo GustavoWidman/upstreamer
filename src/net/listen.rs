@@ -1,4 +1,3 @@
-use crate::net::Socket;
 use crate::plan::{ListenerKey, ListenerKind};
 use socket2::{Domain, Protocol, SockAddr, TcpKeepalive, Type};
 use std::io;
@@ -23,7 +22,7 @@ pub(crate) enum SocketKind {
 impl SocketKind {
     pub fn of(kind: ListenerKind) -> SocketKind {
         match kind {
-            ListenerKind::Http | ListenerKind::Https => SocketKind::Tcp,
+            ListenerKind::Http | ListenerKind::Https | ListenerKind::Tcp => SocketKind::Tcp,
             ListenerKind::Quic => SocketKind::Udp,
         }
     }
@@ -48,23 +47,29 @@ pub(crate) fn bind(addr: SocketAddr, kind: ListenerKind) -> io::Result<OwnedFd> 
         sock.set_only_v6(true)?;
     }
     sock.bind(&addr.into())?;
-    tune(&sock, transport)?;
+    tune(&sock, kind)?;
     Ok(sock.into())
 }
 
 /// Sets the options of a bound socket, and calls `listen` for TCP. Every option can be set again on
 /// a socket that already listens, which gives an inherited socket this build's values.
-fn tune(sock: &socket2::Socket, transport: SocketKind) -> io::Result<()> {
-    match transport {
+fn tune(sock: &socket2::Socket, kind: ListenerKind) -> io::Result<()> {
+    match SocketKind::of(kind) {
         SocketKind::Tcp => {
             // Accepted sockets inherit these from the listener, so accept costs no setsockopt.
             sock.set_tcp_nodelay(true)?;
             sock.set_tcp_keepalive(&keepalive())?;
             #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             {
-                setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1)?;
+                // Behind a forward the server may be the one that speaks first, and may not bear
+                // the repeated first bytes that Fast Open allows.
+                let (defer, fastopen) = match kind {
+                    ListenerKind::Tcp => (0, 0),
+                    _ => (1, FASTOPEN_QUEUE),
+                };
+                setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, defer)?;
                 // Best effort: the sysctl may disable server-side Fast Open.
-                let _ = setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, FASTOPEN_QUEUE);
+                let _ = setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, fastopen);
             }
             sock.listen(BACKLOG)
         }
@@ -119,9 +124,9 @@ impl Inherited {
         self.transport == SocketKind::of(key.kind) && self.addr == key.addr
     }
 
-    pub fn adopt(self) -> io::Result<OwnedFd> {
+    pub fn adopt(self, kind: ListenerKind) -> io::Result<OwnedFd> {
         let sock = socket2::Socket::from(self.fd);
-        tune(&sock, self.transport)?;
+        tune(&sock, kind)?;
         Ok(sock.into())
     }
 }
@@ -138,7 +143,7 @@ impl Inherited {
     }
 }
 
-fn keepalive() -> TcpKeepalive {
+pub(crate) fn keepalive() -> TcpKeepalive {
     TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
         .with_interval(KEEPALIVE_INTERVAL)
@@ -201,7 +206,10 @@ impl Listener {
             fd: crate::net::register(fd)?,
         })
     }
-    pub async fn accept(&self) -> io::Result<(Socket, SocketAddr)> {
+    pub async fn accept<S>(
+        &self,
+        wrap: fn(OwnedFd) -> io::Result<S>,
+    ) -> io::Result<(S, SocketAddr)> {
         loop {
             let mut guard = self.fd.readable().await?;
             match accept(guard.get_inner().as_raw_fd()) {
@@ -209,7 +217,7 @@ impl Listener {
                     let remote = addr
                         .as_socket()
                         .ok_or_else(|| io::Error::other("accepted a non-IP peer"))?;
-                    return Ok((Socket::from_fd(fd)?, remote));
+                    return Ok((wrap(fd)?, remote));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -261,6 +269,7 @@ fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Socket;
     use std::io::Write;
 
     #[test]
@@ -278,7 +287,7 @@ mod tests {
             let listener = Listener::new(key, fd).unwrap();
             let mut client = std::net::TcpStream::connect(addr).unwrap();
             client.write_all(b"G").unwrap();
-            let (sock, remote) = listener.accept().await.unwrap();
+            let (sock, remote) = listener.accept(Socket::from_fd).await.unwrap();
             assert_eq!(remote, client.local_addr().unwrap());
             let fd = sock.fd();
             let opts = socket2::SockRef::from(&fd);
@@ -357,7 +366,7 @@ mod tests {
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         client.write_all(b"G").unwrap();
         drop(first);
-        let fd = handed.adopt().unwrap();
+        let fd = handed.adopt(ListenerKind::Http).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -368,7 +377,7 @@ mod tests {
                 kind: ListenerKind::Http,
             };
             let listener = Listener::new(key, fd).unwrap();
-            let (sock, remote) = listener.accept().await.unwrap();
+            let (sock, remote) = listener.accept(Socket::from_fd).await.unwrap();
             assert_eq!(remote, client.local_addr().unwrap());
             let fd = sock.fd();
             assert!(

@@ -1,7 +1,8 @@
 use super::Hub;
 use crate::exchange::{AuthResult, CacheResult};
+use crate::forward::flow::Bytes;
 use crate::msg::Status;
-use crate::plan::{Action, Block, ListenerKey, OriginId, Plan, RouteSlot};
+use crate::plan::{Action, Block, ListenerKey, OriginId, Plan, RouteSlot, TcpPlan};
 use crate::upstream::Upstreams;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -553,11 +554,94 @@ impl ConnCounters {
     }
 }
 
+pub(crate) mod forward {
+    pub const CONNECTED: usize = 0;
+    pub const FAILED: usize = 1;
+    pub const OPEN: usize = 2;
+    pub const TO_ORIGIN: usize = 3;
+    pub const TO_CLIENT: usize = 4;
+    pub const LEN: usize = 5;
+    pub const SERIES: usize = 5;
+}
+
+#[derive(Default)]
+pub(crate) struct Forwards {
+    by_name: RefCell<Vec<(Arc<str>, Rc<ForwardCounters>)>>,
+}
+
+impl Forwards {
+    pub fn of(&self, name: &Arc<str>) -> Rc<ForwardCounters> {
+        let mut all = self.by_name.borrow_mut();
+        if let Some((_, counters)) = all.iter().find(|(known, _)| known == name) {
+            return counters.clone();
+        }
+        let counters = Rc::<ForwardCounters>::default();
+        all.push((name.clone(), counters.clone()));
+        counters
+    }
+
+    /// A forward of the config is there from the start, with zeros.
+    fn copy_into(&self, plans: &[TcpPlan], out: &mut Vec<(Arc<str>, [u64; forward::LEN])>) {
+        for plan in plans {
+            self.of(&plan.name);
+        }
+        out.clear();
+        for (name, counters) in self.by_name.borrow().iter() {
+            out.push((name.clone(), counters.values()));
+        }
+    }
+}
+
+/// What one core counted for a forward. A connection keeps a handle on it, so counting its bytes
+/// is an addition.
+#[derive(Default)]
+pub(crate) struct ForwardCounters {
+    connected: Cell<u64>,
+    failed: Cell<u64>,
+    open: Cell<u64>,
+    pub bytes: Bytes,
+}
+
+impl ForwardCounters {
+    pub fn connected(self: &Rc<Self>) -> OpenForward {
+        add(&self.connected, 1);
+        self.opened()
+    }
+
+    pub fn opened(self: &Rc<Self>) -> OpenForward {
+        add(&self.open, 1);
+        OpenForward(self.clone())
+    }
+
+    pub fn failed(&self) {
+        add(&self.failed, 1);
+    }
+
+    fn values(&self) -> [u64; forward::LEN] {
+        let mut out = [0; forward::LEN];
+        out[forward::CONNECTED] = self.connected.get();
+        out[forward::FAILED] = self.failed.get();
+        out[forward::OPEN] = self.open.get();
+        out[forward::TO_ORIGIN] = self.bytes.to_origin.get();
+        out[forward::TO_CLIENT] = self.bytes.to_client.get();
+        out
+    }
+}
+
+pub(crate) struct OpenForward(Rc<ForwardCounters>);
+
+impl Drop for OpenForward {
+    fn drop(&mut self) {
+        self.0.open.set(self.0.open.get() - 1);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Published {
     pub series: Vec<(Key, Box<[u64]>)>,
     version: u64,
     pub conns: Vec<(ListenerKey, [u64; conn::LEN])>,
+    pub forwards: Vec<(Arc<str>, [u64; forward::LEN])>,
     pub in_flight: Vec<(Arc<str>, u32)>,
 }
 
@@ -573,6 +657,8 @@ pub(crate) fn publish(core: &crate::runtime::Core) {
     let mut published = slot.lock().unwrap_or_else(|e| e.into_inner());
     retired.publish(&counters.layout, core.clock.mono.get(), &mut published);
     core.connections.copy_into(&mut published.conns);
+    core.forwards
+        .copy_into(&snap.plan.tcp, &mut published.forwards);
     published.in_flight.clear();
     let epoch = snap.upstreams.epoch;
     for (i, origin) in snap.upstreams.origins().iter().enumerate() {

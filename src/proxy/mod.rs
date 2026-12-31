@@ -15,7 +15,7 @@ use crate::msg::{Known, Method, ResponseHead, Status, Version};
 use crate::net::buf::{Lender, SMALL};
 use crate::net::{Socket, Transport};
 use crate::pipeline::Response;
-use crate::plan::{OriginAddr, OriginId, PoolId, ProxyPlan, Target};
+use crate::plan::{OriginAddr, OriginId, OriginProtocol, PoolId, ProxyPlan, Target};
 use crate::proto::h1::client;
 use crate::proto::h1::codec::{self, Limits, OutFraming, Parsed};
 use crate::runtime::{Core, CoreSnapshot, out_of_resources};
@@ -800,10 +800,7 @@ async fn connect(
     id: OriginId,
 ) -> Result<UpstreamIo, ProxyError> {
     let up = &upstreams.origin(id).spec;
-    let (sock, addr) = match up.addr {
-        OriginAddr::Ip(addr) => (Socket::connect(addr).await.map_err(ProxyError::Dial)?, addr),
-        OriginAddr::Name => connect_named(core, upstreams, id).await?,
-    };
+    let (sock, addr) = reach(core, upstreams, id, Socket::connect).await?;
     let Some(tls) = &up.tls else {
         return Ok(UpstreamIo::Plain(Transport::Plain(sock)));
     };
@@ -812,11 +809,12 @@ async fn connect(
             .map_err(|e| ProxyError::Tls(io::Error::other(e)))?,
         None => ServerName::IpAddress(addr.ip().into()),
     };
-    let config = core.upstreams.client_tls(tls.verify, up.http2);
+    let http2 = up.protocol == OriginProtocol::Http2;
+    let config = core.upstreams.client_tls(tls.verify, http2);
     let stream = tls::ClientStream::connect(sock, config, name)
         .await
         .map_err(ProxyError::Tls)?;
-    if up.http2 && !stream.chose_h2() {
+    if http2 && !stream.chose_h2() {
         return Err(ProxyError::Tls(io::Error::other(
             "it did not choose `h2` by ALPN",
         )));
@@ -824,11 +822,24 @@ async fn connect(
     Ok(UpstreamIo::Tls(Box::new(stream)))
 }
 
-async fn connect_named(
+pub(crate) async fn reach<S>(
     core: &Core,
     upstreams: &Upstreams,
     id: OriginId,
-) -> Result<(Socket, SocketAddr), ProxyError> {
+    connect: impl AsyncFn(SocketAddr) -> io::Result<S>,
+) -> Result<(S, SocketAddr), ProxyError> {
+    match upstreams.origin(id).spec.addr {
+        OriginAddr::Ip(addr) => Ok((connect(addr).await.map_err(ProxyError::Dial)?, addr)),
+        OriginAddr::Name => connect_named(core, upstreams, id, connect).await,
+    }
+}
+
+async fn connect_named<S>(
+    core: &Core,
+    upstreams: &Upstreams,
+    id: OriginId,
+    connect: impl AsyncFn(SocketAddr) -> io::Result<S>,
+) -> Result<(S, SocketAddr), ProxyError> {
     let (up, epoch) = (&upstreams.origin(id).spec, upstreams.epoch);
     let addrs = match core.upstreams.resolved(id, epoch) {
         Some(addrs) => addrs,
@@ -844,7 +855,7 @@ async fn connect_named(
     };
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     for (i, &addr) in addrs.iter().enumerate() {
-        match Socket::connect(addr).await {
+        match connect(addr).await {
             Ok(sock) => {
                 let mut addrs = addrs.clone();
                 addrs.swap(0, i);

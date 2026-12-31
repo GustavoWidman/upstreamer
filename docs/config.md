@@ -14,6 +14,7 @@ it is in, and for TOML the line and column.
 - [Templates](#templates)
 - [Actions](#actions)
 - [Proxying, balancing and health](#proxying-balancing-and-health)
+- [Forwards](#forwards)
 - [Response cache](#response-cache)
 - [Forward auth](#forward-auth)
 - [Basic auth](#basic-auth)
@@ -47,7 +48,7 @@ routes = [{ proxy = "http://127.0.0.1:3000" }]
 ```
 
 `upstreamer example --list` names the other examples: HTTPS with certificates upstreamer issues
-itself, load balancing with health checks, a response cache, an app behind a login, basic auth, a
+itself, load balancing with health checks, plain TCP forwards, a response cache, an app behind a login, basic auth, a
 rate-limited API, metrics, the client address behind Cloudflare, and Kubernetes discovery. They
 are in [`examples/`](../examples), and `check` passes on each.
 
@@ -84,7 +85,8 @@ limiting work, one without `metrics` counts nothing, and a proxy step with one o
 | `trustedProxies` | none | peers that may report the client's address, see [Trusted proxies](#trusted-proxies) |
 | `cache` | see below | the store of the steps with `proxy.cache`, see [Response cache](#response-cache) |
 | `acme` | none | settings shared by sites that get their certificate from in-process ACME, see [Certificates](#certificates) |
-| `sites` | required | the list of sites |
+| `sites` | none | the list of sites |
+| `forwards` | none | plain TCP connections to pass on, see [Forwards](#forwards) |
 
 Each of `listen.http` and `listen.https` has its own default, so `listen.http = [...]` alone is
 valid. The defaults are wildcard addresses, so startup never waits for an interface to have an
@@ -523,6 +525,66 @@ whole, see [What the origin may believe](#what-the-origin-may-believe).
 `cache` and `timeouts.tunnelIdle` are errors beside `http2`. A WebSocket upgrade goes on as an
 ordinary request: such an origin needs a step without `http2`. A step with `http2` and one without
 that name the same URL have two origins, each with its own connections and health.
+
+## Forwards
+
+A forward passes plain TCP connections on to an origin without reading them: a database, SSH,
+a mail server, or TLS that the origin answers itself.
+
+```toml
+[[forwards]]
+name = "postgres"
+listen = ["0.0.0.0:5432", "[::]:5432"]
+to = ["10.0.0.5:5432", "10.0.0.6:5432"]
+```
+
+| key | default | meaning |
+|---|---|---|
+| `name` | required | names the forward in the log and in the metrics. Two forwards cannot share one |
+| `protocol` | `"tcp"` | what is passed on |
+| `listen` | required | the [addresses](#value-formats) the forward is served on. An address belongs to the sites or to one forward |
+| `to` | required | the origin as `"host:port"`, or a list of origins. A member of the list can be `{ address = "host:port", weight = 2 }`, with the [weights](#weights-and-policies) of a proxy step |
+| `balance` | `"roundRobin"` | which origin of the list gets a new connection, see below |
+| `health` | see below | taking origins out while they fail |
+| `proxyProtocol` | none | `"v1"` or `"v2"` tells the origin the client's address in a [PROXY protocol](https://www.haproxy.org/download/3.2/doc/proxy-protocol.txt) header before the first byte. The origin has to expect it |
+| `timeouts.dial` | `5s` | how long one origin may take to accept a connection |
+| `timeouts.idle` | none | how long a connection may carry nothing either way before it is closed |
+
+The origin is connected to as soon as the client is, so a server that speaks first works. Each
+end can finish on its own: once a client has sent all it has, the origin's answer still arrives
+whole. When one end resets the connection, the other is reset too, once it has what was sent to it.
+
+On both sides the kernel notices a machine that vanished. That takes two minutes on a connection
+at rest, and up to about 15 when bytes were on their way to it. An urgent byte (`MSG_OOB`) is not
+passed on, and the bytes around it are.
+
+On Linux a transfer that fills its buffer goes from one connection to the other inside the
+kernel. That needs no setting.
+
+`balance` is one of:
+
+| policy | picks |
+|---|---|
+| `"roundRobin"` | the origins in turn, by weight |
+| `"leastConnections"` | the origin with the fewest open connections for its weight, ties broken round robin |
+| `{ hash = "{remote_host}" }` | by consistent hashing of the client's address, so a client keeps its origin while that is healthy. With `"{remote_net}"` that holds for the /64 of an IPv6 client |
+
+The turns and the connections are counted over all workers together.
+
+When an origin of a list refuses the connection or does not answer in time, the connection goes
+to the next, until each has been tried. When none accepts it, the client's connection is reset.
+A connection that is open never moves to another origin.
+
+`health.passive` works as for a [proxy step](#health), and is on by default for a list of
+origins: `maxFails` connections in a row that an origin did not accept take it out for
+`cooldown`. `health.active` has the keys `interval`,
+`timeout`, `healthyAfter` and `unhealthyAfter` with the same defaults, and a check passes once the
+origin accepts a connection. With `proxyProtocol` the check sends the header that says it is one.
+An origin in two forwards has one check, so two different ones are an error.
+
+A reload keeps open connections with the origin they have, even when their forward is gone from
+the config. A stop waits for them until
+`timeouts.shutdown` and then cuts them.
 
 ## Response cache
 
@@ -1424,6 +1486,9 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_ratelimit_rejected_total` | counter | `site`, `route` |
 | `upstreamer_ratelimit_evictions_total` | counter | `site`, `route` |
 | `upstreamer_connections_open`, `upstreamer_connections_total` | gauge, counter | `listener` |
+| `upstreamer_forward_connections_open` | gauge | `forward` |
+| `upstreamer_forward_connections_total` | counter | `forward`, `result` (`connected`, `failed`) |
+| `upstreamer_forward_bytes_total` | counter | `forward`, `to` (`origin`, `client`) |
 | `upstreamer_tls_handshakes_total` | counter | `listener`, `result` (`full`, `resumed`, `failed`) |
 | `upstreamer_discovery_endpoints`, `upstreamer_discovery_synced` | gauge | `source` |
 | `upstreamer_config_generation` | gauge | |
@@ -1433,7 +1498,7 @@ without a `when` is reachable on a non-loopback address.
 
 The `route` label is the nearest enclosing step with a `name`. Unnamed steps share `route=""`,
 so name the steps whose traffic you want apart. The config bounds the number of series: sites x
-named routes x status classes, origins named in the config, limits and listeners. Origins
+named routes x status classes, origins named in the config, limits, listeners and forwards. Origins
 discovered at run time count under their source, never one series per pod. Counts lag by up to
 a second, and survive reloads. `upstreamer check` prints the number of series the config
 produces.
@@ -1566,7 +1631,7 @@ ok: 3 sites, 14 steps, 3 pools (7 origins, 2 probed), 2 limits (265 KiB), metric
 
 Warnings (an unreachable step, a variable read before it is set, an unguarded public metrics
 endpoint) go to stderr and do not fail the check. `--expect-tcp` and `--expect-udp` compare the
-ports a firewall opens with the ports the sites listen on. The NixOS module checks its firewall
+ports a firewall opens with the ports the config listens on. The NixOS module checks its firewall
 with them.
 
 | exit code | meaning |

@@ -1,4 +1,6 @@
-use super::counters::{BUCKET_LABELS, BUCKETS, CLASSES, Cause, Key, Layout, conn, route, upstream};
+use super::counters::{
+    BUCKET_LABELS, BUCKETS, CLASSES, Cause, Key, Layout, conn, forward, route, upstream,
+};
 use super::{Control, Hub};
 use crate::cache::Cache;
 use crate::cache::store::Stats;
@@ -129,7 +131,8 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_upstream_in_flight",
         Kind::Gauge,
-        "Requests waiting on or reading from an origin behind the label.",
+        "Requests waiting on or reading from an origin behind the label, and connections that a \
+         forward has to it.",
         |s, name, out| {
             for (labels, origin) in &s.origins {
                 sample(out, name, "", labels, None, origin.in_flight);
@@ -284,6 +287,55 @@ pub(super) const SERIES: &[Family] = &[
         },
     ),
     family(
+        "upstreamer_forward_connections_open",
+        Kind::Gauge,
+        "Connections a forward carries now.",
+        |s, name, out| {
+            for (forward, cells) in &s.forwards {
+                labelled(out, name, "forward", forward, cells[forward::OPEN]);
+            }
+        },
+    ),
+    family(
+        "upstreamer_forward_connections_total",
+        Kind::Counter,
+        "Connections to a forward, by whether an origin was reached.",
+        |s, name, out| {
+            for (forward, cells) in &s.forwards {
+                let labels = labels("forward", forward);
+                for (result, cell) in [
+                    ("connected", forward::CONNECTED),
+                    ("failed", forward::FAILED),
+                ] {
+                    sample(
+                        out,
+                        name,
+                        "",
+                        &labels,
+                        Some(("result", result)),
+                        cells[cell],
+                    );
+                }
+            }
+        },
+    ),
+    family(
+        "upstreamer_forward_bytes_total",
+        Kind::Counter,
+        "Bytes a forward received to pass on, by where they go.",
+        |s, name, out| {
+            for (forward, cells) in &s.forwards {
+                let labels = labels("forward", forward);
+                for (to, cell) in [
+                    ("origin", forward::TO_ORIGIN),
+                    ("client", forward::TO_CLIENT),
+                ] {
+                    sample(out, name, "", &labels, Some(("to", to)), cells[cell]);
+                }
+            }
+        },
+    ),
+    family(
         "upstreamer_discovery_endpoints",
         Kind::Gauge,
         "Ready endpoints a discovery source last reported.",
@@ -409,6 +461,7 @@ struct Scrape {
     limits: BTreeMap<Arc<str>, LimitState>,
     cache: Option<Stats>,
     conns: Vec<(ListenerKey, [u64; conn::LEN])>,
+    forwards: BTreeMap<Arc<str>, [u64; forward::LEN]>,
     control: Control,
     process: Process,
 }
@@ -433,6 +486,7 @@ impl Scrape {
         let mut series: Vec<(Key, Vec<u64>)> = Vec::new();
         let mut in_flight: HashMap<Arc<str>, u64> = HashMap::new();
         let mut conns: Vec<(ListenerKey, [u64; conn::LEN])> = Vec::new();
+        let mut forwards: BTreeMap<Arc<str>, [u64; forward::LEN]> = BTreeMap::new();
         for slot in inputs.hub.cores.iter() {
             let published = slot.lock().unwrap_or_else(|e| e.into_inner());
             for (key, values) in &published.series {
@@ -446,6 +500,12 @@ impl Scrape {
             }
             for (label, n) in &published.in_flight {
                 *in_flight.entry(label.clone()).or_default() += u64::from(*n);
+            }
+            for (name, cells) in &published.forwards {
+                let sum = forwards.entry(name.clone()).or_default();
+                for (s, c) in sum.iter_mut().zip(cells) {
+                    *s = s.wrapping_add(*c);
+                }
             }
             for (listener, cells) in &published.conns {
                 match conns.iter_mut().find(|(l, _)| l == listener) {
@@ -497,6 +557,7 @@ impl Scrape {
             limits,
             cache: inputs.cache.map(|cache| cache.store.stats()),
             conns,
+            forwards,
             control: inputs.hub.control().clone(),
             process: Process::read(inputs.hub.started),
         }
@@ -553,12 +614,16 @@ fn open(out: &mut Vec<u8>, name: &str, suffix: &str, labels: &str, extra: Option
 }
 
 fn labelled(out: &mut Vec<u8>, name: &str, key: &str, value: &str, n: u64) {
+    sample(out, name, "", &labels(key, value), None, n);
+}
+
+fn labels(key: &str, value: &str) -> String {
     let mut labels = String::with_capacity(key.len() + value.len() + 3);
     labels.push_str(key);
     labels.push_str("=\"");
     super::counters::escape_into(value, &mut labels);
     labels.push('"');
-    sample(out, name, "", &labels, None, n);
+    labels
 }
 
 fn listener_sample(
@@ -571,7 +636,7 @@ fn listener_sample(
     use std::io::Write;
     out.extend_from_slice(name.as_bytes());
     let transport = match listener.kind {
-        ListenerKind::Http | ListenerKind::Https => "tcp",
+        ListenerKind::Http | ListenerKind::Https | ListenerKind::Tcp => "tcp",
         ListenerKind::Quic => "quic",
     };
     let _ = write!(out, "{{listener=\"{}/{transport}\"", listener.addr);

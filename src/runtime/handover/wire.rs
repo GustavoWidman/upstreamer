@@ -36,6 +36,12 @@ pub(crate) struct Idle {
     pub left: Duration,
 }
 
+impl Idle {
+    pub fn of(after: Duration) -> Idle {
+        Idle { after, left: after }
+    }
+}
+
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }

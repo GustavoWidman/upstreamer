@@ -1,7 +1,9 @@
 mod counters;
 mod render;
 
-pub(crate) use counters::{Cause, ConnCounters, Counters, Layout, Published, Retired};
+pub(crate) use counters::{
+    Cause, ConnCounters, Counters, ForwardCounters, Forwards, Layout, Published, Retired,
+};
 
 use crate::body::Body;
 use crate::exchange::{AuthResult, CacheResult, Exchange};
@@ -101,6 +103,7 @@ pub(crate) fn series(plan: &Plan) -> usize {
             }
         })
         .sum();
+    let forwards = plan.tcp.len() * counters::forward::SERIES;
     let sources = plan.sources.len() * 2;
     let results = CacheResult::ALL.len();
     let cache = plan
@@ -109,7 +112,8 @@ pub(crate) fn series(plan: &Plan) -> usize {
         .map_or(0, |_| plan.routes.len() * results + 5);
     let guarded = plan.sites.iter().any(|site| site.guarded);
     let auth = usize::from(guarded) * plan.routes.len() * AuthResult::ALL.len();
-    routes + limits + cache + auth + origins + listeners + sources + render::FIXED_SERIES
+    let traffic = origins + listeners + forwards + sources;
+    routes + limits + cache + auth + traffic + render::FIXED_SERIES
 }
 
 #[cfg(feature = "internals")]

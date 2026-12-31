@@ -1,5 +1,6 @@
-use super::{Action, Block, Diagnostic, ListenerKind, Plan, compile};
+use super::{Action, Block, Diagnostic, Plan, Severity, compile};
 use crate::config::{self, Document, Format, Parsed};
+use crate::net::listen::SocketKind;
 use std::path::{Path, PathBuf};
 
 /// What `check` reports beside sites and steps: what each feature costs at run time.
@@ -80,7 +81,16 @@ fn load_from(
         )]));
     }
     match compile::compile(&config, sources, generation) {
-        Ok((plan, warnings)) => Ok((plan, in_config(warnings))),
+        Ok((plan, mut warnings)) => {
+            if config.sites.is_empty() && config.forwards.is_empty() {
+                let message = "nothing is served: add a site or a forward";
+                warnings.push(Diagnostic {
+                    severity: Severity::Warning,
+                    ..Diagnostic::error(Some(path), "", message)
+                });
+            }
+            Ok((plan, in_config(warnings)))
+        }
         Err(diagnostics) => Err(in_config(diagnostics)),
     }
 }
@@ -145,6 +155,7 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
     };
     Ok(crate::CheckReport {
         sites: if fragment { 0 } else { sites.len() },
+        forwards: plan.tcp.len(),
         steps: sites
             .iter()
             .map(|s| {
@@ -188,7 +199,7 @@ fn ports_match(plan: &Plan, expect: &crate::ExpectedPorts) -> Result<(), String>
         set(&mut plan
             .listeners
             .iter()
-            .filter(|l| (l.key.kind == ListenerKind::Quic) == udp)
+            .filter(|l| (SocketKind::of(l.key.kind) == SocketKind::Udp) == udp)
             .map(|l| l.key.addr.port()))
     };
     let (tcp, udp) = (ports(false), ports(true));
@@ -204,7 +215,7 @@ fn ports_match(plan: &Plan, expect: &crate::ExpectedPorts) -> Result<(), String>
         v => v.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
     };
     Err(format!(
-        "the firewall opens TCP {} and UDP {}, but the sites listen on TCP {} and UDP {}",
+        "the firewall opens TCP {} and UDP {}, but the config listens on TCP {} and UDP {}",
         list(&want_tcp),
         list(&want_udp),
         list(&tcp),
@@ -260,10 +271,10 @@ fn locate(doc: &serde_json::Value, pointer: &str) -> (Option<String>, Option<Str
         if let Value::Array(_) = node {
             let index = &segment;
             match prev.as_deref() {
-                Some("sites") if depth == 1 => {
+                Some(list @ ("sites" | "forwards")) if depth == 1 => {
                     site = Some(match next.get("name").and_then(Value::as_str) {
                         Some(name) => name.to_owned(),
-                        None => format!("sites[{index}]"),
+                        None => format!("{list}[{index}]"),
                     });
                 }
                 Some("routes" | "firstOf") => {

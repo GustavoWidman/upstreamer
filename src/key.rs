@@ -9,14 +9,7 @@ pub(crate) const FIXED_SEED: u64 = 0;
 pub(crate) fn hash(key: &KeyPlan, ex: &mut Exchange, seed: u64) -> Option<u64> {
     let mut h = FxHasher::with_seed(seed as usize);
     match key {
-        KeyPlan::RemoteHost => match ex.client.to_canonical() {
-            IpAddr::V4(a) => h.write(&a.octets()),
-            IpAddr::V6(a) => h.write(&a.octets()),
-        },
-        KeyPlan::RemoteNet => match ex.client.to_canonical() {
-            IpAddr::V4(a) => h.write(&a.octets()),
-            IpAddr::V6(a) => h.write(&a.octets()[..8]),
-        },
+        KeyPlan::RemoteHost | KeyPlan::RemoteNet => return of_client(key, ex.client, seed),
         KeyPlan::Const(hash) => return Some(*hash),
         KeyPlan::Header(name) => {
             let (req, arena) = (&ex.req, &mut ex.arena);
@@ -44,6 +37,17 @@ pub(crate) fn hash(key: &KeyPlan, ex: &mut Exchange, seed: u64) -> Option<u64> {
             }
             h.write(bytes);
         }
+    }
+    Some(h.finish())
+}
+
+pub(crate) fn of_client(key: &KeyPlan, client: IpAddr, seed: u64) -> Option<u64> {
+    let mut h = FxHasher::with_seed(seed as usize);
+    match (key, client.to_canonical()) {
+        (KeyPlan::RemoteHost | KeyPlan::RemoteNet, IpAddr::V4(a)) => h.write(&a.octets()),
+        (KeyPlan::RemoteHost, IpAddr::V6(a)) => h.write(&a.octets()),
+        (KeyPlan::RemoteNet, IpAddr::V6(a)) => h.write(&a.octets()[..8]),
+        _ => return None,
     }
     Some(h.finish())
 }

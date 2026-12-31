@@ -1,6 +1,7 @@
+use crate::forward;
 use crate::log::{info, warning};
 use crate::msg::{Method, ResponseHead, Status};
-use crate::plan::{OriginId, OriginKey, PassivePlan, ProbePlan};
+use crate::plan::{OriginId, OriginKey, OriginProtocol, PassivePlan, ProbePlan};
 use crate::proto::h1::codec::{self, Limits, Parsed};
 use crate::proxy::{self, pool::OriginLocal};
 use crate::runtime::Core;
@@ -23,9 +24,42 @@ pub(crate) struct Health {
     ejected_until: AtomicU32,
     ejections: AtomicU8,
     probe_down: AtomicBool,
+    open: AtomicU32,
+    reported: AtomicU32,
 }
 
+/// A connection counted in [`Health::open`] until it is dropped.
+pub(crate) struct Open(Arc<Health>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+const REPORT_EVERY: u32 = 60;
+
 impl Health {
+    /// The connections that the forwards of every core have open to the origin.
+    pub fn open(&self) -> u32 {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    pub fn count_open(self: &Arc<Self>) -> Open {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Open(self.clone())
+    }
+
+    /// Whether a failure is worth a line in the log: one a minute is, whatever core sees it.
+    pub fn reports(&self, now: u32) -> bool {
+        let last = self.reported.load(Ordering::Relaxed);
+        (last == 0 || now >= last.saturating_add(REPORT_EVERY))
+            && self
+                .reported
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
     #[inline]
     pub fn eligible(&self, now: u32) -> bool {
         !self.probe_down.load(Ordering::Relaxed) && !self.ejected(now)
@@ -224,10 +258,14 @@ fn probe_of(origin: &Origin) -> &ProbePlan {
 
 async fn run_probe(core: &Core, up: &Upstreams, id: OriginId) -> bool {
     let plan = probe_of(up.origin(id));
-    if up.origin(id).spec.http2 {
-        let probe = Box::pin(proxy::http2::probe(core, up, id, plan));
-        let status = tokio::time::timeout(plan.timeout, probe).await;
-        return matches!(status, Ok(Some(status)) if plan.expect.contains(status));
+    match up.origin(id).spec.protocol {
+        OriginProtocol::Http1 => {}
+        OriginProtocol::Http2 => {
+            let probe = Box::pin(proxy::http2::probe(core, up, id, plan));
+            let status = tokio::time::timeout(plan.timeout, probe).await;
+            return matches!(status, Ok(Some(status)) if plan.expect.contains(status));
+        }
+        OriginProtocol::Tcp => return forward::tcp::probe(core, up, id, plan).await,
     }
     let attempt = async {
         let mut conn = proxy::dial(core, up, id, plan.timeout).await.ok()?;
@@ -321,7 +359,7 @@ mod tests {
                 port: 80,
                 addr: crate::plan::OriginAddr::Ip("10.0.0.1:80".parse().unwrap()),
                 tls: None,
-                http2: false,
+                protocol: OriginProtocol::Http1,
                 idle: Duration::from_secs(60),
                 probe: None,
             },

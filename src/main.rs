@@ -127,6 +127,11 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../examples/basic-auth.toml"),
     ),
     (
+        "forward",
+        "plain TCP connections passed on to other machines",
+        include_str!("../examples/forward.toml"),
+    ),
+    (
         "rate-limited-api",
         "a rate limit that answers 429 with Retry-After",
         include_str!("../examples/rate-limited-api.toml"),
@@ -266,6 +271,9 @@ fn summary(report: &CheckReport) -> String {
         count(report.sites, "site"),
         count(report.steps, "step")
     );
+    if report.forwards > 0 {
+        line += &format!(", {}", count(report.forwards, "forward"));
+    }
     if costs.pools > 0 {
         line += &format!(
             ", {} ({}, {} probed)",
@@ -497,6 +505,7 @@ mod tests {
         CheckReport {
             sites: 3,
             steps: 14,
+            forwards: 0,
             warnings: Vec::new(),
             costs,
         }
