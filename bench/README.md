@@ -1292,7 +1292,7 @@ follows its length, not its requests.
 
 | Scenario | N (cachegrind) | Scenario | N (cachegrind) |
 |---|---|---|---|
-| `h1`, `h1-tls`, `h1-all` | 200 | `tls-handshake` | 50 |
+| `h1`, `h1-tls`, `h1-all`, `h1-log` | 200 | `tls-handshake` | 50 |
 | `h2-tls`, `static-h2`, `h3` | 200 | `large-response`, `large-response-h3`, `large-upload` | 40 |
 | `h1-origin-h2` | 200 | `large-response-origin-h2` | 40 |
 | `idle-tls` | 500 connections | | |
