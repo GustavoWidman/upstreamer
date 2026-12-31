@@ -56,7 +56,7 @@ command line.
 | `src/config/toml.rs` | TOML to the JSON value of the same document, with positions for diagnostics |
 | `src/config/toml/convert.rs` | the conversion in both directions. `upstreamer convert` reaches it through `upstreamer::convert` |
 | `src/main.rs` | the command line: `run`, `check`, `reload`, `purge`, `example` and `convert`, and the summary `check` prints |
-| `src/config/forward.rs`, `src/plan/compile/forward.rs` | the schema of `forwards`, and its lowering to `TcpPlan`s, listeners, origins and pools |
+| `src/config/forward.rs`, `src/plan/compile/forward.rs` | the schema of `forwards`, and its lowering to `TcpPlan`s and `UdpPlan`s, listeners, origins and pools |
 | `src/config/trust.rs`, `src/config/acme.rs` | the schema of `trustedProxies` and of in-process ACME |
 | `src/plan/mod.rs` | the compiled plan's types and `Diagnostic` |
 | `src/plan/load.rs` | reading a config into a plan for `run` and `check`, locating diagnostics, `check`'s costs |
@@ -87,10 +87,12 @@ command line.
 | `src/proxy/pool.rs` | per-core idle upstream connections, requests in flight and failures per origin, per-pool state, by `Upstreams` epoch |
 | `src/proxy/http2.rs` | forwarding to an HTTP/2 origin: a request's try on a stream, what is left of its body beside the response |
 | `src/proxy/http2/links.rs` | a core's HTTP/2 connections to one origin, and the one dial at a time that adds to them |
-| `src/forward/tcp.rs` | a forward's connection: picking and dialling the origin, what it counts for, a health check |
+| `src/forward/origin.rs` | the search for an origin that takes a forward's client, and the client's hold on it |
+| `src/forward/tcp.rs` | a forward's connection: dialling the origin, what it counts for, a health check |
 | `src/forward/flow.rs` | the bytes of a connection on their way, both directions in one task |
 | `src/forward/moving.rs` | a forward's connections that move during a handover, given and taken |
 | `src/forward/proxy_protocol.rs` | the PROXY protocol header an origin can be sent |
+| `src/forward/udp.rs` | a UDP forward's sessions on one core: opening them, passing answers on, ending them |
 | `src/upstream/mod.rs` | `Upstreams` (the origins and pool members of an epoch) and the control thread's `Registry` |
 | `src/upstream/balance.rs`, `health.rs`, `tables.rs`, `maglev.rs` | picking an origin, health cells and probes, per-policy member tables |
 | `src/key.rs` | request keys for hash balancing and limits |
@@ -125,6 +127,7 @@ command line.
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/queue.rs` | connections on a queue of Epitaph's kernel, in builds for Epitaph only |
 | `src/net/splice.rs` | moving bytes between two sockets inside the kernel through a pipe, and a core's spare pipes (Linux) |
+| `src/net/udp.rs` | sockets whose datagrams go on to another socket: receiving and sending many with one call, runs of equal datagrams (Linux) |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/quic.rs` | a QUIC listener on one core: the driver of its socket, its timers and its sends, over `quinn-proto` |
 | `src/net/quic/conn.rs`, `steer.rs` | QUIC connections and streams as tasks hold them; passing a datagram to the core that has its connection |
@@ -339,6 +342,39 @@ through the same balancing, health cells and pool of local ports as a request
 
 The sockets are ordinary ones on Epitaph too. Its queue hands out buffers, and a forward wants the
 bytes to stay in the kernel.
+
+### UDP
+
+A UDP forward has one socket per core and address (`udp::Table`), and the kernel sends a client's
+datagrams to the same one each time. The core keeps the sessions of that socket in a map by the
+client's address and the one it sends to. A session is a connected socket, so that the kernel tells
+the origin's datagrams apart and reports a refusal, and one task that reads it. What clients send is
+passed on by the table's task, which hands a session nothing but the datagram's place in the batch.
+
+- **Many at once.** One call receives up to 32 messages into the core's one `Batch`, and what is
+  received is sent on before the next call, so no datagram is ever copied or queued in user space. On
+  Linux a message can be a run: datagrams of one size that the kernel has put together (GRO). A run
+  goes out as it came (GSO), and single datagrams of one size to the same socket are sent as a run
+  too. That saves the walk through the network stack for each, which is most of what a datagram
+  costs. A device that takes no runs, or a run whose datagrams need fragments, gets them one by one.
+- **Fragments.** Datagrams larger than the path takes go in fragments, and IPv4 routers on the way
+  may make some too. Linux forbids them that unless told otherwise, and reports what one says about
+  its size as an error on a connected socket, which could not be told from a refusal. IPv6 routers
+  make none, so there the first datagram that is too large is lost, and the kernel fragments the
+  later ones.
+- **The trial.** UDP has no handshake that says whether an origin is there. Until it answers, or for
+  five seconds, a session keeps the client's first datagrams (`Kept`), and hands them to the next
+  origin if this one's machine refuses them. The kernel reports a refusal ahead of the answers that
+  had come before it, so a session reads those before it goes by the refusal.
+- **A full socket** loses the datagram, as a full queue in a router does. Holding it back would
+  delay the later ones, which protocols over UDP take worse than a loss.
+- **The cap** on sessions is counted over all cores in an atomic of the `Registry`, by the forward's
+  name, so it goes on counting over a reload.
+- **Leaving.** Once another process reads the socket, or none does, a session goes on until it has
+  been quiet for two seconds. Its socket is still the one the client knows, so late answers arrive.
+  When the address is no longer served, sessions end at once: each holds the socket, and the kernel
+  would go on giving it datagrams that nobody reads. Those of a forward end too when another takes
+  its address.
 
 ## Response cache
 
@@ -880,8 +916,8 @@ build time, and a host names them with an `include` step, so Nix never reads the
 
 The module's options for features beyond virtual hosts are these:
 
-- `forwards`: ports of their own, which reach `check --expect-tcp`. The firewall opens them only with
-  a forward's `openFirewall`.
+- `forwards`: ports of their own, which reach `check --expect-tcp` or, over UDP, `--expect-udp`. The
+  firewall opens them only with a forward's `openFirewall`.
 - `metrics.*`: a `_metrics` site on its own listener. The module passes the listener's port to
   `check --expect-tcp` and keeps it out of the firewall unless `metrics.openFirewall`.
 - `kubernetes.*`: the package with the feature, and the kubeconfig as a systemd credential.
