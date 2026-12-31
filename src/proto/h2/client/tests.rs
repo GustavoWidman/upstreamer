@@ -482,3 +482,31 @@ fn a_field_that_no_table_may_hold_stays_out_of_them() {
         assert_eq!(marks(&sent[1].1), [true], "trailers {id}");
     }
 }
+
+#[test]
+fn a_response_has_no_more_trailers_than_header_fields() {
+    let expect = Expect {
+        max_head: 1024,
+        max_fields: 3,
+        early_hints: false,
+        head_only: false,
+    };
+    let trailers: Vec<_> = ["a", "b", "c", "d"].map(|name| (name, "1")).into();
+    let mut origin = Origin::started(&[]);
+    for (id, sent, kept) in [(1, &trailers[..3], Some(3)), (3, &trailers[..], None)] {
+        let blank = ResponseHead::new(Status::OK);
+        let slot = origin.client.open(false, &[], true, expect, blank);
+        origin.sends(&headers(id, &OK, false)).unwrap();
+        origin.sends(&headers(id, sent, true)).unwrap();
+        let end = match kept {
+            Some(_) => Ok(None),
+            None => Err(Broken::Malformed),
+        };
+        assert_eq!(
+            origin.client.poll_data(slot, Waker::noop()),
+            Poll::Ready(end)
+        );
+        let fields = origin.client.take_trailers(slot);
+        assert_eq!(fields.map(|fields| fields.live().count()), kept);
+    }
+}

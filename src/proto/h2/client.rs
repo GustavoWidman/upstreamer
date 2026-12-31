@@ -6,7 +6,7 @@ use super::hpack::{Decoder, Encoder, Form};
 use super::inbox::Inbox;
 use crate::interim;
 use crate::msg::{Fields, Known, ResponseHead, Status};
-use crate::proto::head::{self, Wire};
+use crate::proto::head::{self, Limits, Wire};
 use crate::proto::trailers::Trailers;
 use crate::proto::{framing_alias, parse_length};
 use bytes::Bytes;
@@ -57,7 +57,7 @@ pub(crate) enum Answer {
 #[derive(Clone, Copy)]
 pub(crate) struct Expect {
     pub max_head: usize,
-    pub max_fields: usize,
+    pub max_fields: u32,
     pub early_hints: bool,
     pub head_only: bool,
 }
@@ -474,7 +474,11 @@ impl Client {
 
     fn trailers(&mut self, slot: u32, ends: bool, block: &[u8]) -> Result<(), Reason> {
         let stream = &mut self.streams[slot as usize];
-        let mut trailers = Trailers::new(Wire::H2, stream.expect.max_head);
+        let limits = Limits {
+            fields: stream.expect.max_fields,
+            size: stream.expect.max_head,
+        };
+        let mut trailers = Trailers::new(Wire::H2, limits);
         self.decoder
             .decode_forms(block, |name, value, form| {
                 trailers.field(name, value, matches!(form, Form::NeverIndexed));
