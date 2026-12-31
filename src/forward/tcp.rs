@@ -3,7 +3,6 @@ use crate::forward::origin::{Held, Search};
 use crate::forward::{moving, proxy_protocol};
 use crate::metrics::ForwardCounters;
 use crate::net::Polled;
-use crate::net::listen::keepalive;
 use crate::plan::{ListenerKey, OriginId, ProbePlan, TcpPlan};
 use crate::proxy::{self, ProxyError};
 use crate::runtime::handover::wire::Idle;
@@ -95,12 +94,9 @@ async fn dial(
             }
         }
     };
-    let sock = tokio::time::timeout(timeout, connected)
+    tokio::time::timeout(timeout, connected)
         .await
-        .map_err(|_| ProxyError::DialTimeout)??;
-    // Without it, an origin that vanished would hold an idle connection open for good.
-    let _ = socket2::SockRef::from(&sock.fd()).set_tcp_keepalive(&keepalive());
-    Ok(sock)
+        .map_err(|_| ProxyError::DialTimeout)?
 }
 
 /// A health check passes once the origin accepts a connection.

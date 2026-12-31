@@ -21,6 +21,10 @@ const WORTH_A_PIPE: usize = 8 * 1024;
 /// Nothing is read from it any more, so nothing else would tell.
 const CHECK: Duration = Duration::from_secs(60);
 
+/// How old a connection is when TCP keepalive is turned on for its origin, which could vanish and
+/// leave it open for good. Most connections end before, and are spared the calls that takes.
+const LASTS: Duration = Duration::from_secs(5);
+
 /// One direction of a connection. It holds bytes, in a buffer or in a pipe, only while the socket
 /// it writes to has no room for them.
 #[derive(Default)]
@@ -266,6 +270,8 @@ impl Link {
             watch,
         } = self;
         let mut check = Deadline::default();
+        check.set(Some(LASTS));
+        let mut lasts = false;
         let mut pause = std::pin::pin!(Some(pause));
         poll_fn(|cx| {
             let (sent, sent_back) = (&bytes.to_origin, &bytes.to_client);
@@ -303,16 +309,16 @@ impl Link {
             if watch.poll_expired(cx).is_ready() {
                 return Poll::Ready(End::Idle);
             }
-            if let Some(finished) = finished {
-                if check.left().is_none() {
-                    check.set(Some(CHECK));
+            if lasts && finished.is_some() && check.left().is_none() {
+                check.set(Some(CHECK));
+            }
+            while check.poll_expired(cx).is_ready() {
+                if !std::mem::replace(&mut lasts, true) {
+                    origin.keep_alive();
+                } else if finished.is_some_and(Polled::is_gone) {
+                    return Poll::Ready(End::Broken);
                 }
-                while check.poll_expired(cx).is_ready() {
-                    if finished.is_gone() {
-                        return Poll::Ready(End::Broken);
-                    }
-                    check.set(Some(CHECK));
-                }
+                check.set(finished.map(|_| CHECK));
             }
             Poll::Pending
         })
@@ -350,6 +356,22 @@ mod tests {
         let (ours, peer) = tokio::join!(listener.accept(), peer);
         let ours = ours.unwrap().0.into_std().unwrap();
         (Polled::from_fd(ours.into()).unwrap(), peer.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kernel_watches_an_origin_whose_connection_lasts() {
+        let core = testing::core(&testing::generation(1, &[]));
+        let (client, _client_peer) = pair().await;
+        let (origin, _origin_peer) = pair().await;
+        let mut link = Link::new(client, origin, None);
+        for (after, watched) in [(LASTS / 2, false), (LASTS * 2, true)] {
+            let bytes = Bytes::default();
+            let running = link.run(&core, &bytes, std::future::pending::<()>());
+            assert!(tokio::time::timeout(after, running).await.is_err());
+            let origin = link.origin.fd();
+            let keepalive = socket2::SockRef::from(&origin).keepalive().unwrap();
+            assert_eq!(keepalive, watched, "after {after:?}");
+        }
     }
 
     #[tokio::test]

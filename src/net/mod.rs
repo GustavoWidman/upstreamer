@@ -245,6 +245,10 @@ impl Polled {
             .peer_addr()
             .is_err()
     }
+    /// Lets the kernel find out that the peer has vanished while the connection is quiet.
+    pub fn keep_alive(&self) {
+        let _ = socket2::SockRef::from(self.fd.get_ref()).set_tcp_keepalive(&listen::keepalive());
+    }
     /// Waits until the peer has received what was sent to it. It gives up on a connection that is
     /// gone, and on a peer that has taken nothing for 10 seconds.
     pub async fn delivered(&self) {
