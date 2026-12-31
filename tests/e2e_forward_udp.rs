@@ -6,7 +6,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::clients::{reserve_udp, reusable_udp};
+use support::clients::{H3, reserve_udp, reusable_udp};
 use support::{PATIENCE, Proxy, Reserved, eventually, payload, site};
 
 struct Forwarding {
@@ -386,6 +386,39 @@ fn a_forward_that_takes_anothers_address_takes_its_clients_too() {
     forwarding.proxy.reload();
     says(&client, b"after");
     assert_eq!((old.answered(), new.answered()), (1, 1));
+}
+
+#[test]
+fn a_forward_gets_every_client_of_an_address_that_http3_leaves() {
+    let (origin, port) = (Echo::start(), reserve_udp());
+    let secure = json!([{
+        "name": "secure",
+        "hosts": ["secure.test"],
+        "listen": [port.addr],
+        "tls": { "cert": "/nonexistent/crt", "key": "/nonexistent/key", "http3": true },
+        "routes": [{ "respond": { "body": "over HTTP/3" } }],
+    }]);
+    let proxy = Proxy::start(secure);
+    let forwarding = Forwarding { proxy, port };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut open = Vec::new();
+    for _ in 0..8 {
+        let mut h3 = rt
+            .block_on(H3::connect(forwarding.port.addr, "secure.test"))
+            .unwrap();
+        assert_eq!(rt.block_on(h3.get("/")).unwrap().body, b"over HTTP/3");
+        open.push(h3);
+    }
+    let top = forwards(&forwarding.port, json!(origin.addr), json!({}));
+    forwarding.proxy.rewrite_with(scraped(), top);
+    forwarding.proxy.reload();
+    for _ in 0..32 {
+        says(&forwarding.client(), b"ping");
+    }
+    for h3 in open {
+        let told = rt.block_on(async { tokio::time::timeout(PATIENCE, h3.closed).await });
+        told.expect("the connection ends").unwrap();
+    }
 }
 
 #[test]
