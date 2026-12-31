@@ -99,7 +99,7 @@ def _compared(title: str, results: dict[str, Result], less: bool = False, ours: 
 
 def _shown(scenario: str, value: float) -> str:
     """What a test measured, as its tables write it."""
-    if scenario == "idle-tls":
+    if SCENARIOS[scenario].idle:
         return f"{value / 2**20:,.1f} MiB"
     return f"{value:,.1f} µs" if scenario in charts.LESS else f"{value:,.0f}"
 
@@ -193,9 +193,12 @@ def forward_section(summary: dict, profile: str = "fleet") -> list[str]:
             "The proxy passes bytes or datagrams on without reading them (`[[forwards]]`), against every server above "
             "that can, and against socat. Over TCP the client asks for answers over HTTP/1.1, which the proxy knows "
             "nothing of. Over UDP each of 64 clients sends one datagram, or 16 in a row, and waits for the answers. "
-            "Requests or datagrams answered per second, except the last row: there 5,000 clients a second come, send "
-            "one datagram and never return, as DNS clients do, and the number is the proxy's CPU time for each.", "",
-            *_figure("forwards", "what each server forwards per second in seven tests over TCP and UDP, and its CPU time per UDP client"),
+            "Requests or datagrams answered per second, except in the last three rows. A new client per datagram "
+            "means 5,000 clients a second that send one and never return, as DNS clients do, and the number is the "
+            "proxy's CPU time for each. The idle connections and clients got one answer each and stay, and the number "
+            "is the proxy's memory with what the kernel keeps for it, which is mostly sockets.", "",
+            *_figure("forwards", "what each server forwards per second in seven tests over TCP and UDP, its CPU time per "
+                                 "UDP client, and its memory for 10,000 idle connections and clients"),
             *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
 
 
@@ -455,8 +458,9 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
             name += f" {m}"
         rows.append([name, *(_shown(scenario.name, v[k]) for k in ("median", "min", "max"))])
         if scenario.idle:
-            per = v.get("pss_per_conn_bytes_median")
-            rows[-1].append(f"{per / 1024:.1f} KiB" if per else "")
+            for kind in ("total", "anon") if scenario.forward else ("pss",):
+                per = v.get(f"{kind}_per_conn_bytes_median")
+                rows[-1].append(f"{per / 1024:.1f} KiB" if per is not None else "")
             continue
         cpu, p99 = v.get("proxy_cpu_us_per_req_median"), v.get("p99_ms_median")
         rows[-1].append(f"{p99:,.2f}" if p99 is not None else "")
@@ -481,6 +485,9 @@ MARKS = {
 
 def _columns(scenario: Scenario) -> list[str]:
     """The heads of a micro-scenario's table, after the server's."""
+    if scenario.idle and scenario.forward:
+        each = "client" if scenario.forward is Forward.UDP else "connection"
+        return ["memory with the kernel's", "lowest", "highest", f"per {each}", "of it the proxy's own"]
     if scenario.idle:
         return ["proxy memory (PSS)", "lowest", "highest", "per connection"]
     if scenario.arrivals:

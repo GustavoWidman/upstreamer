@@ -82,9 +82,14 @@ def _cpu_us(rec: dict) -> float | None:
     return cpu_s * 1e6 / requests if requests else None
 
 
+MEMORY = ("proxy_pss_bytes", "proxy_memory_bytes")
+
+
 def _metric(rec: dict) -> tuple[str, bool, float | None]:
     if rec["scenario"] == "idle-tls" or rec.get("idle"):
         idle = rec.get("idle") or {}
+        if rec["scenario"] in SCENARIOS and SCENARIOS[rec["scenario"]].forward:
+            return "proxy_memory_bytes", False, idle.get("total_bytes")
         return "proxy_pss_bytes", False, idle.get("pss_bytes")
     res = rec.get("result") or {}
     if rec["mode"] == "open":
@@ -170,8 +175,10 @@ def summarize(records: list[dict]) -> dict:
                 "versions": sorted({r.get("server_version") for r in recs}),
                 "failures": sorted({r.get("failure") for r in recs if r.get("failure")}),
             }
-            if metric == "proxy_pss_bytes":
-                extra["pss_per_conn_bytes_median"] = _median([(r.get("idle") or {}).get("pss_per_conn_bytes") for r in valid])
+            if metric in MEMORY:
+                for kind in ("pss", "anon", "total"):
+                    name = f"{kind}_per_conn_bytes"
+                    extra[f"{name}_median"] = _median([(r.get("idle") or {}).get(name) for r in valid])
             invalid = len(recs) - passed
             stats[server] = Stat(metric, higher, [_metric(r)[2] for r in valid], invalid, dict(flags), extra)
 
@@ -267,7 +274,7 @@ def _fmt(metric: str, v: float | None) -> str:
         return "-"
     if metric == "rps":
         return f"{v:,.0f}"
-    if metric == "proxy_pss_bytes":
+    if metric in MEMORY:
         return f"{v / 2**20:,.1f} MiB"
     if metric == "proxy_cpu_us":
         return f"{v:.1f} us"
@@ -276,7 +283,7 @@ def _fmt(metric: str, v: float | None) -> str:
 
 def markdown(summary: dict) -> str:
     lines = ["# Benchmark summary", ""]
-    lines.append("Median and range over valid runs. `n` counts valid runs; `bad` counts runs flagged invalid (errors, work mismatch, saturated load generator, host noise) or failed, including re-queued attempts. A server with no valid runs whose runs failed only on a host ceiling (proxy steal, or a saturated load generator) is summarized from those runs and labelled; a loadgen-bound median is a lower bound. Closed loop ranks by req/s, open loop by p99 at the fixed rate, idle-tls by proxy PSS with 10k connections open, udp-clients by the proxy's CPU time per client.")
+    lines.append("Median and range over valid runs. `n` counts valid runs; `bad` counts runs flagged invalid (errors, work mismatch, saturated load generator, host noise) or failed, including re-queued attempts. A server with no valid runs whose runs failed only on a host ceiling (proxy steal, or a saturated load generator) is summarized from those runs and labelled; a loadgen-bound median is a lower bound. Closed loop ranks by req/s, open loop by p99 at the fixed rate, idle-tls by proxy PSS with 10k connections open, idle-tcp and idle-udp by the proxy's memory and the kernel's for it, udp-clients by the proxy's CPU time per client.")
     lines.append("")
     for g in summary["groups"]:
         sc = lookup(g["scenario"])

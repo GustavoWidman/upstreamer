@@ -11,7 +11,7 @@ from html import escape
 from pathlib import Path
 
 from .report import rate_label
-from .scenarios import CACHE_OBJECTS, lookup
+from .scenarios import CACHE_OBJECTS, IDLE, lookup
 from .upstreamer import CONTROLS, OURS
 
 SCENARIOS = (
@@ -43,9 +43,16 @@ FORWARDS = (
     ("udp-large", "udp, 1,400 bytes, 16 at a time"),
     ("udp-download", "udp, 43 answers of 1,400 bytes"),
     ("udp-clients", "udp, a new client per datagram"),
+    ("idle-tcp", f"{IDLE:,} idle tcp connections"),
+    ("idle-udp", f"{IDLE:,} idle udp clients"),
 )
 # What a panel shows other than a rate, all of it better when less.
-LESS = {"idle-tls": "memory, less is better", "udp-clients": "µs of proxy cpu per client, less is better"}
+LESS = {
+    "idle-tls": "memory, less is better",
+    "udp-clients": "µs of proxy cpu per client, less is better",
+    "idle-tcp": "memory with the kernel's, less is better",
+    "idle-udp": "memory with the kernel's, less is better",
+}
 PATHS = (("lan", "same network"), ("inet", "40 ms away"))
 PROTOCOLS = (("h1", "http/1.1"), ("h2", "http/2"), ("h3", "http/3"))
 COLUMNS = 3
@@ -80,7 +87,7 @@ Panel = tuple[str, str, list[tuple[str, float, str]]]
 
 def bars(group: dict) -> list[tuple[str, float, str]]:
     """The bars of a micro-scenario."""
-    memory, less = group["scenario"] == "idle-tls", group["scenario"] in LESS
+    memory, less = lookup(group["scenario"]).idle, group["scenario"] in LESS
     out = []
     for server, s in group["servers"].items():
         v = s.get("median")
