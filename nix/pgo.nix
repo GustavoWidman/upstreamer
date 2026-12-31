@@ -32,6 +32,7 @@ pkgs.runCommand "upstreamer.profdata"
     head -c 1048576 /dev/zero > upload
 
     tls='"cert": "missing.pem", "key": "missing.key", "redirectHttp": false'
+    h2='{ "to": "http://127.0.0.1:18080", "http2": true }'
     cat > upstreamer.json <<EOF
     {
       "version": 1,
@@ -42,7 +43,11 @@ pkgs.runCommand "upstreamer.profdata"
         { "name": "tls", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18443"],
           "routes": [{ "proxy": "http://127.0.0.1:18080" }], "tls": { $tls, "http3": true } },
         { "name": "static", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18444"],
-          "routes": [{ "files": { "root": "$PWD/www" } }], "tls": { $tls, "http3": false } }
+          "routes": [{ "files": { "root": "$PWD/www" } }], "tls": { $tls, "http3": false } },
+        { "name": "h1-to-h2", "hosts": ["*"], "listen": ["127.0.0.1:18082"],
+          "routes": [{ "proxy": $h2 }] },
+        { "name": "tls-to-h2", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18445"],
+          "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } }
       ]
     }
     EOF
@@ -81,6 +86,12 @@ pkgs.runCommand "upstreamer.profdata"
     load 1300000 -c16 -m8 --sni=localhost https://127.0.0.1:18444/small.html
     load 160000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1024
     load 5000 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1048576
+
+    # The same proxy with HTTP/2 to the origin, as services that speak gRPC are reached.
+    load 100000 -c64 --h1 http://127.0.0.1:18082/bytes/1024
+    load 200000 -c16 -m8 --sni=localhost https://127.0.0.1:18445/bytes/1024
+    load 2500 -c16 --h1 --sni=localhost https://127.0.0.1:18445/bytes/1048576
+    load 2500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18445/bytes/2
 
     # Browsers: a connection for a few requests, each with the header fields a browser sends.
     # The connections open over some seconds: h2load would open all of them at once.
