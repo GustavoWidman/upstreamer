@@ -1,7 +1,7 @@
 """SVG charts of a run's results (`bench report --charts DIR`).
 
-Three figures of small multiples: the micro-scenarios and the cache scenarios, a panel each, and
-the mix cells' capacities, a panel per path and protocol. A panel has a bar per server, upstreamer's
+Four figures of small multiples: the micro-scenarios, the cache scenarios and the forwards, a panel
+each, and the mix cells' capacities, a panel per path and protocol. A panel has a bar per server, upstreamer's
 in the accent color, with its cache in memory or on disk, and every other server's in gray. Bars start at zero and each panel has a scale of its own. Every
 server with a result is drawn, whoever wins. GitHub shows an image without its page's styles, so
 each figure is written twice, for a light and a dark page.
@@ -11,7 +11,7 @@ from html import escape
 from pathlib import Path
 
 from .report import rate_label
-from .scenarios import CACHE_OBJECTS
+from .scenarios import CACHE_OBJECTS, lookup
 from .upstreamer import CONTROLS, OURS
 
 SCENARIOS = (
@@ -34,6 +34,18 @@ CACHE = (
     ("cache-gzip", "64 KiB page as gzip, http/1.1 over tls"),
     ("cache-1m", "1 MiB, http/1.1 over tls"),
 )
+FORWARDS = (
+    ("tcp-small", "tcp, 1 KiB answers"),
+    ("tcp-large", "tcp, 1 MiB answers"),
+    ("tcp-connect", "tcp, a new connection per answer"),
+    ("udp-small", "udp, 64 bytes, one at a time"),
+    ("udp-burst", "udp, 64 bytes, 16 at a time"),
+    ("udp-large", "udp, 1,400 bytes, 16 at a time"),
+    ("udp-download", "udp, 43 answers of 1,400 bytes"),
+    ("udp-clients", "udp, a new client per datagram"),
+)
+# What a panel shows other than a rate, all of it better when less.
+LESS = {"idle-tls": "memory, less is better", "udp-clients": "µs of proxy cpu per client, less is better"}
 PATHS = (("lan", "same network"), ("inet", "40 ms away"))
 PROTOCOLS = (("h1", "http/1.1"), ("h2", "http/2"), ("h3", "http/3"))
 COLUMNS = 3
@@ -68,7 +80,7 @@ Panel = tuple[str, str, list[tuple[str, float, str]]]
 
 def bars(group: dict) -> list[tuple[str, float, str]]:
     """The bars of a micro-scenario."""
-    memory = group["scenario"] == "idle-tls"
+    memory, less = group["scenario"] == "idle-tls", group["scenario"] in LESS
     out = []
     for server, s in group["servers"].items():
         v = s.get("median")
@@ -80,7 +92,7 @@ def bars(group: dict) -> list[tuple[str, float, str]]:
         else:
             label = ("≥" if s.get("fallback") == "loadgen_bound" else "") + number(v)
         out.append((server, v, label))
-    return sorted(out, key=lambda b: b[1], reverse=not memory)
+    return sorted(out, key=lambda b: b[1], reverse=not less)
 
 
 def micro_panels(summary: dict, path: str, profile: str, scenarios=SCENARIOS) -> list[Panel]:
@@ -90,7 +102,7 @@ def micro_panels(summary: dict, path: str, profile: str, scenarios=SCENARIOS) ->
         if g["mode"] == "closed" and g.get("path") == path and g["profile"] == profile
     }
     return [
-        (title, "memory, less is better" if s == "idle-tls" else "requests per second", groups[s])
+        (title, LESS.get(s, f"{lookup(s).unit}s per second"), groups[s])
         for s, title in scenarios
         if groups.get(s)
     ]
@@ -181,6 +193,7 @@ def write(summary: dict, directory: Path, path: str = "lan", profile: str = "fle
     figures = (
         ("benchmarks", micro_panels(summary, path, profile)),
         ("cache", micro_panels(summary, path, profile, CACHE)),
+        ("forwards", micro_panels(summary, path, profile, FORWARDS)),
         ("page-load", mix_panels(summary, profile)),
     )
     for name, panels in figures:

@@ -75,6 +75,13 @@ class Stat:
         return d
 
 
+def _cpu_us(rec: dict) -> float | None:
+    """The proxy's CPU time per answered request, without the kernel's packet work in softirq."""
+    requests = (rec.get("result") or {}).get("requests")
+    cpu_s = ((rec.get("usage") or {}).get("proxy") or {}).get("cpu_s", 0)
+    return cpu_s * 1e6 / requests if requests else None
+
+
 def _metric(rec: dict) -> tuple[str, bool, float | None]:
     if rec["scenario"] == "idle-tls" or rec.get("idle"):
         idle = rec.get("idle") or {}
@@ -82,6 +89,8 @@ def _metric(rec: dict) -> tuple[str, bool, float | None]:
     res = rec.get("result") or {}
     if rec["mode"] == "open":
         return "p99_ms", False, (res.get("latency") or {}).get("p99_ms")
+    if rec["scenario"] in SCENARIOS and SCENARIOS[rec["scenario"]].arrivals:
+        return "proxy_cpu_us", False, _cpu_us(rec)
     return "rps", True, res.get("rps")
 
 
@@ -143,19 +152,14 @@ def summarize(records: list[dict]) -> dict:
                 "bytes_per_s_median": _median([x.get("bytes_per_s") for x in res]),
                 "bytes_per_response_median": _median([x["bytes"] / x["requests"] for x in res if x.get("requests") and "bytes" in x]),
                 "body_bytes_median": _median([(r.get("answer") or {}).get("body_bytes") for r in valid]),
+                "lost_share_median": _median([x.get("lost_share") for x in res]),
                 "p50_ms_median": _median([(x.get("latency") or {}).get("p50_ms") for x in res]),
                 "p99_ms_median": _median([(x.get("latency") or {}).get("p99_ms") for x in res]),
                 "p999_ms_median": _median([(x.get("latency") or {}).get("p999_ms") for x in res]),
                 "proxy_util_median": _median([(u.get("proxy") or {}).get("util") for u in usage]),
                 "loadgen_util_max": max([(u.get("loadgen") or {}).get("util") or 0 for u in usage], default=None),
                 "origin_util_max": max([(u.get("origin") or {}).get("util") or 0 for u in usage], default=None),
-                "proxy_cpu_us_per_req_median": _median(
-                    [
-                        (u.get("proxy") or {}).get("cpu_s", 0) * 1e6 / x["requests"]
-                        for u, x in zip(usage, res)
-                        if x.get("requests")
-                    ]
-                ),
+                "proxy_cpu_us_per_req_median": _median([_cpu_us(r) for r in valid]),
                 "origin_connections_median": _median([(r.get("origin") or {}).get("connections_peak") for r in valid]),
                 "origin_thread_util_max": max(
                     [(r.get("origin") or {}).get("busiest_thread") or 0 for r in valid], default=None
@@ -265,12 +269,14 @@ def _fmt(metric: str, v: float | None) -> str:
         return f"{v:,.0f}"
     if metric == "proxy_pss_bytes":
         return f"{v / 2**20:,.1f} MiB"
+    if metric == "proxy_cpu_us":
+        return f"{v:.1f} us"
     return f"{v:.2f} ms"
 
 
 def markdown(summary: dict) -> str:
     lines = ["# Benchmark summary", ""]
-    lines.append("Median and range over valid runs. `n` counts valid runs; `bad` counts runs flagged invalid (errors, work mismatch, saturated load generator, host noise) or failed, including re-queued attempts. A server with no valid runs whose runs failed only on a host ceiling (proxy steal, or a saturated load generator) is summarized from those runs and labelled; a loadgen-bound median is a lower bound. Closed loop ranks by req/s, open loop by p99 at the fixed rate, idle-tls by proxy PSS with 10k connections open.")
+    lines.append("Median and range over valid runs. `n` counts valid runs; `bad` counts runs flagged invalid (errors, work mismatch, saturated load generator, host noise) or failed, including re-queued attempts. A server with no valid runs whose runs failed only on a host ceiling (proxy steal, or a saturated load generator) is summarized from those runs and labelled; a loadgen-bound median is a lower bound. Closed loop ranks by req/s, open loop by p99 at the fixed rate, idle-tls by proxy PSS with 10k connections open, udp-clients by the proxy's CPU time per client.")
     lines.append("")
     for g in summary["groups"]:
         sc = lookup(g["scenario"])
@@ -293,6 +299,8 @@ def markdown(summary: dict) -> str:
                 mark += " [load generator saturated: lower bound]"
             if st.get("experimental"):
                 mark += " [experimental]"
+            if st.get("lost_share_median"):
+                mark += f" [{100 * st['lost_share_median']:.2f}% lost]"
             rng = f"{_fmt(metric, st.get('min'))} to {_fmt(metric, st.get('max'))}" if st.get("values") else "-"
             def ms(k):
                 v = st.get(k)
