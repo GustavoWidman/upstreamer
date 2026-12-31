@@ -897,6 +897,7 @@ the connections and streams of the one that proxies the same response, so
 | `cache-gzip` | one 64 KiB page of HTML that the server compresses with gzip, over TLS 1.3, 32 connections | `cache-64k` |
 | `cache-1m` | one 1 MiB response over TLS 1.3, 32 connections | `large-response` |
 | `cache-h1-many` | 10,000 distinct 1 KiB responses, HTTP/1.1 cleartext, 256 connections | `cache-h1` |
+| `cache-fill` | 1 KiB responses that nobody asked for before, HTTP/1.1 cleartext, 256 connections | `h1` |
 
 `cache-h1-many` asks for object k with weight k^-0.8, a Zipf distribution whose
 exponent lies in the 0.64 to 0.83 that Breslau et al. (INFOCOM 1999) fitted to
@@ -904,6 +905,14 @@ six proxy traces. Each wrk thread draws a fixed sequence of 131,072 requests bef
 the run, from its own seed, and walks it from a Lua `request()`; the first 100
 objects take 30% of the requests. The Lua call costs the load generator, not the
 server.
+
+`cache-fill` is the other side: every request is for a new object, which the server
+fetches from the origin and stores, so against `h1` it is what storing costs. Each
+wrk thread counts through ids of its own, and the warm-up and the window through
+different ones. A fast server stores more than its cache holds, so from then on
+the number has the cost of making room in it. After the window the harness asks again for 64
+objects of each thread from shortly before the end, and at least 90% must come from
+the cache; a server that stopped storing fails the run.
 
 The origin's responses are fresh for an hour, longer than any run, so a cache
 has no reason to ask again.
@@ -916,7 +925,7 @@ a whole pass sends the origin nothing. A server that still asks after ten
 passes does not cache the scenario, and its run fails.
 
 **The validity rule.** A cache that works sends the origin nothing in the timed
-window. When the origin's request counter moved by more than one in a thousand
+window, `cache-fill` aside. When the origin's request counter moved by more than one in a thousand
 of the requests answered in it, the run is flagged `cache_missed` and is
 invalid: it enters no median, and the report's fallback for host ceilings does
 not take it either. The limit leaves room for a stray request, and is low enough
@@ -952,7 +961,7 @@ squid does not compress, so the scenario is n/a for it.
 
 **What is compared.** Every cache is held in memory or in files read through the
 page cache, with room for 1 GiB, or for 65,536 responses where the server counts
-entries, so none evicts. File caches live in the run's directory and are
+entries, so none evicts but in `cache-fill`. File caches live in the run's directory and are
 deleted when the server stops. Access logs are off, as everywhere.
 
 | Server | Cache |

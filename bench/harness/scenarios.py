@@ -110,6 +110,8 @@ class Scenario:
     features: frozenset[Feature] = frozenset()
     key_header: str | None = None
     objects: int = 1
+    # In a cache scenario: every request is for an object that nobody asked for before.
+    fresh: bool = False
     origin_protocol: Protocol = Protocol.H1
     forward: Forward | None = None
     # Over UDP: the datagrams that answer one message, or 0 where the message itself comes back,
@@ -146,7 +148,13 @@ class Scenario:
     @property
     def reaches_origin(self) -> bool:
         """Whether every request of the scenario is one at the origin."""
-        return self.proxied and not self.cached
+        return self.proxied and (not self.cached or self.fresh)
+
+    @property
+    def gzip_level(self) -> int | None:
+        """The level to compress at, or None for each server's default. A cache compresses a page once,
+        so there the level is no part of the load."""
+        return GZIP_LEVEL if Feature.GZIP in self.features and not self.cached else None
 
     @property
     def in_flight(self) -> int:
@@ -397,11 +405,12 @@ def page_path(object_id: int, nbytes: int) -> str:
 
 def _cached(
     name: str, description: str, endpoint: Endpoint, protocol: Protocol, nbytes: int, connections: int,
-    streams: int = 1, objects: int = 1, version: int = 1, gzip: bool = False,
+    streams: int = 1, objects: int = 1, version: int = 1, gzip: bool = False, fresh: bool = False,
 ) -> Scenario:
     return Scenario(
         name, version, description, endpoint, protocol, (page_path if gzip else cache_path)(0, nbytes), nbytes,
         connections, streams, features=frozenset({Feature.CACHE} | ({Feature.GZIP} if gzip else set())), objects=objects,
+        fresh=fresh,
     )
 
 
@@ -425,6 +434,10 @@ CACHE_SCENARIOS = (
         "cache-h1-many",
         f"h1, {CACHE_OBJECTS:,} distinct 1 KiB responses from the cache, their popularity Zipf with exponent {CACHE_SKEW}",
         Endpoint.H1, Protocol.H1, SMALL, 256, objects=CACHE_OBJECTS,
+    ),
+    _cached(
+        "cache-fill", "h1, every request for a 1 KiB response that is not in the cache yet and is stored on its way",
+        Endpoint.H1, Protocol.H1, SMALL, 256, fresh=True,
     ),
 )
 SCENARIOS |= {s.name: s for s in CACHE_SCENARIOS}

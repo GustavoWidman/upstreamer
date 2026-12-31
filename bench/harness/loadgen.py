@@ -30,7 +30,14 @@ SNI = "localhost"
 IDLE_HOLD_S = 10
 IDLE_FORWARD_OPENING = 64
 OBJECT_DRAWS = 1 << 17
+# Where the ids of a load that never asks twice begin, for a warm-up and for a window, and how many
+# each of its threads has.
+FRESH_IDS = {False: 1_000_000_000_000, True: 2_000_000_000_000}
+IDS_PER_THREAD = 1_000_000_000
 FILL_CLIENTS = 16
+AGAIN = 64
+# In percent of the size. Uncompressed the page is over four times as large.
+COMPRESSED_SLACK = 5
 
 
 def port(scenario: Scenario, port_override: int | None = None) -> int:
@@ -107,6 +114,7 @@ class LoadResult:
     latency: Latency
     errors: Errors
     mismatched: int = 0
+    last_ids: list[int] = field(default_factory=list)
     lost: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -153,7 +161,8 @@ class Plan:
 
 
 def _wrk_script(
-    scenario: Scenario, path: Path, connect: tuple[str, int] | None = None, body_bytes: int | None = None
+    scenario: Scenario, path: Path, connect: tuple[str, int] | None = None, body_bytes: int | None = None,
+    first_id: int = 0,
 ) -> Path:
     lines = [f'wrk.method = "{scenario.method}"']
     if connect:
@@ -227,6 +236,30 @@ end
 request = function()
   at = at % #order + 1
   return requests[order[at]]
+end
+"""
+        )
+    if scenario.fresh:
+        # Each thread counts through ids of its own, and says at the end how far it got.
+        lines.append(
+            f"""
+local threads = {{}}
+setup = function(thread)
+  thread:set("at", {first_id} + #threads * {IDS_PER_THREAD})
+  table.insert(threads, thread)
+end
+local head, tail
+init = function(args)
+  head, tail = wrk.format(nil, "/cache/@/{scenario.response_bytes}"):match("^(.-)@(.*)$")
+end
+request = function()
+  at = at + 1
+  return head .. string.format("%d", at) .. tail
+end
+checked = function()
+  for _, thread in ipairs(threads) do
+    io.write(string.format("BENCH_LAST_ID %d\\n", thread:get("at")))
+  end
 end
 """
         )
@@ -361,7 +394,7 @@ def plan(
         target = url(scenario, port_override, url_host(scenario, host))
         name = "wrk2" if rate else "wrk"
         connect = (host, target_port) if named and net.namespaced else None
-        script = _wrk_script(scenario, workdir / f"{tag}.lua", connect, body_bytes)
+        script = _wrk_script(scenario, workdir / f"{tag}.lua", connect, body_bytes, FRESH_IDS[measured])
         argv = [
             tool(name).exe(name),
             "-t",
@@ -420,6 +453,19 @@ def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> 
     return plans
 
 
+def again_plan(scenario: Scenario, workdir: Path, host: str, last_ids: list[int]) -> tuple[list[str], int]:
+    """An h2load command that asks a last time for objects each thread of a `fresh` load got shortly
+    before its end, and the number of its requests. The very last ones may not have arrived."""
+    ids = [i for last in last_ids for i in range(last - scenario.in_flight - AGAIN + 1, last - scenario.in_flight + 1)]
+    listing = workdir / "again.txt"
+    origin = url(scenario, host=url_host(scenario, host)).removesuffix(scenario.path)
+    listing.write_text("".join(f"{origin}{scenario.object_path(i)}\n" for i in ids))
+    return [
+        tool("h2load").exe("h2load"), "-t", "1", "-c", "1", "-m", "1", "-n", str(len(ids)),
+        *h2load_flags(scenario), f"--connect-to={host}:{port(scenario)}", "-i", str(listing),
+    ], len(ids)
+
+
 def answered(text: str, requests: int, response_bytes: int | None) -> str | None:
     """None when h2load's output says all `requests` got a 2xx with a body of `response_bytes`
     (any body where that is None), else what it says."""
@@ -451,6 +497,7 @@ def _parse_wrk(p: Plan, text: str) -> LoadResult:
         bytes=int(v["bytes"]),
         body_bytes=int(checked.group(2)) if checked else None,
         mismatched=int(v["requests"]) - int(checked.group(1)) if checked else 0,
+        last_ids=[int(i) for i in re.findall(r"BENCH_LAST_ID (\d+)", text)],
         latency=Latency(
             p50_ms=v["p50"] / 1e3,
             p99_ms=v["p99"] / 1e3,

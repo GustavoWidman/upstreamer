@@ -70,6 +70,8 @@ BALANCE_SHARE_MIN = 0.2
 LOST_SHARE_MAX = 0.001
 ANSWERS = 16
 CACHE_FILL_PASSES_MAX = 10
+# Of the objects a `cache-fill` load got shortly before its end, how many the cache must still have.
+STORED_MIN = 0.9
 # The share of the origin's requests an access log must hold, and how long its last lines may take:
 # servers write them in blocks.
 LOGGED_MIN = 0.999
@@ -515,6 +517,21 @@ class Runner:
         except RuntimeError as e:
             raise RuntimeError(f"{server.name} {e}") from None
 
+    def check_stored(self, spec: RunSpec, run_dir: Path, last_ids: list[int]) -> float:
+        """The share of the objects from the end of a `fresh` load that the server answers from its
+        cache. Raises when that is under STORED_MIN: a server that stops storing does less than the
+        others."""
+        assert self.origin
+        argv, requests = loadgen.again_plan(spec.scenario, run_dir, self.target(spec.server), last_ids)
+        before = self.origin.stats()["requests"]
+        out = subprocess.run(self.net.argv("client", argv), capture_output=True, text=True, timeout=60, cwd=run_dir).stdout
+        if failure := loadgen.answered(out, requests, spec.scenario.response_bytes):
+            raise RuntimeError(f"asking for stored objects again: {failure}")
+        stored = 1 - (self.origin.stats()["requests"] - before) / requests
+        if stored < STORED_MIN:
+            raise RuntimeError(f"{spec.server.name} stored {stored:.0%} of the last responses")
+        return stored
+
     def check_log(self, spec: RunSpec, run_dir: Path, requests: int, cut: int = 0) -> dict:
         """The size of the server's access log, which must hold the `requests` the origin answered
         since the server started, but for the `cut` whose client left before the answer. Raises when
@@ -578,6 +595,8 @@ class Runner:
                 record.update(self._measure_idle(spec, scope, run_dir))
             else:
                 record.update(self._measure(spec, scope, run_dir, answer))
+            if spec.scenario.fresh:
+                record["stored_share"] = self.check_stored(spec, run_dir, record["result"]["last_ids"])
             if spec.scenario.logged:
                 # The warm-up and the measured window each end with requests in flight.
                 record["access_log"] = self.check_log(
@@ -709,7 +728,7 @@ class Runner:
             if off:
                 flags.append("work_mismatch")
         origin_requests = out["origin"]["requests"]
-        if sc.cached:
+        if sc.cached and not sc.fresh:
             if cache_missed(origin_requests, result.requests):
                 flags.append("cache_missed")
         elif sc.proxied:
