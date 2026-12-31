@@ -146,6 +146,10 @@ with the HTTPS redirect of a TLS site. `check` names both sites.
 | `http3` | the top-level `http3` | serve HTTP/3 beside HTTPS and advertise it with `Alt-Svc` |
 | `hsts` | on when `redirectHttp` is in effect | `true`, `false`, or `{ maxAge?, includeSubDomains?, preload? }`: the `Strict-Transport-Security` policy, see below |
 
+A client gets the certificate of the host name it asks for, and none without a name. So a TLS site
+lists its names in `hosts`: `*` and IP addresses pick no certificate, and `check` warns when a site
+has nothing else. `*` beside the names answers requests for other hosts on their connections.
+
 `hsts` sends HTTP Strict Transport Security (RFC 6797). A browser that has seen it uses HTTPS
 for the site's names, on every port, until `maxAge` runs out, and does not let anyone click
 through a certificate warning. The field goes on every response over HTTPS and HTTP/3, errors,
