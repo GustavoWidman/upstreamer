@@ -219,6 +219,7 @@ def server() -> Server:
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
             f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
             f"cache-gzip: {ENCODE}",
+            "websocket: no setting; a proxy step passes an upgrade on by itself",
             f"gzip: the same encode step without the cache; it compresses at level {GZIP_LEVEL}, which no setting changes",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),

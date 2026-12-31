@@ -88,7 +88,7 @@ MEMORY = ("proxy_pss_bytes", "proxy_memory_bytes")
 def _metric(rec: dict) -> tuple[str, bool, float | None]:
     if rec["scenario"] == "idle-tls" or rec.get("idle"):
         idle = rec.get("idle") or {}
-        if rec["scenario"] in SCENARIOS and SCENARIOS[rec["scenario"]].forward:
+        if rec["scenario"] in SCENARIOS and SCENARIOS[rec["scenario"]].with_kernel_memory:
             return "proxy_memory_bytes", False, idle.get("total_bytes")
         return "proxy_pss_bytes", False, idle.get("pss_bytes")
     res = rec.get("result") or {}

@@ -17,6 +17,7 @@ def features(ctx: Context) -> dict[str, str]:
     f = ctx.features
     v = ctx.values()
     http, location, servers = [], [], []
+    connection = ['            proxy_set_header Connection "";']
     upstream = [f"        server {v['origin']};"]
     if f & {F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH}:
         upstream.append(f"        server {v['origin2']};")
@@ -43,6 +44,9 @@ def features(ctx: Context) -> dict[str, str]:
         http += ["    gzip on;", "    gzip_proxied any;", "    gzip_vary on;"]
         if ctx.gzip_level:
             http.append(f"    gzip_comp_level {ctx.gzip_level};")
+    if F.WEBSOCKET in f:
+        http.append("    map $http_upgrade $connection_upgrade { default upgrade; '' ''; }")
+        connection = ["            proxy_set_header Upgrade $http_upgrade;", "            proxy_set_header Connection $connection_upgrade;"]
     if F.METRICS in f:
         servers.append(
             f"    server {{\n        listen {v['host']}:{v['admin_port']};\n"
@@ -51,6 +55,7 @@ def features(ctx: Context) -> dict[str, str]:
     return {
         "http_extra": "\n".join(http),
         "upstream": "\n".join(upstream),
+        "connection": "\n".join(connection),
         "location_extra": "\n".join(location),
         "servers_extra": "\n".join(servers),
     }
@@ -101,6 +106,7 @@ SERVER = Server(
         "keys), max_size 1g, inactive 60m, use_temp_path off; no min_uses, so the first response is stored",
         "cache: open_file_cache keeps the cache files' descriptors; sendfile and tcp_nopush as in the usual config, so "
         "cleartext hits go out by sendfile; TLS hits are read into buffers, as kernel TLS is off in every server",
+        "websocket: proxy_set_header Upgrade and Connection from the request, the latter by a map, as the vendor's WebSocket guide has it",
         f"gzip: gzip on as in cache-gzip, with gzip_comp_level {GZIP_LEVEL}",
         "cache-gzip: gzip on with gzip_proxied any and gzip_vary on; gzip_comp_level at its default of 1, gzip_types at its "
         "default of text/html. The cache holds the origin's body and each hit is compressed: gzip is a filter behind the "

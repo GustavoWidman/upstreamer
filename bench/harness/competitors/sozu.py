@@ -27,7 +27,9 @@ SERVER = Server(
     },
     feature_na={Feature.CACHE: "sozu has no response cache", Feature.GZIP: "sozu does not compress responses"},
     template="sozu.toml",
-    features=frozenset({Feature.ACCESS_LOG}),
+    features=frozenset({Feature.ACCESS_LOG, Feature.WEBSOCKET}),
+    feature_template="sozu.toml",
+    feature_tuning=("websocket: no setting; an upgrade makes the session a pipe between the two sockets",),
     access_log='access_logs_target = "file://{{log}}"\n',
     access_log_tuning=(
         "access_logs_target with a file and the ascii format (the default); log_level info, the level it logs "

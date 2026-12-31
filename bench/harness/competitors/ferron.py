@@ -21,7 +21,7 @@ SERVER = Server(
     }
     | dict.fromkeys(FORWARDS, NO_FORWARDS),
     template="ferron.kdl",
-    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG}),
+    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG, Feature.WEBSOCKET}),
     access_log='\n    log "{{log}}"',
     access_log_tuning=("log with its default format, combined",),
     feature_template="ferron-features.kdl",
@@ -32,6 +32,7 @@ SERVER = Server(
     feature_tuning=(
         "cache: the built-in in-memory cache on both proxy sites; cache_max_entries 65536 (default 1024, fewer than "
         "cache-h1-many's objects); cache_max_response_size at its 2 MiB default",
+        "websocket: no setting; proxy passes an upgrade on by itself",
         "gzip: dynamic_compressed, which has no level to set",
         "cache-gzip: dynamic_compressed on both proxy sites, which has no level to set. The cache module comes before the "
         "compression in ferron's order of modules, so it stores the compressed body, by its Vary: Accept-Encoding",

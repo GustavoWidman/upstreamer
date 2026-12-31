@@ -37,7 +37,12 @@ class Feature(StrEnum):
     CACHE = "cache"
     GZIP = "gzip"
     ACCESS_LOG = "access-log"
+    WEBSOCKET = "websocket"
 
+
+# The programs of bench/origin and bench/client that make a load.
+FORWARD_LOAD = "bench-forward"
+CLIENT_LOAD = "bench-client"
 
 LB = frozenset({Feature.LB_ROUND_ROBIN, Feature.LB_LEAST, Feature.LB_HASH})
 
@@ -128,6 +133,21 @@ class Scenario:
         return Feature.ACCESS_LOG in self.features
 
     @property
+    def websocket(self) -> bool:
+        return Feature.WEBSOCKET in self.features
+
+    @property
+    def client_load(self) -> bool:
+        """Whether bench-client makes the load."""
+        return self.websocket or (self.idle and self.protocol is not Protocol.H1)
+
+    @property
+    def with_kernel_memory(self) -> bool:
+        """Whether an idle scenario's result is the proxy's memory with what the kernel holds for it.
+        That is most of it where each client has a connection to the origin as well."""
+        return self.forward is not None or self.websocket
+
+    @property
     def encoding(self) -> str | None:
         """What the clients accept (Accept-Encoding) and the server must compress with; a
         response's size is then the server's own, and `response_bytes` that of the page in it."""
@@ -185,13 +205,15 @@ class Scenario:
     @property
     def unit(self) -> str:
         """What its rate counts."""
+        if self.websocket:
+            return "message"
         if self.forward is not Forward.UDP:
             return "request"
         return "download" if self.answers else "datagram"
 
     @property
     def open_loop(self) -> bool:
-        return not self.idle and not self.forward
+        return not self.idle and not self.forward and not self.websocket
 
 
 SCENARIOS = {
@@ -388,6 +410,32 @@ FEATURE_SCENARIOS = (
         features=frozenset({Feature.GZIP}),
     ),
     Scenario(
+        "ws",
+        1,
+        "WebSocket over TLS 1.3, 256 connections, each sends a message of 1 KiB and waits until the origin's echo of it is back",
+        Endpoint.TLS,
+        Protocol.H1,
+        "/echo",
+        SMALL,
+        connections=256,
+        request_bytes=SMALL,
+        loadgen=CLIENT_LOAD,
+        features=frozenset({Feature.WEBSOCKET}),
+    ),
+    Scenario(
+        "idle-ws",
+        1,
+        "10k WebSockets over TLS, one message each way, then idle; proxy memory with the kernel's for it",
+        Endpoint.TLS,
+        Protocol.H1,
+        "/echo",
+        64,
+        connections=IDLE,
+        request_bytes=64,
+        idle=True,
+        features=frozenset({Feature.WEBSOCKET}),
+    ),
+    Scenario(
         "h2-tls-all",
         3,
         "h2-tls, round robin over two health-checked origin addresses, per-client rate limit on the "
@@ -470,7 +518,6 @@ def over_h2_origin(name: str) -> Scenario:
 ORIGIN_H2_SCENARIOS = tuple(over_h2_origin(name) for name in ORIGIN_H2_PAIRS)
 SCENARIOS |= {s.name: s for s in ORIGIN_H2_SCENARIOS}
 
-FORWARD_LOAD = "bench-forward"
 DATAGRAM = 1400
 UDP_CLIENTS = 64
 UDP_ARRIVALS = 5000

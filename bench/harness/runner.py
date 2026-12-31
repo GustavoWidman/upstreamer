@@ -34,6 +34,7 @@ from .procs import (
 from .scenarios import (
     CACHE_ORIGIN_SHARE_MAX,
     METRICS_SCRAPE_S,
+    CLIENT_LOAD,
     FORWARD_LOAD,
     LARGE,
     LARGE_FILE,
@@ -225,11 +226,17 @@ def probe(
     succeed with the expected body size, else a reason. A compressed body has the size its server
     gives it, which Runner.check_answer looks at."""
     net = net or Network()
+    host = host or net.server_host
+    port = loadgen.port(scenario, port_override)
     if scenario.loadgen == FORWARD_LOAD:
-        return probe_forward(scenario, port_override, workdir, net, host or net.server_host)
+        argv = loadgen.forward_argv(scenario, host, port, 1, 0.1, clients=1, arrivals=100)
+        return probe_load(scenario, FORWARD_LOAD, argv, workdir, net)
+    if scenario.websocket:
+        argv = loadgen.messages_argv(scenario, host, port, tuple(os.sched_getaffinity(0))[:1], 0.1, connections=1)
+        return probe_load(scenario, CLIENT_LOAD, argv, workdir, net)
     slow = probe_transfer_s(scenario, net)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
-            *loadgen.h2load_flags(scenario), *loadgen.h2load_target(scenario, host or net.server_host, port_override)]
+            *loadgen.h2load_flags(scenario), *loadgen.h2load_target(scenario, host, port_override)]
     try:
         out = subprocess.run(
             net.argv("client", argv), capture_output=True, text=True, timeout=15 + slow, cwd=workdir
@@ -248,10 +255,9 @@ def probe(
     return None
 
 
-def probe_forward(scenario: Scenario, port_override: int | None, workdir: Path, net: Network, host: str) -> str | None:
-    """Return None when a tenth of a second of one client, or of a client every 10 ms, gets all it
-    asks for, else a reason."""
-    argv = loadgen.forward_argv(scenario, host, loadgen.port(scenario, port_override), 1, 0.1, clients=1, arrivals=100)
+def probe_load(scenario: Scenario, name: str, argv: list[str], workdir: Path, net: Network) -> str | None:
+    """Return None when the load `argv`, a tenth of a second of one client or of a client every 10 ms,
+    gets all it asks for, else a reason."""
     output = workdir / "probe.out"
     with output.open("wb") as f:
         try:
@@ -259,7 +265,7 @@ def probe_forward(scenario: Scenario, port_override: int | None, workdir: Path, 
         except subprocess.TimeoutExpired:
             return "probe timed out"
     try:
-        result = loadgen.Plan(FORWARD_LOAD, argv, output, None, argv).parse()
+        result = loadgen.Plan(name, argv, output, None, argv).parse()
     except RuntimeError as e:
         return f"probe failed: {e}"
     if not result.requests or result.errors.total or result.lost:
@@ -795,7 +801,7 @@ class Runner:
         th.join()
         fin = box["fin"]
         result = main.parse()
-        held = max(samples, key=lambda s: s["total" if sc.forward else "pss"])
+        held = max(samples, key=lambda s: s["total" if sc.with_kernel_memory else "pss"])
         idle = {
             "connections_target": sc.connections,
             "connections_reached_origin": connected,

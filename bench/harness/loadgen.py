@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .network import Network
-from .scenarios import CACHE_SKEW, CLIENT_KEYS, FORWARD_LOAD, Endpoint, Forward, Protocol, Scenario, client_key
+from .scenarios import CACHE_SKEW, CLIENT_KEYS, CLIENT_LOAD, FORWARD_LOAD, Endpoint, Forward, Protocol, Scenario, client_key
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
@@ -27,8 +27,12 @@ from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 # nothing the client's namespace reaches, so wrk's script and the --connect-to of oha and h2load
 # send them to the proxy's address.
 SNI = "localhost"
+# The harness's own holds idle connections over HTTP/1.1 and the forwards; bench-client all others.
+IDLE_CLIENT = "idle_client"
 IDLE_HOLD_S = 10
-IDLE_FORWARD_OPENING = 64
+# How many idle connections open at once where a burst could overflow a proxy's socket: first datagrams, or
+# connections that each need one more to the origin.
+IDLE_OPENING_FEW = 64
 OBJECT_DRAWS = 1 << 17
 # Where the ids of a load that never asks twice begin, for a warm-up and for a window, and how many
 # each of its threads has.
@@ -151,7 +155,9 @@ class Plan:
         text = self.output.read_text(errors="replace")
         if self.tool in ("wrk", "wrk2"):
             return _parse_wrk(self, text)
-        if self.tool == "idle_client":
+        if self.tool == CLIENT_LOAD and self.argv[1] == "ws":
+            return _parse_messages(self, text)
+        if self.tool in (IDLE_CLIENT, CLIENT_LOAD):
             return _parse_idle(self, text)
         if self.tool == "oha":
             return _parse_oha(self, text)
@@ -335,6 +341,17 @@ def forward_argv(
             "--duration", f"{duration_s:g}", *load]
 
 
+def messages_argv(
+    scenario: Scenario, host: str, port: int, cpus: tuple[int, ...], duration_s: float, connections: int
+) -> list[str]:
+    """bench-client's command for a WebSocket scenario, with a thread on each of the CPUs."""
+    return [
+        tool("client").exe(CLIENT_LOAD), "ws", "--target", f"{host}:{port}", "--sni", SNI, "--path", scenario.path,
+        "--connections", str(connections), "--bytes", str(scenario.request_bytes), "--cpus", ",".join(map(str, cpus)),
+        "--duration", f"{duration_s:g}",
+    ]
+
+
 def plan(
     scenario: Scenario,
     cpus: tuple[int, ...],
@@ -368,15 +385,26 @@ def plan(
     def made(name: str, argv: list[str], result: Path | None = None) -> Plan:
         return Plan(name, argv, output, result, net.argv("client", argv))
 
+    if scenario.idle and scenario.client_load:
+        protocol = "ws" if scenario.websocket else str(scenario.protocol)
+        return made(CLIENT_LOAD, [
+            tool("client").exe(CLIENT_LOAD), "idle", "--protocol", protocol, "--target", f"{host}:{target_port}", "--sni", SNI,
+             "--path", scenario.path, "--connections", str(scenario.connections), "--hold", str(IDLE_HOLD_S),
+            *(["--concurrency", str(IDLE_OPENING_FEW)] if scenario.websocket or scenario.protocol is Protocol.H3 else []),
+        ])
     if scenario.idle:
         argv = [
             tool("python3").exe("python3"), "-m", "harness.idle_client",
             "--host", host, "--port", str(target_port), "--sni", SNI,
             "--path", scenario.path, "--connections", str(scenario.connections),
             "--hold", str(IDLE_HOLD_S),
-            *(["--over", str(scenario.forward), "--concurrency", str(IDLE_FORWARD_OPENING)] if scenario.forward else []),
+            *(["--over", str(scenario.forward), "--concurrency", str(IDLE_OPENING_FEW)] if scenario.forward else []),
         ]
-        return made("idle_client", argv)
+        return made(IDLE_CLIENT, argv)
+    if scenario.websocket:
+        if rate:
+            raise ValueError(f"{scenario.name} runs closed loop only")
+        return made(CLIENT_LOAD, messages_argv(scenario, host, target_port, cpus[:threads], duration_s, scenario.connections))
     if scenario.loadgen == FORWARD_LOAD:
         if rate:
             raise ValueError(f"{scenario.name} runs closed loop only")
@@ -595,8 +623,8 @@ def _parse_idle(p: Plan, text: str) -> LoadResult:
     statuses = {int(k): v for k, v in r["statuses"].items()}
     ok = statuses.get(200, 0)
     return LoadResult(
-        tool="idle_client",
-        version="harness",
+        tool=p.tool,
+        version="harness" if p.tool == IDLE_CLIENT else tool("client").version,
         argv=p.argv,
         requests=ok,
         duration_s=r["open_seconds"] + r["hold_seconds"],
@@ -609,6 +637,24 @@ def _parse_idle(p: Plan, text: str) -> LoadResult:
             read=max(0, r["opened"] - r["alive_after_hold"]),
         ),
         notes=[f"opened {r['opened']} in {r['open_seconds']:.1f}s; {r['alive_after_hold']} answered again after {r['hold_seconds']}s idle"],
+    )
+
+
+def _parse_messages(p: Plan, text: str) -> LoadResult:
+    m = re.search(r"BENCH_MESSAGES (.*)", text)
+    if not m:
+        raise RuntimeError(f"{CLIENT_LOAD} printed no result:\n{text[-2000:]}")
+    r = json.loads(m.group(1))
+    return LoadResult(
+        tool=CLIENT_LOAD,
+        version=tool("client").version,
+        argv=p.argv,
+        requests=r["answered"],
+        duration_s=r["duration_s"],
+        bytes=r["body_bytes"],
+        body_bytes=r["body_bytes"],
+        latency=Latency(**{f"{k}_ms": r[f"{k}_ms"] for k in ("p50", "p99", "p999", "max", "mean")}),
+        errors=Errors(connect=r["connect_errors"], read=r["errors"], stream=r["wrong"]),
     )
 
 

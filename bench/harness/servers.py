@@ -174,8 +174,9 @@ class Server:
 
     @property
     def caches_only(self) -> bool:
-        """Whether it has a config for the cache scenarios and for no other feature."""
-        return self.features <= {Feature.CACHE, Feature.GZIP} | PLAIN
+        """Whether it has a config for what a cache, a compressor or a tunnel does, and for none of the
+        features that balance, limit or count requests."""
+        return self.features <= {Feature.CACHE, Feature.GZIP, Feature.WEBSOCKET} | PLAIN
 
     def runs(self, scenario: Scenario) -> bool:
         return self.not_applicable_reason(scenario) is None

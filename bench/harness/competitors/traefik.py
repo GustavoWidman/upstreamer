@@ -89,6 +89,7 @@ SERVER = Server(
         "limits: the rateLimit middleware with average and burst equal to the rate, period 1s, sourceCriterion "
         "requestHeaderName X-Client (or ipStrategy depth 1 behind a trusted peer), or requestHost for one bucket",
         "metrics: metrics.prometheus on a loopback entryPoint, /metrics",
+        "websocket: no setting; a router passes an upgrade on by itself",
         "gzip: the compress middleware with encodings gzip, which has no level to set",
         "trusted: entryPoints forwardedHeaders.trustedIPs <the load generator's address>/32",
     ),

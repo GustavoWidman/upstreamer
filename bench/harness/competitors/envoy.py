@@ -47,6 +47,8 @@ def features(ctx: Context) -> dict[str, str]:
         )
     if F.TRUSTED in f:
         hcm.append("                xff_num_trusted_hops: 1")
+    if F.WEBSOCKET in f:
+        hcm.append("                upgrade_configs: [{ upgrade_type: websocket }]")
     if F.GZIP in f:
         # A response passes the filters in reverse order: listed before the cache, this one sees each hit.
         level = f", compression_level: COMPRESSION_LEVEL_{ctx.gzip_level}" if ctx.gzip_level else ""
@@ -136,6 +138,7 @@ SERVER = Server(
     },
     feature_tuning=(
         "cache: envoy.filters.http.cache with SimpleHttpCache, its in-memory storage, as in the vendor's example",
+        "websocket: upgrade_configs with websocket in each connection manager",
         f"gzip: the compressor filter as in cache-gzip, with COMPRESSION_LEVEL_{GZIP_LEVEL} (default 6)",
         "cache-gzip: the compressor filter with the gzip library and its defaults, before the cache filter in the chain, so "
         "the cache holds the origin's body and each hit is compressed. The cluster's http_filters, which would compress "

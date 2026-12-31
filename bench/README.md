@@ -745,6 +745,8 @@ it.
 | `h1-log` | an access log with a line for every request, in each server's own format |
 | `h1-all` | round robin over two health-checked addresses, a per-client limit keyed on the address a trusted peer forwards in `X-Forwarded-For`, metrics scraped |
 | `gzip` | every response compressed with gzip: one 64 KiB page of HTML from the origin over TLS 1.3, 32 connections, the load of `cache-gzip` |
+| `ws` | WebSockets: 256 connections over TLS 1.3, each sends a message of 1 KiB and waits for its echo |
+| `idle-ws` | 10,000 WebSockets over TLS 1.3, one message each way, held idle; proxy memory with the kernel's |
 | `h2-tls-all` | `h1-all` over HTTP/2 |
 
 wrk sends each request with the next of 1024 client keys (`X-Client: c<k>`, or
@@ -775,6 +777,16 @@ and the table shows the size each server sends. A server that compresses a page 
 it arrives makes every response a little different in length, so a response may be
 5% off the size of the ones checked before the window; the rest of the checks are
 those of [the compressed page](#cache-scenarios). sozu does not compress.
+
+`ws` is the load of `h1-tls` with messages in place of requests, in messages per
+second: what a proxy does for a connection once it has passed the upgrade on.
+`bench-client ws` sends them, one thread per CPU of the load generator, and the
+origin's `/echo` returns each. The client masks a message as RFC 6455 asks, so the
+echo has other bytes than what went out, and compares every echo with its message,
+which carries a count. The origin counts messages as requests, and both counts must
+agree. `idle-ws` holds what `idle-tcp` does, a connection to the client and one to the
+origin each, so its number has the kernel's memory in it too. httpd keeps a thread for
+every WebSocket, so there it runs with enough of them.
 
 Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is
