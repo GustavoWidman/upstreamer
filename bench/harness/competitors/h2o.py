@@ -9,13 +9,17 @@ SERVER = Server(
     not_applicable=dict.fromkeys(FORWARDS, NO_FORWARDS),
     feature_na={Feature.CACHE: "h2o has no cache for proxied responses"},
     template="h2o.yaml",
-    features=frozenset({Feature.ACCESS_LOG, Feature.GZIP}),
+    features=frozenset({Feature.ACCESS_LOG, Feature.GZIP, Feature.WEBSOCKET}),
     feature_template="h2o.yaml",
-    feature_tuning=(f"gzip: compress with gzip at quality {GZIP_LEVEL} (default 1) for the types it takes for compressible, text/html among them",),
+    feature_tuning=(
+        "websocket: proxy.tunnel ON (default OFF)",
+        f"gzip: compress with gzip at quality {GZIP_LEVEL} (default 1) for the types it takes for compressible, text/html among them",
+    ),
     access_log="access-log: {{log}}\n",
     access_log_tuning=("access-log with its default format, combined; it has no buffer to set, so every request is a write",),
     origin_values=lambda ctx: {
         "gzip": f"compress:\n  gzip: {ctx.gzip_level}\n" if ctx.gzip_level else "",
+        "tunnel": "\nproxy.tunnel: ON" if Feature.WEBSOCKET in ctx.features else "",
         "origin_protocol": "\nproxy.http2.ratio: 100\nproxy.http2.force-cleartext: ON" if ctx.h2_origin else ""
     },
     origin_h2_tuning=(

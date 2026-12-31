@@ -59,7 +59,7 @@ SERVER = Server(
         "XDG_CONFIG_HOME": str(ctx.run_dir),
         "XDG_DATA_HOME": str(ctx.run_dir),
     },
-    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED, F.CACHE, F.GZIP, F.ACCESS_LOG}),
+    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED, F.CACHE, F.GZIP, F.ACCESS_LOG, F.WEBSOCKET}),
     access_log="\n\tlog {\n\t\toutput file {{log}} {\n\t\t\troll_disabled\n\t\t}\n\t}",
     access_log_tuning=("log with output file in its JSON format (the default); roll_disabled, so the file stays one",),
     feature_na={F.LIMIT_CLIENT: NO_LIMIT, F.LIMIT_CONST: NO_LIMIT},
@@ -72,6 +72,7 @@ SERVER = Server(
         "cache: caddy has no cache of its own; the cache scenarios run a build of the same version with the Caddy project's "
         "cache-handler plugin (Souin) and its otter storage, an in-memory cache, and no other scenario does",
         "cache: otter size 65536 entries (default 10000, not more than cache-h1-many's objects); ttl 1h, equal to the origin's max-age",
+        "websocket: no setting; reverse_proxy passes an upgrade on by itself",
         f"gzip: encode with gzip at level {GZIP_LEVEL}",
         "cache-gzip: encode gzip at its default level. The plugin orders its cache directive before encode, so the cache is "
         "the outer of the two and stores the compressed body, by the Vary: Accept-Encoding that encode adds",

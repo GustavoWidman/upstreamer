@@ -36,7 +36,7 @@ CACHE_TITLES = (
 )
 FILE_CACHES = ("nginx", "httpd")
 LOAD_TOOLS = (
-    ("client", "page loads (`bench/client`)"),
+    ("client", "page loads, WebSockets and idle connections over HTTP/2 and HTTP/3 (`bench/client`)"),
     ("wrk", "HTTP/1.1"),
     ("h2load", "HTTP/2 and HTTP/3"),
     ("oha", "full handshakes"),
@@ -279,7 +279,8 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
         versions.insert(0, [_bold(OWN), build])
     if versions:
         lines += _table(["server", "version"], "ll", versions)
-    needed = {"client": bool(summary.get("mix")), "origin": bool(_forwarded(summary))}
+    loads = [SCENARIOS[g["scenario"]] for g in summary.get("groups", []) if g["scenario"] in SCENARIOS]
+    needed = {"client": bool(summary.get("mix")) or any(s.client_load for s in loads), "origin": any(s.forward for s in loads)}
     used = [[f"{FORWARD_LOAD if name == 'origin' else name} {tools[name]}", what] for name, what in LOAD_TOOLS
             if name in tools and needed.get(name, True)]
     if used:
@@ -461,7 +462,7 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
             name += f" {m}"
         rows.append([name, *(_shown(scenario.name, v[k]) for k in ("median", "min", "max"))])
         if scenario.idle:
-            for kind in ("total", "anon") if scenario.forward else ("pss",):
+            for kind in ("total", "anon") if scenario.with_kernel_memory else ("pss", "total"):
                 per = v.get(f"{kind}_per_conn_bytes_median")
                 rows[-1].append(f"{per / 1024:.1f} KiB" if per is not None else "")
             continue
@@ -490,11 +491,11 @@ MARKS = {
 
 def _columns(scenario: Scenario) -> list[str]:
     """The heads of a micro-scenario's table, after the server's."""
-    if scenario.idle and scenario.forward:
+    if scenario.idle and scenario.with_kernel_memory:
         each = "client" if scenario.forward is Forward.UDP else "connection"
         return ["memory with the kernel's", "lowest", "highest", f"per {each}", "of it the proxy's own"]
     if scenario.idle:
-        return ["proxy memory (PSS)", "lowest", "highest", "per connection"]
+        return ["proxy memory (PSS)", "lowest", "highest", "per connection", "per connection with the kernel's"]
     if scenario.arrivals:
         return ["proxy CPU per client", "lowest", "highest", "p99 ms", "lost"]
     unit = "req" if scenario.unit == "request" else scenario.unit

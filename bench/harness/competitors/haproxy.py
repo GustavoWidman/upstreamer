@@ -56,6 +56,8 @@ def features(ctx: Context) -> dict[str, str]:
         backend += ["    compression algo gzip", "    compression type text/html"]
         if ctx.gzip_level:
             glob.append(f"    tune.comp.maxlevel {ctx.gzip_level}")
+    if F.WEBSOCKET in f:
+        backend.append("    timeout tunnel 1h")
     if F.METRICS in f:
         sections.append(
             f"frontend metrics\n    bind {v['host']}:{v['admin_port']}\n"
@@ -113,6 +115,7 @@ SERVER = Server(
         "cache: a cache section in shared memory, cache-use and cache-store in the backend; total-max-size 1024 MB; "
         "max-object-size 4 MiB (default a 256th of the size, set so that it does not follow the size); max-age 3600 "
         "(default 60 s, which would expire every object inside a run)",
+        "websocket: timeout tunnel 1h (default: the client's and the server's timeout); haproxy passes an upgrade on by itself",
         f"gzip: compression algo gzip as in cache-gzip, with tune.comp.maxlevel {GZIP_LEVEL}",
         "cache-gzip: compression algo gzip for text/html in the backend, at the default level (tune.comp.maxlevel 1). Each hit "
         "is compressed: haproxy always compresses after the cache has stored the response, and stores none that is "

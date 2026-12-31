@@ -19,13 +19,15 @@ SERVER = Server(
     },
     feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},
     template="lighttpd.conf",
-    features=frozenset({Feature.ACCESS_LOG, Feature.GZIP}),
+    features=frozenset({Feature.ACCESS_LOG, Feature.GZIP, Feature.WEBSOCKET}),
     feature_template="lighttpd.conf",
     origin_values=lambda ctx: {
         "stream": "0" if ctx.gzip_level else "2",
         "gzip": DEFLATE % ctx.gzip_level if ctx.gzip_level else "",
+        "upgrade": 'proxy.header = ( "upgrade" => "enable" )\n' if Feature.WEBSOCKET in ctx.features else "",
     },
     feature_tuning=(
+        'websocket: proxy.header with "upgrade" => "enable" (default disable)',
         f"gzip: mod_deflate for text/html with gzip.level {GZIP_LEVEL} (default 6); server.stream-response-body 0, as it "
         "compresses only responses it has whole",
     ),

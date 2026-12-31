@@ -10,12 +10,19 @@ from ..servers import ALL, FORWARDS, NO_FORWARDS, Context, Server, exe, render
 THREADS_PER_CHILD = 1024
 
 
+def threads(ctx: Context) -> int:
+    """The threads of each child. A WebSocket keeps one for as long as it is open, and the kernel
+    does not spread the connections evenly."""
+    sc = ctx.scenario
+    return max(THREADS_PER_CHILD, 3 * sc.connections // (2 * ctx.workers)) if sc and sc.websocket else THREADS_PER_CHILD
+
+
 def env(ctx) -> dict[str, str]:
     # httpd has no arithmetic in its config; derive the totals here and pass
     # them as ${VAR} references. One listener bucket per child process.
     return {
-        "HTTPD_THREADS_PER_CHILD": str(THREADS_PER_CHILD),
-        "HTTPD_MAX_REQUEST_WORKERS": str(ctx.workers * THREADS_PER_CHILD),
+        "HTTPD_THREADS_PER_CHILD": str(threads(ctx)),
+        "HTTPD_MAX_REQUEST_WORKERS": str(ctx.workers * threads(ctx)),
         "HTTPD_LISTEN_CORES_BUCKETS_RATIO": str(max(1, (os.cpu_count() or 1) // ctx.workers)),
     }
 
@@ -41,7 +48,8 @@ def features(ctx: Context) -> dict[str, str]:
     if ctx.gzip_level:
         gzip += f"\nDeflateCompressionLevel {ctx.gzip_level}"
     cached = Feature.CACHE in ctx.features
-    return {"gzip": gzip, "cache_modules": CACHE_MODULES if cached else "", "cache": render(CACHE, ctx.values()) if cached else ""}
+    upgrade = " upgrade=websocket" if Feature.WEBSOCKET in ctx.features else ""
+    return {"upgrade": upgrade, "gzip": gzip, "cache_modules": CACHE_MODULES if cached else "", "cache": render(CACHE, ctx.values()) if cached else ""}
 
 
 SERVER = Server(
@@ -52,7 +60,7 @@ SERVER = Server(
     template="httpd.conf",
     argv=lambda ctx: [exe("httpd"), "-DFOREGROUND", "-f", str(ctx.config)],
     env=env,
-    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG}),
+    features=frozenset({Feature.CACHE, Feature.GZIP, Feature.ACCESS_LOG, Feature.WEBSOCKET}),
     access_log="""
 LoadModule log_config_module modules/mod_log_config.so
 BufferedLogs On
@@ -77,6 +85,8 @@ CustomLog {{log}} combined
         "CacheDirLength 1; EnableSendfile On for cleartext hits, EnableMMAP on (default)",
         "cache: mod_cache_socache is the other storage; it copies each response out of a shared-memory segment under a mutex and "
         "is documented for small responses (CacheSocacheMaxSize 100 KB by default), so one storage could not run every scenario",
+        "websocket: upgrade=websocket on each ProxyPass; a WebSocket keeps a worker thread for as long as it is open, so with "
+        "10,000 of them ThreadsPerChild is half as many again as each child's share",
         f"gzip: mod_deflate as in cache-gzip, without a cache, with DeflateCompressionLevel {GZIP_LEVEL} (default 6)",
         "cache-gzip: mod_deflate for text/html (AddOutputFilterByType) at zlib's default level. With CacheQuickHandler on, the "
         "cache saves a response behind every content filter, so it stores the compressed body, by its Vary: Accept-Encoding",
