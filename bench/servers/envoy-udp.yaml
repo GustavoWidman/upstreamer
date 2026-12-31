@@ -1,0 +1,40 @@
+static_resources:
+  listeners:
+    - name: forward
+      address:
+        socket_address: { protocol: UDP, address: "{{host}}", port_value: {{h1_port}} }
+      # SOL_SOCKET SO_RCVBUF and SO_SNDBUF
+      socket_options:
+        - { level: 1, name: 8, int_value: 4194304, state: STATE_PREBIND }
+        - { level: 1, name: 7, int_value: 4194304, state: STATE_PREBIND }
+      udp_listener_config:
+        downstream_socket_config: { prefer_gro: true }
+      listener_filters:
+        - name: envoy.filters.udp_listener.udp_proxy
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig
+            stat_prefix: forward
+            idle_timeout: {{idle_s}}s
+            upstream_socket_config: { prefer_gro: true }
+            matcher:
+              on_no_match:
+                action:
+                  name: route
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+                    cluster: origin
+
+  clusters:
+    - name: origin
+      type: STATIC
+      connect_timeout: 5s
+      circuit_breakers:
+        thresholds:
+          - max_connections: 100000
+      load_assignment:
+        cluster_name: origin
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: "{{origin_host}}", port_value: {{origin_port}} }

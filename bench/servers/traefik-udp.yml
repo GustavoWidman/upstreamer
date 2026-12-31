@@ -1,0 +1,17 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+log:
+  level: WARN
+
+entryPoints:
+  forward:
+    address: "{{host}}:{{h1_port}}/udp"
+    udp:
+      timeout: {{idle_s}}s
+
+providers:
+  file:
+    filename: "{{run_dir}}/traefik-dynamic-udp.yml"
+    watch: false

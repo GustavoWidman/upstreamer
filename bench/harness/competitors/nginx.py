@@ -4,6 +4,7 @@ from ..scenarios import (
     LIMIT_CONST_RATE,
     METRICS_PATH,
     Feature,
+    Forward,
 )
 from ..servers import ALL, Context, Server, exe
 
@@ -74,6 +75,14 @@ SERVER = Server(
     feature_values=features,
     origin_values=lambda ctx: {"origin_http_version": "2" if ctx.h2_origin else "1.1"},
     origin_h2_tuning=("proxy_http_version 2; the upstream block and its keepalive 256 as for HTTP/1.1",),
+    forward_templates={Forward.TCP: "nginx-tcp.conf", Forward.UDP: "nginx-udp.conf"},
+    forward_values=lambda ctx: {"responses": "\n        proxy_responses 1;" if ctx.scenario.arrivals else ""},
+    forward_tuning=(
+        "the stream module; listen ... reuseport, with backlog=4096 for TCP and 4 MiB socket buffers for UDP",
+        "TCP: proxy_buffer_size 64k (default 16k); nginx copies through a buffer and does not splice",
+        "UDP: one datagram for each system call, as nginx does without GRO or GSO; proxy_timeout 60s",
+        "udp-clients: proxy_responses 1, which ends a session at its answer, and proxy_timeout 1s",
+    ),
     stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the upstream block (round robin by default), least_conn, "
@@ -106,5 +115,7 @@ SERVER = Server(
         "https://www.f5.com/company/blog/nginx/socket-sharding-nginx-release-1-9-1",
         "https://nginx.org/en/docs/http/ngx_http_v3_module.html",
         "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering",
+        "https://nginx.org/en/docs/stream/ngx_stream_core_module.html#listen",
+        "https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html",
     ),
 )

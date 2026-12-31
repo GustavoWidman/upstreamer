@@ -18,6 +18,8 @@ class Capability(StrEnum):
     H3 = "h3"
     STATIC = "static"
     H2_ORIGIN = "h2-origin"
+    TCP_FORWARD = "tcp-forward"
+    UDP_FORWARD = "udp-forward"
 
 
 class Feature(StrEnum):
@@ -70,6 +72,13 @@ class Protocol(StrEnum):
     H3 = "h3"
 
 
+class Forward(StrEnum):
+    """What a scenario has the proxy pass on without reading it."""
+
+    TCP = "tcp"
+    UDP = "udp"
+
+
 SMALL = 1024
 MEDIUM = 64 << 10
 LARGE = 1 << 20
@@ -97,6 +106,11 @@ class Scenario:
     key_header: str | None = None
     objects: int = 1
     origin_protocol: Protocol = Protocol.H1
+    forward: Forward | None = None
+    # Over UDP: the datagrams that answer one message, or 0 where the message itself comes back,
+    # and the clients that arrive each second, or 0 where `connections` of them stay.
+    answers: int = 0
+    arrivals: int = 0
 
     @property
     def cached(self) -> bool:
@@ -137,6 +151,8 @@ class Scenario:
     @property
     def requires(self) -> tuple[Capability, ...]:
         """What the client's side of the scenario takes, then what the origin's side does."""
+        if self.forward:
+            return (Capability.TCP_FORWARD if self.forward is Forward.TCP else Capability.UDP_FORWARD,)
         if self.endpoint is Endpoint.STATIC:
             client = Capability.STATIC
         elif self.endpoint is Endpoint.H1:
@@ -150,8 +166,15 @@ class Scenario:
         return (client, Capability.H2_ORIGIN) if self.h2_origin else (client,)
 
     @property
+    def unit(self) -> str:
+        """What its rate counts."""
+        if self.forward is not Forward.UDP:
+            return "request"
+        return "download" if self.answers else "datagram"
+
+    @property
     def open_loop(self) -> bool:
-        return not self.idle
+        return not self.idle and not self.forward
 
 
 SCENARIOS = {
@@ -401,6 +424,54 @@ def over_h2_origin(name: str) -> Scenario:
 
 ORIGIN_H2_SCENARIOS = tuple(over_h2_origin(name) for name in ORIGIN_H2_PAIRS)
 SCENARIOS |= {s.name: s for s in ORIGIN_H2_SCENARIOS}
+
+FORWARD_LOAD = "bench-forward"
+DATAGRAM = 1400
+UDP_CLIENTS = 64
+UDP_ARRIVALS = 5000
+
+
+def _tcp(name: str, description: str, nbytes: int, connections: int, **load) -> Scenario:
+    """HTTP/1.1 without TLS, which the proxy passes on as bytes."""
+    return Scenario(
+        name, 1, description, Endpoint.H1, Protocol.H1, f"/bytes/{nbytes}", nbytes, connections, forward=Forward.TCP, **load,
+    )
+
+
+def _udp(
+    name: str, description: str, message: int, streams: int = 1, answers: int = 0, answer: int = 0, arrivals: int = 0
+) -> Scenario:
+    """Messages of `message` bytes, `streams` at once from each client."""
+    return Scenario(
+        name, 1, description, Endpoint.H1, Protocol.H1, "", answers * answer or message, UDP_CLIENTS, streams,
+        request_bytes=message, loadgen=FORWARD_LOAD, forward=Forward.UDP, answers=answers, arrivals=arrivals,
+    )
+
+
+FORWARD_SCENARIOS = (
+    _tcp("tcp-small", "TCP forward, 256 connections that stay, 1 KiB per answer", SMALL, 256),
+    _tcp("tcp-large", "TCP forward, 32 connections that stay, 1 MiB per answer", LARGE, 32),
+    _tcp(
+        "tcp-connect", "TCP forward, a new connection for each answer of 1 KiB, 64 at a time", SMALL, 64,
+        close_per_request=True, loadgen=FORWARD_LOAD,
+    ),
+    _udp("udp-small", f"UDP forward, {UDP_CLIENTS} clients, one datagram of 64 bytes each way at a time", 64),
+    _udp("udp-burst", f"UDP forward, {UDP_CLIENTS} clients, 16 datagrams of 64 bytes each way at a time", 64, streams=16),
+    _udp(
+        "udp-large", f"UDP forward, {UDP_CLIENTS} clients, 16 datagrams of {DATAGRAM:,} bytes each way at a time", DATAGRAM,
+        streams=16,
+    ),
+    _udp(
+        "udp-download",
+        f"UDP forward, {UDP_CLIENTS} clients, each datagram of 64 bytes answered with 43 of {DATAGRAM:,} bytes", 64,
+        answers=43, answer=DATAGRAM,
+    ),
+    _udp(
+        "udp-clients", f"UDP forward, {UDP_ARRIVALS:,} new clients a second, one datagram of 64 bytes each way", 64,
+        arrivals=UDP_ARRIVALS,
+    ),
+)
+SCENARIOS |= {s.name: s for s in FORWARD_SCENARIOS}
 
 CHECKS = {
     s.name: s

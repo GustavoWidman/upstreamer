@@ -1,0 +1,11 @@
+tcp:
+  routers:
+    forward:
+      entryPoints: [forward]
+      rule: "HostSNI(`*`)"
+      service: origin
+  services:
+    origin:
+      loadBalancer:
+        servers:
+          - address: "{{origin}}"

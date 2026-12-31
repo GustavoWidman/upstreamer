@@ -6,6 +6,7 @@ from ..scenarios import (
     LIMIT_CONST_RATE,
     METRICS_PATH,
     Feature,
+    Forward,
 )
 from ..scenarios import Capability as C
 from ..servers import ALL, NO_FILES, Context, Server, exe
@@ -67,8 +68,8 @@ def features(ctx: Context) -> dict[str, str]:
 SERVER = Server(
     name="haproxy",
     tool="haproxy",
-    capabilities=ALL - {C.STATIC},
-    not_applicable={C.STATIC: NO_FILES},
+    capabilities=ALL - {C.STATIC, C.UDP_FORWARD},
+    not_applicable={C.STATIC: NO_FILES, C.UDP_FORWARD: "haproxy passes on no UDP but syslog and QUIC"},
     template="haproxy.cfg",
     argv=lambda ctx: [exe("haproxy"), "-f", str(ctx.config), "-db"],
     features=frozenset(Feature),
@@ -82,6 +83,8 @@ SERVER = Server(
         "proto h2 on the server line",
         "http-reuse always: with safe, the default, a connection that carries HTTP/2 serves one client session at a time",
     ),
+    forward_templates={Forward.TCP: "haproxy-tcp.cfg"},
+    forward_tuning=("mode tcp with option splice-auto, which moves long transfers inside the kernel (off by default)",),
     stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the backend with balance roundrobin (the default is random), leastconn, "
@@ -128,5 +131,6 @@ SERVER = Server(
         "https://www.haproxy.com/blog/how-to-enable-quic-load-balancing-on-haproxy",
         "https://www.haproxy.com/blog/http-keep-alive-pipelining-multiplexing-and-connection-pooling",
         "https://docs.haproxy.org/3.5/management.html#3",
+        "https://docs.haproxy.org/3.5/configuration.html#4.2-option%20splice-auto",
     ),
 )

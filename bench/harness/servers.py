@@ -13,9 +13,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import topology as t
-from .scenarios import METRICS_PATH, Feature, Scenario
+from .scenarios import METRICS_PATH, Feature, Forward, Scenario
 from .scenarios import Capability as C
 from .tools import tool
+
+# How long a UDP session outlives its last datagram. Clients that never come back would fill the
+# proxies' tables and local ports at the usual minute.
+UDP_IDLE_S = 60
+UDP_IDLE_SHORT_S = 1
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "servers"
 
@@ -52,6 +57,10 @@ class Context:
     def h2_origin(self) -> bool:
         return self.scenario is not None and self.scenario.h2_origin
 
+    @property
+    def forward(self) -> Forward | None:
+        return self.scenario.forward if self.scenario else None
+
     def values(self) -> dict[str, str]:
         return {
             "host": self.host,
@@ -76,6 +85,7 @@ class Context:
             "cache_dir": str(self.cache_dir),
             "config": str(self.config),
             "pkg": str(self.pkg),
+            "idle_s": str(UDP_IDLE_SHORT_S if self.scenario and self.scenario.arrivals else UDP_IDLE_S),
         }
 
 
@@ -112,6 +122,9 @@ class Server:
     feature_tuning: tuple[str, ...] = ()
     origin_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     origin_h2_tuning: tuple[str, ...] = ()
+    forward_templates: dict[Forward, str] = field(default_factory=dict)
+    forward_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
+    forward_tuning: tuple[str, ...] = ()
     metrics_path: str = METRICS_PATH
     experimental: dict[Feature | C, str] = field(default_factory=dict)
     cache_tool: str | None = None
@@ -166,17 +179,21 @@ class Server:
         parts = [*sorted(scenario.features), *scenario.requires]
         return "; ".join(self.experimental[p] for p in parts if p in self.experimental) or None
 
-    def template_for(self, ctx: Context) -> str | None:
-        return self.feature_template if ctx.features else self.template
+    def template_for(self, scenario: Scenario | None) -> str | None:
+        if scenario and scenario.forward:
+            return self.forward_templates.get(scenario.forward)
+        return self.feature_template if scenario and scenario.features else self.template
 
     def config_values(self, ctx: Context) -> dict[str, str]:
+        if ctx.forward:
+            return ctx.values() | self.forward_values(ctx)
         values = ctx.values() | self.origin_values(ctx)
         if ctx.features:
             values |= self.feature_values(ctx)
         return values
 
     def write_config(self, ctx: Context) -> None:
-        template = self.template_for(ctx)
+        template = self.template_for(ctx.scenario)
         if template:
             text = (TEMPLATES / template).read_text()
             ctx.config.write_text(render(text, self.config_values(ctx)))
@@ -187,19 +204,22 @@ def exe(name: str, binary: str | None = None) -> str:
 
 
 ALL = frozenset(C)
+FORWARDS = frozenset({C.TCP_FORWARD, C.UDP_FORWARD})
 NO_FILES = "proxy only; has no static file server"
 CACHE_ONLY = "a cache; runs the cache scenarios only"
+NO_FORWARDS = "forwards HTTP only, no plain TCP or UDP"
 CONTROL = "a control of the page loads; runs those only"
 NO_FEATURES = "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik"
 
 DIRECT = Server(
     name="direct",
     tool="origin",
-    capabilities=frozenset({C.H1}),
-    not_applicable={c: "the origin speaks no TLS and no HTTP/3" for c in ALL - {C.H1, C.H2_ORIGIN}}
+    capabilities=frozenset({C.H1}) | FORWARDS,
+    not_applicable={c: "the origin speaks no TLS and no HTTP/3" for c in ALL - FORWARDS - {C.H1, C.H2_ORIGIN}}
     | {C.H2_ORIGIN: "no proxy stands between the client and the origin"},
     template=None,
     feature_na={Feature.CACHE: "the origin has no cache in front of it"},
+    scenario_na={"udp-clients": "it measures the proxy's CPU time, and there is none"},
     argv=lambda ctx: [],
     port_override=t.ORIGIN_PORT,
     competitor=False,

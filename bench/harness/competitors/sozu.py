@@ -4,8 +4,8 @@ from pathlib import Path
 
 from .. import topology as t
 from ..scenarios import Capability as C
-from ..scenarios import Feature
-from ..servers import NO_FILES, Context, Server, exe
+from ..scenarios import Feature, Forward
+from ..servers import FORWARDS, NO_FILES, Context, Server, exe
 
 
 def _argv(ctx: Context) -> list[str]:
@@ -20,7 +20,7 @@ def _argv(ctx: Context) -> list[str]:
 SERVER = Server(
     name="sozu",
     tool="sozu",
-    capabilities=frozenset({C.H1, C.TLS, C.H2, C.H2_ORIGIN}),
+    capabilities=frozenset({C.H1, C.TLS, C.H2, C.H2_ORIGIN}) | FORWARDS,
     not_applicable={
         C.H3: "sozu has no QUIC listener",
         C.STATIC: NO_FILES,
@@ -29,6 +29,14 @@ SERVER = Server(
     template="sozu.toml",
     origin_values=lambda ctx: {"origin_protocol": "\nhttp2 = true" if ctx.h2_origin else ""},
     origin_h2_tuning=("http2 = true on the cluster",),
+    forward_templates={Forward.TCP: "sozu-tcp.toml", Forward.UDP: "sozu-udp.toml"},
+    forward_values=lambda ctx: {"responses": "1" if ctx.scenario.arrivals else "0"},
+    forward_tuning=(
+        "TCP: a tcp listener and cluster; sozu's splice is a build option that its default build leaves off",
+        "UDP: a udp listener, which sozu serves with one worker however many it has; max_flows 20000",
+        "UDP: front_timeout and back_timeout 60 s (default 30), 1 s in udp-clients, where the cluster's responses is 1, "
+        "which ends a flow at its answer",
+    ),
     argv=_argv,
     tuning=(
         "worker_count = profile vCPUs; handle_process_affinity off (the harness pins with taskset)",

@@ -5,6 +5,7 @@ from ..scenarios import (
     LIMIT_CLIENT_RATE,
     LIMIT_CONST_RATE,
     Feature,
+    Forward,
 )
 from ..scenarios import Capability as C
 from ..servers import ALL, NO_FILES, TEMPLATES, Context, Server, exe, render
@@ -13,7 +14,8 @@ F = Feature
 
 
 def _argv(ctx: Context) -> list[str]:
-    name = "traefik-dynamic-features.yml" if ctx.features else "traefik-dynamic.yml"
+    kind = f"-{ctx.forward}" if ctx.forward else "-features" if ctx.features else ""
+    name = f"traefik-dynamic{kind}.yml"
     dynamic = (TEMPLATES / name).read_text()
     (ctx.run_dir / name).write_text(render(dynamic, SERVER.config_values(ctx)))
     return [exe("traefik"), f"--configFile={ctx.config}"]
@@ -69,6 +71,11 @@ SERVER = Server(
     feature_template="traefik-features.yml",
     feature_values=features,
     origin_values=lambda ctx: {"origin_scheme": "h2c" if ctx.h2_origin else "http"},
+    forward_templates={Forward.TCP: "traefik-tcp.yml", Forward.UDP: "traefik-udp.yml"},
+    forward_tuning=(
+        "TCP: a router with HostSNI(`*`) on an entryPoint of its own",
+        "UDP: a router on a /udp entryPoint, udp.timeout 60s (default 3s), 1s in udp-clients",
+    ),
     origin_h2_tuning=("an h2c:// server URL in the service's loadBalancer",),
     feature_tuning=(
         "balanced cells: both origin addresses in the service's loadBalancer, strategy wrr (default) or p2c "
@@ -99,6 +106,8 @@ SERVER = Server(
         "https://doc.traefik.io/traefik/reference/routing-configuration/http/tls/tls-options/",
         "https://doc.traefik.io/traefik/reference/routing-configuration/http/tls/tls-certificates/",
         "https://doc.traefik.io/traefik/reference/install-configuration/providers/others/file/",
+        "https://doc.traefik.io/traefik/reference/routing-configuration/tcp/service/",
+        "https://doc.traefik.io/traefik/reference/routing-configuration/udp/service/",
         "https://pkg.go.dev/runtime#hdr-Environment_Variables",
     ),
 )

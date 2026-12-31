@@ -20,8 +20,9 @@ from .scenarios import (
     LIMIT_CONST_RATE,
     METRICS_PATH,
     Feature,
+    Forward,
 )
-from .servers import ALL, Context, Server
+from .servers import ALL, UDP_IDLE_S, UDP_IDLE_SHORT_S, Context, Server
 
 NAME = "upstreamer"
 ON_DISK = "upstreamer-disk"
@@ -33,6 +34,7 @@ OURS = frozenset({NAME, ON_DISK, *CONTROLS})
 
 CAPABILITIES = ALL
 CACHE_SIZE = "1GiB"
+MAX_SESSIONS = 20_000
 STORES_COMPRESSED = True
 ENCODE = "an encode step with gzip before the proxy step; the cache keeps the compressed body beside the origin's"
 
@@ -83,7 +85,17 @@ def _feature_routes(ctx: Context) -> list[dict]:
     return routes
 
 
+def _forward(ctx: Context) -> dict:
+    forward = {"name": "origin", "listen": [f"{ctx.host}:{t.H1_PORT}"], "to": f"{ctx.origin_host}:{t.ORIGIN_PORT}"}
+    if ctx.forward is Forward.UDP:
+        idle = UDP_IDLE_SHORT_S if ctx.scenario.arrivals else UDP_IDLE_S
+        forward |= {"protocol": "udp", "maxSessions": MAX_SESSIONS, "timeouts": {"idle": f"{idle}s"}}
+    return forward
+
+
 def config(ctx: Context, on_disk: bool = False) -> dict:
+    if ctx.forward:
+        return {"version": 1, "workers": ctx.workers, "forwards": [_forward(ctx)]}
     features = ctx.features
     origin = f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"
     proxy = _feature_routes(ctx) if features else [{"proxy": {"to": origin, "http2": True} if ctx.h2_origin else origin}]
@@ -207,6 +219,10 @@ def server() -> Server:
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
         origin_h2_tuning=("http2 = true on the proxy step",),
+        forward_tuning=(
+            "one forward and no sites; TCP at its defaults",
+            f"UDP: protocol udp, maxSessions {MAX_SESSIONS} (default 10000), timeouts.idle 60s (the default), 1s in udp-clients",
+        ),
     )
 
 

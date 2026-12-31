@@ -1,14 +1,15 @@
 from ..scenarios import Capability as C
 from ..scenarios import Feature
-from ..servers import ALL, Server, exe
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Server, exe
 
 SERVER = Server(
     name="ferron",
     tool="ferron",
-    capabilities=ALL - {C.H3},
+    capabilities=ALL - FORWARDS - {C.H3},
     not_applicable={
         C.H3: "ferron 2.8.1 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
-    },
+    }
+    | dict.fromkeys(FORWARDS, NO_FORWARDS),
     template="ferron.kdl",
     features=frozenset({Feature.CACHE, Feature.GZIP}),
     feature_template="ferron-cache.kdl",

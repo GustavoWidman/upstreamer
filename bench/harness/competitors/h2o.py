@@ -1,12 +1,12 @@
 from ..scenarios import Capability as C
 from ..scenarios import Feature
-from ..servers import ALL, Server, exe
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Server, exe
 
 SERVER = Server(
     name="h2o",
     tool="h2o",
-    capabilities=ALL,
-    not_applicable={},
+    capabilities=ALL - FORWARDS,
+    not_applicable=dict.fromkeys(FORWARDS, NO_FORWARDS),
     feature_na={Feature.CACHE: "h2o has no cache for proxied responses"},
     template="h2o.yaml",
     origin_values=lambda ctx: {

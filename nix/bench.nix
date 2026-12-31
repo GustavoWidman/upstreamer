@@ -159,6 +159,7 @@
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
+        socat = pkgs.socat;
         inherit
           caddy-cache
           squid

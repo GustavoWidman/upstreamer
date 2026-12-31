@@ -5,6 +5,7 @@ from ..scenarios import (
     LIMIT_CLIENT_RATE,
     LIMIT_CONST_RATE,
     Feature,
+    Forward,
 )
 from ..scenarios import Capability as C
 from ..servers import ALL, NO_FILES, Context, Server, exe
@@ -108,6 +109,13 @@ SERVER = Server(
         "explicit_http_config with http2_protocol_options in the cluster, with the 64 KiB stream and 1 MiB connection "
         "windows of the edge best practices",
     ),
+    forward_templates={Forward.TCP: "envoy-tcp.yaml", Forward.UDP: "envoy-udp.yaml"},
+    forward_tuning=(
+        "TCP: the tcp_proxy filter, with the listener and overload settings of the usual config and the default "
+        "per_connection_buffer_limit_bytes (1 MiB), which moved 1 MiB for about 30% less CPU than the usual 32 KiB",
+        "UDP: the udp_proxy filter with prefer_gro on both sides, 4 MiB socket buffers on the listener, idle_timeout 60s "
+        "(1s in udp-clients) and max_connections 100000, which limits the sessions (default 1024)",
+    ),
     stores_compressed=False,
     metrics_path="/stats/prometheus",
     experimental={
@@ -157,6 +165,8 @@ SERVER = Server(
         "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/connection_pooling",
         "https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/listener/v3/listener.proto",
         "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/http/http3",
+        "https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/network_filters/tcp_proxy_filter",
+        "https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/udp_filters/udp_proxy",
         "https://github.com/envoyproxy/envoy/blob/main/configs/envoyproxy_io_proxy_http3_downstream.yaml",
     ),
 )

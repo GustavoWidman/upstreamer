@@ -2,7 +2,7 @@ import os
 
 from ..scenarios import Capability as C
 from ..scenarios import Feature
-from ..servers import ALL, Server, exe
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Server, exe
 
 # The event MPM closes every keep-alive connection of a child whose workers are
 # all busy. 1024 threads per child absorb the burst of 10k TLS handshakes in
@@ -28,8 +28,8 @@ AddOutputFilterByType DEFLATE text/html"""
 SERVER = Server(
     name="httpd",
     tool="httpd",
-    capabilities=ALL - {C.H3},
-    not_applicable={C.H3: "httpd has no HTTP/3 or QUIC support"},
+    capabilities=ALL - FORWARDS - {C.H3},
+    not_applicable={C.H3: "httpd has no HTTP/3 or QUIC support"} | dict.fromkeys(FORWARDS, NO_FORWARDS),
     template="httpd.conf",
     argv=lambda ctx: [exe("httpd"), "-DFOREGROUND", "-f", str(ctx.config)],
     env=env,

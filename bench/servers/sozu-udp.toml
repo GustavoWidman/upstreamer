@@ -1,0 +1,27 @@
+log_level = "warn"
+log_target = "stdout"
+worker_count = {{workers}}
+disable_cluster_metrics = true
+
+max_connections = 20000
+max_buffers = 40000
+buffer_size = 16393
+
+[[listeners]]
+protocol = "udp"
+address = "{{host}}:{{h1_port}}"
+front_timeout = {{idle_s}}
+back_timeout = {{idle_s}}
+max_flows = 20000
+
+[clusters.origin]
+protocol = "tcp"
+frontends = [
+    { address = "{{host}}:{{h1_port}}" },
+]
+backends = [
+    { address = "{{origin}}" },
+]
+
+[clusters.origin.udp]
+responses = {{responses}}
