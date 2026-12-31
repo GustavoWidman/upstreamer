@@ -19,7 +19,7 @@ const H3_NO_ERROR: u64 = 0x100;
 const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
 
 thread_local! {
-    static SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; DATAGRAM]);
+    pub static SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; DATAGRAM]);
 }
 
 struct Stream {
@@ -29,7 +29,7 @@ struct Stream {
     bytes: u64,
 }
 
-async fn flush(conn: &mut quiche::Connection, sock: &UdpSocket) -> Result<(), ErrorKind> {
+pub async fn flush(conn: &mut quiche::Connection, sock: &UdpSocket) -> Result<(), ErrorKind> {
     loop {
         let pending = SCRATCH.with(|b| {
             let mut b = b.borrow_mut();
@@ -363,7 +363,7 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use boring::asn1::Asn1Time;
     use boring::ec::{EcGroup, EcKey};
@@ -371,11 +371,13 @@ mod tests {
     use boring::nid::Nid;
     use boring::pkey::PKey;
     use boring::x509::X509;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     const REQUESTS: usize = 99;
 
-    fn server_config() -> quiche::Config {
+    /// The files of a certificate and its key, in a directory made for them.
+    pub fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
         let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let key = PKey::from_ec_key(EcKey::generate(&curve).unwrap()).unwrap();
         let mut cert = X509::builder().unwrap();
@@ -385,11 +387,16 @@ mod tests {
         cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
         cert.sign(&key, MessageDigest::sha256()).unwrap();
-        let dir = std::env::temp_dir().join(format!("bench-client-h3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let (cert_file, key_file) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert_file, cert.build().to_pem().unwrap()).unwrap();
         std::fs::write(&key_file, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        (cert_file, key_file)
+    }
+
+    fn server_config() -> quiche::Config {
+        let dir = std::env::temp_dir().join(format!("bench-client-h3-{}", std::process::id()));
+        let (cert_file, key_file) = certificate(&dir);
         let mut c = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
         c.load_cert_chain_from_pem_file(cert_file.to_str().unwrap())
             .unwrap();

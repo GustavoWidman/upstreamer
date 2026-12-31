@@ -15,6 +15,17 @@ pub fn pin(cpu: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Allows as many open files as the process may allow itself.
+pub fn raise_open_files() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+        limit.rlim_cur = limit.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    }
+}
+
 /// Makes the process's table of descriptors large while it has one thread. Linux doubles a full
 /// table, and in a process with several threads each doubling stops every thread that opens a
 /// socket for milliseconds, up to a tenth of a second on a busy machine.
