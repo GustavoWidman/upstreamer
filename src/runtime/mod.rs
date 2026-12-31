@@ -782,8 +782,8 @@ async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) 
 }
 
 pub(crate) struct ConnGuard {
-    core: Rc<Core>,
-    key: ListenerKey,
+    pub core: Rc<Core>,
+    pub key: ListenerKey,
 }
 
 impl Drop for ConnGuard {
@@ -1165,9 +1165,7 @@ async fn forward_loop(core: Rc<Core>, listener: Listener) {
     loop {
         let (sock, remote) = accepted(&core, &listener, Polled::from_fd).await;
         let conn = core.track(key);
-        tokio::task::spawn_local(async move {
-            crate::forward::tcp::serve(&conn.core, key, sock, remote).await;
-        });
+        tokio::task::spawn_local(crate::forward::tcp::serve(conn, sock, remote));
         next_turn().await;
     }
 }
