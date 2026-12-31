@@ -667,14 +667,14 @@ the `fleet` profile with every server, before calibration:
 | netcheck | 3 | 0.10 h | 0.10 h |
 | calibration | 27 | 2.00 h | 4.81 h |
 | mix ladders | 261 | 17.56 h | 39.49 h |
-| micro-scenarios, closed loop | 813 | 4.74 h | 4.74 h |
+| micro-scenarios, closed loop | 846 | 4.93 h | 4.93 h |
 | cache scenarios, closed loop | 276 | 2.38 h | 2.38 h |
-| idle scenarios | 72 | 0.80 h | 0.80 h |
-| re-queued runs (up to 10%) | | 2.76 h | 5.23 h |
-| **total** | 1452 | **30.34 h** | **57.56 h** |
+| idle scenarios | 159 | 1.77 h | 1.77 h |
+| re-queued runs (up to 10%) | | 2.87 h | 5.35 h |
+| **total** | 1572 | **31.62 h** | **58.83 h** |
 
 With `--paths lan,inet`, the paths of the benchmarks page, `desktop-nixos` needs
-no calibration and the total is 19.41 h, or 29.01 h at worst.
+no calibration and the total is 20.69 h, or 30.29 h at worst.
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs,
 each with half of the path's longest drain ([Runs](#runs)). The worst case runs
@@ -1124,7 +1124,7 @@ A run is valid only without these:
   in 10,000. Over UDP, any answer to the wrong client, and without a proxy more than
   one datagram in 1,000 lost.
 - `work_mismatch`: bytes per response off the expected body size (in
-  `cache-gzip`: any response off the size checked before the window), the origin's
+  `cache-gzip` and `gzip`: any response off the size checked before the window), the origin's
   request count off the load generator's by more than twice the in-flight window
   plus 1% of the requests and what got lost over UDP,
   upload bytes missing at the origin, requests at the origin over another protocol
