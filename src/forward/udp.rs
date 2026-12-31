@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
@@ -49,6 +49,7 @@ pub(crate) struct Table {
 
 struct Session {
     forward: Arc<str>,
+    client: Address,
     /// The forward is gone from this address.
     over: Cell<bool>,
     origin: RefCell<Option<Rc<Datagrams>>>,
@@ -159,6 +160,7 @@ impl Table {
         };
         let session = Rc::new(Session {
             forward: plan.name.clone(),
+            client: Address::of(&peer),
             over: Cell::new(false),
             origin: RefCell::default(),
             kept: RefCell::new(Some(Kept::default())),
@@ -174,7 +176,7 @@ impl Table {
             tokio::select! {
                 biased;
                 () = running.over() => {}
-                () = table.serve(&core, &running, peer, snap, index) => {}
+                () = table.serve(&core, &running, peer.remote.ip(), snap, index) => {}
             }
             let unsent = running.kept.take().map_or(0, |kept| kept.ends.len());
             running.counters.lost(unsent as u64);
@@ -199,24 +201,32 @@ impl Table {
         }
     }
 
-    async fn serve(
+    /// The search is boxed: a session's task stays as it is until it ends, and is most of what an
+    /// idle session takes here.
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "an async fn keeps a second copy of its arguments in its state"
+    )]
+    fn serve(
         &self,
         core: &Core,
         session: &Session,
-        peer: Peer,
+        client: IpAddr,
         snap: Rc<CoreSnapshot>,
         index: usize,
-    ) {
-        let plan = &snap.plan.udp[index];
-        let idle = plan.idle;
-        let found = self.find(core, session, peer, &snap, plan).await;
-        drop(snap);
-        let Some((origin, _held)) = found else {
-            return session.counters.failed();
-        };
-        session.kept.take();
-        let _open = session.counters.connected();
-        session.run(core, self, &origin, peer, idle, false).await;
+    ) -> impl Future<Output = ()> {
+        async move {
+            let plan = &snap.plan.udp[index];
+            let idle = plan.idle;
+            let found = Box::pin(self.find(core, session, client, &snap, plan)).await;
+            drop(snap);
+            let Some((origin, _held)) = found else {
+                return session.counters.failed();
+            };
+            session.kept.take();
+            let _open = session.counters.connected();
+            session.run(core, self, &origin, idle, false).await;
+        }
     }
 
     /// Finds an origin that answers, or that at least does not refuse.
@@ -224,17 +234,17 @@ impl Table {
         &self,
         core: &Core,
         session: &Session,
-        peer: Peer,
+        client: IpAddr,
         snap: &CoreSnapshot,
         plan: &UdpPlan,
     ) -> Option<(Rc<Datagrams>, Held)> {
         let up = &*snap.upstreams;
         let limit = TRIAL.min(plan.idle);
-        let mut search = Search::new(core, snap, &plan.name, plan.to, peer.remote.ip());
+        let mut search = Search::new(core, snap, &plan.name, plan.to, client);
         let try_out = async |addr| {
             let origin = Rc::new(connected(core, addr)?);
             session.start(&origin);
-            match session.run(core, self, &origin, peer, limit, true).await {
+            match session.run(core, self, &origin, limit, true).await {
                 End::Refused => Err(io::ErrorKind::ConnectionRefused.into()),
                 end => Ok((origin, end)),
             }
@@ -323,24 +333,22 @@ impl Session {
 
     /// Passes answers on until the session ends. On `trial` the first answer ends it too, and
     /// `limit` counts from the start.
-    async fn run(
+    fn run(
         &self,
         core: &Core,
         table: &Table,
         origin: &Datagrams,
-        peer: Peer,
         limit: Duration,
         trial: bool,
-    ) -> End {
+    ) -> impl Future<Output = End> {
         let mut watch = Deadline::default();
         watch.set(Some(if trial { limit } else { self.left(core, limit) }));
-        let client = Address::of(&peer);
-        poll_fn(|cx| {
+        poll_fn(move |cx| {
             let batch = &mut *core.datagrams.borrow_mut();
             let answer = |batch: &Batch, n| {
                 self.used.set(core.clock.mono.get());
                 count(&self.counters.bytes.to_client, batch.len(0..n));
-                let sent = batch.pass_on(0..n, &table.socket, Some(&client));
+                let sent = batch.pass_on(0..n, &table.socket, Some(&self.client));
                 self.counters.lost(sent.lost);
             };
             loop {
@@ -387,7 +395,6 @@ impl Session {
             }
             Poll::Pending
         })
-        .await
     }
 
     /// How much of `limit` is left since something last came from either side.

@@ -144,8 +144,8 @@ impl Datagrams {
     /// Sends one datagram, or nothing when that takes more than a plain call.
     fn send_one(&self, datagram: &[u8], to: Option<&Address>) -> bool {
         let (name, len) = match to {
-            Some(to) if to.source.len > 0 => return false,
-            Some(to) => (to.remote.as_ptr().cast(), to.remote.len()),
+            Some(to) if to.source.is_some() => return false,
+            Some(to) => ((&raw const to.name).cast(), to.len),
             None => (std::ptr::null(), 0),
         };
         // SAFETY: the datagram and the address are valid for their lengths.
@@ -208,7 +208,8 @@ impl Datagrams {
         }));
         let mut controls: SmallVec<Control, BATCH> = SmallVec::new();
         controls.extend(runs.iter().map(|run| {
-            let mut control = to.map_or(Control::EMPTY, |to| to.source);
+            let source = to.and_then(|to| to.source);
+            let mut control = source.map_or(Control::EMPTY, Control::from_address);
             if run.datagrams() > 1 {
                 control.run_of(run.size);
             }
@@ -218,8 +219,8 @@ impl Datagrams {
         for (run, control) in runs.iter().zip(&mut controls) {
             let mut header = Header::of(&mut parts[run.parts.clone()]);
             if let Some(to) = to {
-                header.message.msg_name = to.remote.as_ptr().cast_mut().cast();
-                header.message.msg_namelen = to.remote.len();
+                header.message.msg_name = (&raw const to.name).cast_mut().cast();
+                header.message.msg_namelen = to.len;
             }
             if control.len > 0 {
                 header.message.msg_control = control.bytes.as_mut_ptr().cast();
@@ -289,17 +290,29 @@ impl<'a> Runs<'a> {
     }
 }
 
-/// A peer in the form that a send takes.
+/// A peer in the form that a send takes. Every session holds one.
 pub(crate) struct Address {
-    remote: socket2::SockAddr,
-    source: Control,
+    name: Name,
+    len: libc::socklen_t,
+    source: Option<IpAddr>,
 }
 
 impl Address {
     pub fn of(peer: &Peer) -> Address {
+        let remote = socket2::SockAddr::from(peer.remote);
+        let len = remote.len();
+        assert!(len as usize <= size_of::<Name>());
+        // SAFETY: all zeros is a valid value for each of its members.
+        let mut name: Name = unsafe { std::mem::zeroed() };
+        // SAFETY: both are valid for `len` bytes, and any bytes make a name.
+        unsafe {
+            let to = (&raw mut name).cast::<u8>();
+            to.copy_from_nonoverlapping(remote.as_ptr().cast(), len as usize);
+        }
         Address {
-            remote: peer.remote.into(),
-            source: peer.local.map_or(Control::EMPTY, Control::from_address),
+            name,
+            len,
+            source: peer.local,
         }
     }
 }
