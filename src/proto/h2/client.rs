@@ -415,6 +415,7 @@ impl Client {
                 if name.first() == Some(&b':') {
                     malformed |= name != b":status" || status.is_some() || count > 0;
                     status = parse_status(value);
+                    malformed |= status.is_none();
                     return;
                 }
                 count += 1;

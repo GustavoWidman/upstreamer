@@ -285,7 +285,7 @@ fn connection_errors() {
 
 #[test]
 fn malformed_responses_are_stream_errors() {
-    let table: [(&str, Vec<u8>); 14] = [
+    let table: [(&str, Vec<u8>); 15] = [
         (
             "a spelling of a framing field",
             headers(
@@ -302,6 +302,10 @@ fn malformed_responses_are_stream_errors() {
         (
             "two statuses",
             headers(1, &[(":status", "200"), (":status", "200")], true),
+        ),
+        (
+            "a status that is none and one that is",
+            headers(1, &[(":status", "2x0"), (":status", "200")], true),
         ),
         (
             "a status after a field",
