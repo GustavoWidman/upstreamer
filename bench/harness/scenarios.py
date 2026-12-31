@@ -340,6 +340,28 @@ SCENARIOS = {
             connections=IDLE,
             idle=True,
         ),
+        Scenario(
+            "idle-h2",
+            1,
+            "10k HTTP/2 connections over TLS, one request each, then idle; proxy memory",
+            Endpoint.TLS,
+            Protocol.H2,
+            "/bytes/2",
+            2,
+            connections=IDLE,
+            idle=True,
+        ),
+        Scenario(
+            "idle-h3",
+            1,
+            "10k HTTP/3 connections, one request each, then idle; proxy memory",
+            Endpoint.TLS,
+            Protocol.H3,
+            "/bytes/2",
+            2,
+            connections=IDLE,
+            idle=True,
+        ),
     )
 }
 

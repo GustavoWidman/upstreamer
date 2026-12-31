@@ -723,6 +723,8 @@ numbers changes; the report never mixes versions.
 | `large-response-h3` | 1 MiB response over HTTP/3, 32 connections | h2load (ngtcp2) |
 | `large-upload` | 1 MiB POST body over TLS, keep-alive, 32 connections | wrk / wrk2 |
 | `idle-tls` | 10,000 TLS keep-alive connections, one request each, held idle; proxy memory | `harness.idle_client` |
+| `idle-h2` | 10,000 HTTP/2 connections over TLS, one request each, held idle; proxy memory | `bench-client idle` |
+| `idle-h3` | 10,000 HTTP/3 connections, one request each, held idle; proxy memory | `bench-client idle` |
 
 ### Feature scenarios
 
@@ -877,9 +879,12 @@ and less is better.
 from its cgroup: `anon`, `kernel` and `sock` of `memory.stat`. Most of an idle
 forward's memory is the kernel's, two sockets for each connection or client, and a
 proxy that moves bytes with `splice` may keep pipes there too, which the PSS of
-`idle-tls` does not count. At the end the client asks on every TCP connection for
-an answer that closes it, so the origin closes first and no closed connection
-holds one of the proxy's ports in the next run.
+`idle-tls`, `idle-h2` and `idle-h3` does not count. `idle-ws` is read the same way.
+The page shows both numbers for those three: an HTTP/3 connection has no socket of
+its own at the proxy, so what the kernel holds for a TCP connection is part of the
+comparison. At the end the client asks on every TCP connection for an answer that
+closes it, so the origin closes first and no closed connection holds one of the
+proxy's ports in the next run.
 
 | Server | TCP | UDP |
 |---|---|---|
