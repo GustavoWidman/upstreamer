@@ -1,6 +1,6 @@
 [package]
 name = "bench-origin"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -13,9 +13,11 @@ name = "bench-origin"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23"
 httparse = "1"
 httpdate = "1"
 libc = "0.2"
+sha1_smol = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
 
