@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from harness import loadgen, runner, tools, upstreamer
+from harness import charts, docs, loadgen, report, runner, tools, upstreamer
 from harness.__main__ import pick_scenarios
 from harness.scenarios import FORWARD_LOAD, FORWARD_SCENARIOS, SCENARIOS, Forward
 from harness.servers import CACHE_ONLY, CONTROL, TEMPLATES, Context, registry, render
@@ -142,6 +142,38 @@ class Servers(Tools):
         nginx = registry()["nginx"]
         self.assertIn("proxy_responses 1;", nginx.config_values(context("udp-clients"))["responses"])
         self.assertEqual(nginx.config_values(context("udp-small"))["responses"], "")
+
+
+class Page(unittest.TestCase):
+    def test_forwards_have_a_section_a_chart_and_tables(self):
+        def record(scenario: str, server: str, rps: float, cpu_s: float, lost: float = 0.0) -> dict:
+            return {
+                "profile": "fleet", "path": {"name": "lan"}, "scenario": scenario, "scenario_version": 1, "mode": "closed",
+                "server": server, "status": "ok", "flags": [], "valid": True, "server_version": "1",
+                "result": {"rps": rps, "requests": 50_000, "lost_share": lost, "latency": {"p99_ms": 0.2}},
+                "usage": {"proxy": {"cpu_s": cpu_s}}, "origin": {"connections_peak": 1, "busiest_thread": 0.2},
+            }
+
+        summary = report.summarize([
+            record("udp-small", "upstreamer", 300_000.0, 20.0), record("udp-small", "nginx", 200_000.0, 20.0, 0.05),
+            record("udp-clients", "upstreamer", 5_000.0, 1.0), record("udp-clients", "nginx", 5_000.0, 2.0),
+        ])
+        winners = {g["scenario"]: g["winner"] for g in summary["groups"]}
+        self.assertEqual(winners, {"udp-small": "upstreamer", "udp-clients": "upstreamer"})
+        section = "\n".join(docs.forward_section(summary))
+        self.assertIn("| UDP, 64 bytes, one at a time | 300,000 | 200,000 (nginx) | +50% |", section)
+        self.assertIn("| UDP, a new client per datagram | 20.0 µs | 40.0 µs (nginx) | -50% |", section)
+        self.assertEqual(docs.forward_section({"groups": []}), [])
+        numbers = "\n".join(docs.micro_section(summary, "lan", "Every server", ""))
+        self.assertIn("| server | datagrams/s | lowest | highest | p99 ms | proxy CPU µs/datagram | lost |", numbers)
+        self.assertIn("| nginx | 200,000 | 200,000 | 200,000 | 0.20 | 400.0 | 5.0% |", numbers)
+        self.assertIn("| server | proxy CPU per client | lowest | highest | p99 ms | lost |", numbers)
+        self.assertIn("| **upstreamer** | 20.0 µs | 20.0 µs | 20.0 µs | 0.20 | 0.0% |", numbers)
+        small, clients = charts.micro_panels(summary, "lan", "fleet", charts.FORWARDS)
+        self.assertEqual((small[1], [row[0] for row in small[2]]), ("datagrams per second", ["upstreamer", "nginx"]))
+        self.assertEqual((clients[1], [row[2] for row in clients[2]]), (charts.LESS["udp-clients"], ["20", "40"]))
+        self.assertIn("20.0 us", report.markdown(summary))
+        self.assertIn("nginx [5.00% lost]", report.markdown(summary))
 
 
 if __name__ == "__main__":

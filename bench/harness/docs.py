@@ -15,7 +15,7 @@ from pathlib import Path
 from . import charts, report
 from . import topology as t
 from .network import PATHS
-from .scenarios import CACHE_OBJECTS, ORIGIN_H2_PAIRS, SCENARIOS, over_h2_origin
+from .scenarios import CACHE_OBJECTS, FORWARD_LOAD, ORIGIN_H2_PAIRS, SCENARIOS, Forward, Scenario, over_h2_origin
 from .servers import registry
 from .upstreamer import CONTROLS, COPY, ON_DISK, OURS, SLOWED, SLOWED_BY
 
@@ -39,6 +39,7 @@ LOAD_TOOLS = (
     ("wrk", "HTTP/1.1"),
     ("h2load", "HTTP/2 and HTTP/3"),
     ("oha", "full handshakes"),
+    ("origin", "datagrams, and a new TCP connection for each request (`bench/origin`)"),
 )
 
 
@@ -58,7 +59,7 @@ def _bold(server: str) -> str:
 
 def _sentence(title: str) -> str:
     """A chart's lowercase title as the page writes it."""
-    title = title.replace("http/", "HTTP/").replace("tls", "TLS")
+    title = title.replace("http/", "HTTP/").replace("tls", "TLS").replace("tcp", "TCP").replace("udp", "UDP")
     return title[0].upper() + title[1:]
 
 
@@ -96,13 +97,19 @@ def _compared(title: str, results: dict[str, Result], less: bool = False, ours: 
     return [title, own[1], f"{best[1]} ({name})", diff]
 
 
-def _results(group: dict, memory: bool = False) -> dict[str, Result]:
+def _shown(scenario: str, value: float) -> str:
+    """What a test measured, as its tables write it."""
+    if scenario == "idle-tls":
+        return f"{value / 2**20:,.1f} MiB"
+    return f"{value:,.1f} µs" if scenario in charts.LESS else f"{value:,.0f}"
+
+
+def _results(group: dict) -> dict[str, Result]:
     results = {}
     for s, v in group["servers"].items():
         if s != "direct" and v.get("median") is not None:
             bound = v.get("fallback") == "loadgen_bound"
-            text = f"{v['median'] / 2**20:,.1f} MiB" if memory else ("≥ " if bound else "") + f"{v['median']:,.0f}"
-            results[s] = (v["median"], text, bound)
+            results[s] = (v["median"], ("≥ " if bound else "") + _shown(group["scenario"], v["median"]), bound)
     return results
 
 
@@ -170,6 +177,28 @@ def origin_h2_section(summary: dict, profile: str = "fleet") -> list[str]:
             *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
 
 
+def _forwarded(summary: dict) -> set[str]:
+    return {g["scenario"] for g in summary.get("groups", []) if g["scenario"] in SCENARIOS and SCENARIOS[g["scenario"]].forward}
+
+
+def forward_section(summary: dict, profile: str = "fleet") -> list[str]:
+    groups = {g["scenario"]: g for g in summary.get("groups", [])
+              if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
+    rows = [_compared(_sentence(title), _results(groups[name]), less=name in charts.LESS)
+            for name, title in charts.FORWARDS if name in groups]
+    rows = [r for r in rows if r]
+    if not rows:
+        return []
+    return ["## TCP and UDP forwards", "",
+            "The proxy passes bytes or datagrams on without reading them (`[[forwards]]`), against every server above "
+            "that can, and against socat. Over TCP the client asks for answers over HTTP/1.1, which the proxy knows "
+            "nothing of. Over UDP each of 64 clients sends one datagram, or 16 in a row, and waits for the answers. "
+            "Requests or datagrams answered per second, except the last row: there 5,000 clients a second come, send "
+            "one datagram and never return, as DNS clients do, and the number is the proxy's CPU time for each.", "",
+            *_figure("forwards", "what each server forwards per second in seven tests over TCP and UDP, and its CPU time per UDP client"),
+            *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", rows)]
+
+
 def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
     cells = {(c["path"], c["protocol"]): c for c in summary.get("mix", []) if c["profile"] == profile}
     groups = {g["scenario"]: g for g in summary.get("groups", [])
@@ -186,8 +215,7 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
     for name, title in (("h1", "http/1.1 without tls"), *charts.SCENARIOS):
         g = groups.get(name)
         if g:
-            memory = name == "idle-tls"
-            single.append(_compared(_sentence(title), _results(g, memory), less=memory))
+            single.append(_compared(_sentence(title), _results(g), less=name in charts.LESS))
     loads, single = [r for r in loads if r], [r for r in single if r]
     lines = []
     if loads:
@@ -245,8 +273,9 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
         versions.insert(0, [_bold(OWN), build])
     if versions:
         lines += _table(["server", "version"], "ll", versions)
-    used = [[f"{name} {tools[name]}", what] for name, what in LOAD_TOOLS
-            if name in tools and (name != "client" or summary.get("mix"))]
+    needed = {"client": bool(summary.get("mix")), "origin": bool(_forwarded(summary))}
+    used = [[f"{FORWARD_LOAD if name == 'origin' else name} {tools[name]}", what] for name, what in LOAD_TOOLS
+            if name in tools and needed.get(name, True)]
     if used:
         lines += _table(["load generator", "drives"], "ll", used)
     return lines
@@ -410,10 +439,10 @@ def cells_section(summary: dict) -> list[str]:
 
 def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
     """The rows of a micro-scenario, best first, and the marks they carry."""
-    memory = g["scenario"] == "idle-tls"
+    scenario = SCENARIOS[g["scenario"]]
     rows, used = [], set()
     ranked = sorted(((s, v) for s, v in g["servers"].items() if v.get("median") is not None),
-                    key=lambda kv: (kv[0] != "direct", kv[1]["median"] if memory else -kv[1]["median"]))
+                    key=lambda kv: (kv[0] != "direct", kv[1]["median"] if scenario.name in charts.LESS else -kv[1]["median"]))
     most_runs = max((v["n"] for _, v in ranked), default=0)
     for s, v in ranked:
         most = v["runs"] / 2
@@ -424,17 +453,21 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
         for m in filter(None, (mark, "‡" if v.get("experimental") else "", fewer)):
             used.add(m)
             name += f" {m}"
-        if memory:
+        rows.append([name, *(_shown(scenario.name, v[k]) for k in ("median", "min", "max"))])
+        if scenario.idle:
             per = v.get("pss_per_conn_bytes_median")
-            rows.append([name, *(f"{v[k] / 2**20:,.1f} MiB" for k in ("median", "min", "max")), f"{per / 1024:.1f} KiB" if per else ""])
+            rows[-1].append(f"{per / 1024:.1f} KiB" if per else "")
             continue
         cpu, p99 = v.get("proxy_cpu_us_per_req_median"), v.get("p99_ms_median")
-        rows.append([name, f"{v['median']:,.0f}", f"{v['min']:,.0f}", f"{v['max']:,.0f}", f"{p99:,.2f}" if p99 is not None else "",
-                     f"{cpu:,.1f}" if cpu and s != "direct" else ""])
-        if SCENARIOS[g["scenario"]].encoding:
+        rows[-1].append(f"{p99:,.2f}" if p99 is not None else "")
+        if not scenario.arrivals:
+            rows[-1].append(f"{cpu:,.1f}" if cpu and s != "direct" else "")
+        if scenario.encoding:
             rows[-1].append(f"{v['body_bytes_median']:,.0f}")
-        if SCENARIOS[g["scenario"]].h2_origin:
+        if scenario.h2_origin:
             rows[-1].append(f"{v['origin_connections_median']:,.0f}")
+        if scenario.forward is Forward.UDP:
+            rows[-1].append(f"{100 * v['lost_share_median']:.1f}%")
     return rows, used
 
 
@@ -444,6 +477,18 @@ MARKS = {
     "‡": "‡ its vendor calls the feature this test measures unfinished.",
     "§": "§ some of its runs failed a check, and the numbers are from the others.",
 }
+
+
+def _columns(scenario: Scenario) -> list[str]:
+    """The heads of a micro-scenario's table, after the server's."""
+    if scenario.idle:
+        return ["proxy memory (PSS)", "lowest", "highest", "per connection"]
+    if scenario.arrivals:
+        return ["proxy CPU per client", "lowest", "highest", "p99 ms", "lost"]
+    unit = "req" if scenario.unit == "request" else scenario.unit
+    more = (["body, bytes"] if scenario.encoding else ["origin connections"] if scenario.h2_origin
+            else ["lost"] if scenario.forward is Forward.UDP else [])
+    return [f"{unit}{'' if unit == 'req' else 's'}/s", "lowest", "highest", "p99 ms", f"proxy CPU µs/{unit}", *more]
 
 
 def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]:
@@ -458,14 +503,8 @@ def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]
             continue
         rows, marks = _micro_rows(g)
         lines += [f"### `{scenario.name}`", "", f"{scenario.description}.", ""]
-        if scenario.idle:
-            lines += _table(["server", "proxy memory (PSS)", "lowest", "highest", "per connection"], "lrrrr", rows)
-        elif scenario.encoding:
-            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req", "body, bytes"], "lrrrrrr", rows)
-        elif scenario.h2_origin:
-            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req", "origin connections"], "lrrrrrr", rows)
-        else:
-            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req"], "lrrrrr", rows)
+        columns = _columns(scenario)
+        lines += _table(["server", *columns], "l" + "r" * len(columns), rows)
         for mark, text in MARKS.items():
             if mark in marks:
                 lines += [text, ""]
@@ -477,9 +516,9 @@ def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]
     return lines
 
 
-def method_section(loads: bool) -> list[str]:
-    """What the method does to be fair and whom it still favours, with what the page loads add
-    when the page has them."""
+def method_section(loads: bool, forwards: bool) -> list[str]:
+    """What the method does to be fair and whom it still favours, with what the page loads and the
+    forwards add when the page has them."""
     lines = ["## Method and fairness", "",
             f"- **Same network{', mix and ladder' if loads else ' and requests'} for every server.** Paths change only the "
             "addresses in the configs, and each competitor keeps its vendor-documented production settings "
@@ -490,6 +529,16 @@ def method_section(loads: bool) -> list[str]:
             "- **MTU 1,500.** Loopback's 65,536-byte packets let some QUIC stacks send datagrams no network "
             "carries; at 1,500 every stack sends at most 1,472-byte UDP payloads, and TCP servers keep GSO "
             "as they would behind a NIC."]
+    if forwards:
+        lines += [
+            "- **Datagrams in runs.** Datagrams sent together stay together on the way, as behind a NIC with GRO. A "
+            "proxy that asks the kernel for runs (upstreamer and envoy) gets them whole, and one that does not gets "
+            "each datagram on its own, as it would from such a NIC.",
+            "- **Lost datagrams.** A client waits 100 ms for its answers, counts what is missing as lost and starts "
+            "over, so a loss lowers its proxy's rate. traefik and sozu lose some of every burst: they have no setting for "
+            "the size of their receive buffer, and the kernel's default holds less than 64 clients send at once.",
+            "- **sozu over UDP** serves a listener with one of its workers, so it has one of the two cores there.",
+        ]
     if not loads:
         return [*lines,
                 "- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight "
@@ -535,6 +584,7 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
              "competitor is configured.", ""]
     lines += comparison_section(summary)
     lines += origin_h2_section(summary)
+    lines += forward_section(summary)
     lines += cache_section(summary)
     lines += machine_section(summary, build)
     lines += paths_section(summary)
@@ -548,13 +598,13 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
         "loop: each connection sends its next request as soon as the answer arrives, so requests per second is the "
         "most the server delivers at that concurrency. A run counts only if every request succeeded with the "
         "expected size, the origin saw as many requests as were sent (from the cache: none), and nothing else used "
-        "the machine.")
+        "the machine." + (" Datagrams may get lost, and their tables say how many did." if _forwarded(summary) else ""))
     if loopback:
         lines += micro_section(
             loopback, "loopback", "Loopback (historical)",
             "Earlier closed-loop numbers over the host's loopback, 65,536-byte packets and no namespaces, "
             "kept for continuity with published results.")
-    lines += method_section(loads)
+    lines += method_section(loads, bool(_forwarded(summary)))
     lines += ["## Running it", "", "```sh",
               "# every test on this page; --plan prints the runs and their time first",
               "nix run .#bench -- full --paths lan,inet --deadline 06:30",
