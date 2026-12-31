@@ -310,6 +310,25 @@ fn an_answer_is_whole_though_its_origin_closes_before_the_client_has_finished() 
     }
 }
 
+/// Sends `before`, an urgent byte and `after`, then finishes.
+fn send_around_urgent(stream: &mut TcpStream, before: &[u8], after: &[u8]) {
+    stream.write_all(before).unwrap();
+    let urgent = socket2::SockRef::from(&*stream).send_out_of_band(b"!");
+    assert_eq!(urgent.unwrap(), 1);
+    stream.write_all(after).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+}
+
+/// What the other end gets of that. On macOS the urgent byte arrives as an ordinary one.
+fn received(before: &[u8], after: &[u8]) -> Vec<u8> {
+    let urgent: &[u8] = if cfg!(target_vendor = "apple") {
+        b"!"
+    } else {
+        b""
+    };
+    [before, urgent, after].concat()
+}
+
 #[test]
 fn an_urgent_byte_does_not_stop_the_bytes_around_it() {
     let origin = Origin::start(|mut stream, _| {
@@ -321,16 +340,32 @@ fn an_urgent_byte_does_not_stop_the_bytes_around_it() {
     let bytes = payload(8 << 20);
     for after in [40, bytes.len()] {
         let mut client = forwarding.connect();
-        client.write_all(&bytes).unwrap();
-        let sock = socket2::SockRef::from(&client);
-        assert_eq!(sock.send_out_of_band(b"!").unwrap(), 1);
-        client.write_all(&bytes[..after]).unwrap();
-        client.shutdown(Shutdown::Write).unwrap();
-        let sent = [&bytes[..], &bytes[..after]].concat();
+        send_around_urgent(&mut client, &bytes, &bytes[..after]);
         assert_eq!(
             read(&mut client, 64),
-            sha256(&sent).as_bytes(),
+            sha256(&received(&bytes, &bytes[..after])).as_bytes(),
             "{after} bytes after it"
+        );
+    }
+}
+
+#[test]
+fn an_urgent_byte_of_an_origin_does_not_stop_the_bytes_around_it() {
+    let (origin, accepted) = handed();
+    let forwarding = Forwarding::to(json!([origin.addr]));
+    let bytes = payload(8 << 20);
+    for after in [40, bytes.len()] {
+        let mut client = forwarding.connect();
+        let mut server = accepted.recv_timeout(PATIENCE).unwrap();
+        let mut answer = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| send_around_urgent(&mut server, &bytes, &bytes[..after]));
+            client.read_to_end(&mut answer).expect("a clean end");
+        });
+        assert!(
+            answer == received(&bytes, &bytes[..after]),
+            "{} bytes, with {after} after the urgent one",
+            answer.len()
         );
     }
 }

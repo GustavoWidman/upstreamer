@@ -59,6 +59,9 @@ fn tune(sock: &socket2::Socket, kind: ListenerKind) -> io::Result<()> {
             // Accepted sockets inherit these from the listener, so accept costs no setsockopt.
             sock.set_tcp_nodelay(true)?;
             sock.set_tcp_keepalive(&keepalive())?;
+            // A forward takes an urgent byte as an ordinary one, see `Polled::connect`.
+            #[cfg(target_vendor = "apple")]
+            sock.set_out_of_band_inline(kind == ListenerKind::Tcp)?;
             #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             {
                 // Behind a forward the server may be the one that speaks first, and may not bear

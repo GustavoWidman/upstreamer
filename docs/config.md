@@ -561,7 +561,8 @@ whole. When one end resets the connection, the other is reset too, once it has w
 
 On both sides the kernel notices a machine that vanished. That takes two minutes on a connection
 at rest, and up to about 15 when bytes were on their way to it. An urgent byte (`MSG_OOB`) is not
-passed on, and the bytes around it are.
+passed on, and the bytes around it are. On macOS the urgent byte is passed on as an ordinary one,
+since a macOS receiver that takes it out of the stream can lose other bytes with it.
 
 On Linux a transfer that fills its buffer goes from one connection to the other inside the
 kernel. That needs no setting.
