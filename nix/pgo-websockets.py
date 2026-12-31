@@ -1,11 +1,13 @@
-"""Messages over WebSockets through the proxy at two ports, the second with TLS, to an echo."""
+"""Messages over WebSockets through the proxy at two ports, the second with TLS, to an echo:
+
+pgo-websockets.py ROUNDS PORT TLS-PORT
+"""
 
 import socket
 import ssl
 import sys
 
 CONNECTIONS = 32
-ROUNDS = 1000
 OPEN = (
     b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
     b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
@@ -41,13 +43,14 @@ def connect(port, tls):
     return conn
 
 
+rounds, *ports = map(int, sys.argv[1:])
 tls = ssl.create_default_context()
 tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
-for port, over in zip(map(int, sys.argv[1:]), (None, tls), strict=True):
+for port, over in zip(ports, (None, tls), strict=True):
     conns = [connect(port, over) for _ in range(CONNECTIONS)]
     for size in (64, 1024, 16384):
         message, answer = (frame(bytes(size), masked) for masked in (True, False))
-        for _ in range(ROUNDS):
+        for _ in range(rounds):
             for conn in conns:
                 conn.sendall(message)
             for conn in conns:

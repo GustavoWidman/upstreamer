@@ -3,8 +3,15 @@
   craneLib,
   llvm-tools,
   instrumented,
+  # What boots the kernel to train on, when it is not the one of this machine
+  # (nix/epitaph-machine.nix).
+  machine ? null,
+  # Every load is this many times smaller, for a machine that is emulated. What counts is how often
+  # the parts of the program run beside each other, and not how often in all.
+  share ? 1,
 }:
 let
+  inherit (pkgs) lib;
   origin = craneLib.buildPackage {
     pname = "bench-origin";
     version = "0.1.0";
@@ -13,19 +20,17 @@ let
     doCheck = false;
   };
   h2load = pkgs.nghttp2.override { enableHttp3 = true; };
-in
-pkgs.runCommand "upstreamer.profdata"
-  {
-    passthru = { inherit h2load origin; };
-    nativeBuildInputs = [
-      instrumented
-      origin
-      h2load
-      pkgs.curl
-      pkgs.python3
-    ];
-  }
-  ''
+  tools = [
+    instrumented
+    origin
+    h2load
+    pkgs.curl
+    pkgs.python3
+  ];
+  passthru = { inherit h2load origin; };
+
+  # Leaves the counters in the directory `raw`.
+  train = pkgs.writeShellScript "train" ''
     set -euo pipefail
     export LLVM_PROFILE_FILE=$PWD/raw/%m_%p.profraw
     mkdir raw www
@@ -70,7 +75,7 @@ pkgs.runCommand "upstreamer.profdata"
     upstreamer run --config upstreamer.json &
     proxy=$!
     ready=
-    for _ in $(seq 100); do
+    for _ in $(seq 600); do
       if curl -skf -o /dev/null --resolve localhost:18443:127.0.0.1 https://localhost:18443/bytes/2; then
         ready=1
         break
@@ -80,7 +85,7 @@ pkgs.runCommand "upstreamer.profdata"
     [ -n "$ready" ] || { echo "upstreamer did not answer" >&2; exit 1; }
 
     load() {
-      n=$1
+      n=$(($1 / ${toString share}))
       shift
       log=$(h2load -t2 -n"$n" "$@")
       echo "$log"
@@ -118,7 +123,7 @@ pkgs.runCommand "upstreamer.profdata"
     load 300 -c16 --h1 --sni=localhost -H 'accept-encoding: zstd' https://127.0.0.1:18446/page/0/65536
 
     # WebSockets: each sends a message and waits until it comes back.
-    python3 ${./pgo-websockets.py} 18081 18443
+    python3 ${./pgo-websockets.py} ${toString (1000 / share)} 18081 18443
 
     # Forwards, which carry HTTP like any other bytes. The one for UDP leads to the HTTP/3 site.
     load 60000 -c64 --h1 -H 'Connection: close' http://127.0.0.1:18090/bytes/1024
@@ -133,7 +138,7 @@ pkgs.runCommand "upstreamer.profdata"
     datagrams() {
       log=$(bench-forward "$@" --to 127.0.0.1:18091 --threads 2)
       echo "$log"
-      if ! grep -Eq '"answered":[0-9]{4,},.*"wrong":0,' <<< "$log"; then
+      if ! grep -Eq '"answered":[0-9]{3,},.*"wrong":0,' <<< "$log"; then
         echo "training load failed: bench-forward $*" >&2
         exit 1
       fi
@@ -148,7 +153,7 @@ pkgs.runCommand "upstreamer.profdata"
     # Browsers: a connection for a few requests, each with the header fields a browser sends.
     # The connections open over some seconds: h2load would open all of them at once.
     browse() {
-      load 36000 -c12000 -r300 --rate-period=100ms --sni=localhost \
+      load 36000 -c${toString (12000 / share)} -r${toString (300 / share)} --rate-period=100ms --sni=localhost \
         -H 'sec-ch-ua: "Chromium";v="146", "Not)A;Brand";v="24", "Google Chrome";v="146"' \
         -H 'sec-ch-ua-mobile: ?0' \
         -H 'sec-ch-ua-platform: "Windows"' \
@@ -173,5 +178,60 @@ pkgs.runCommand "upstreamer.profdata"
     kill -TERM $proxy
     wait $proxy
     kill $origin
-    ${llvm-tools}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-profdata merge -o $out raw/*.profraw
-  ''
+  '';
+  merge = "${llvm-tools}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-profdata merge -o $out raw/*.profraw";
+
+  init = pkgs.writeScript "init" ''
+    #!${pkgs.runtimeShell}
+    export PATH=${
+      lib.makeBinPath (
+        tools
+        ++ [
+          pkgs.busybox
+          pkgs.coreutils
+          pkgs.gnugrep
+        ]
+      )
+    }
+    mount -t devtmpfs dev /dev
+    exec < /dev/console > /dev/console 2>&1
+    mount -t proc proc /proc
+    mount -t tmpfs tmp /tmp
+    ip link set lo up
+    ulimit -n 65536
+    cd /tmp
+    ${train} && tar -cf /dev/vdb raw && sync && echo "trained"
+    poweroff -f
+  '';
+in
+if machine == null then
+  pkgs.runCommand "upstreamer.profdata"
+    {
+      inherit passthru;
+      nativeBuildInputs = tools;
+    }
+    ''
+      ${train}
+      ${merge}
+    ''
+else
+  pkgs.runCommand "upstreamer.profdata"
+    {
+      inherit passthru;
+      requiredSystemFeatures = lib.optional pkgs.stdenv.hostPlatform.isx86_64 "kvm";
+      nativeBuildInputs = [ machine ];
+      closure = pkgs.closureInfo { rootPaths = [ init ]; };
+    }
+    ''
+      mkdir -p root/{dev,etc,proc,tmp,nix/store}
+      xargs cp -a -t root/nix/store < $closure/store-paths
+      cp ${init} root/init
+      echo "127.0.0.1 localhost" > root/etc/hosts
+      truncate -s 256M raw.tar
+      timeout 3600 epitaph-machine root -smp 4 -m 6144 \
+        -drive if=virtio,format=raw,file=raw.tar | tee console
+      grep -q "^trained" console
+      grep -q "connections use the kernel's queues" console
+      tar -xf raw.tar
+      ${merge}
+    ''

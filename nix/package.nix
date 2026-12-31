@@ -54,8 +54,9 @@
         overrideVendorGitCheckout =
           crates: checkout:
           if lib.any (crate: crate.name == "epitaph") crates then
-            assert lib.assertMsg (lib.all (crate: lib.hasSuffix "#${epitaph.rev}" crate.source) crates)
-              "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
+            assert lib.assertMsg (lib.all (
+              crate: lib.hasSuffix "#${epitaph.rev}" crate.source
+            ) crates) "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
             checkout.overrideAttrs { src = epitaph; }
           else
             checkout;
@@ -142,11 +143,17 @@
       instrumentedFlags = "-Cprofile-generate=/build/pgo";
       profileOf =
         extra:
-        import ./pgo.nix {
-          inherit pkgs craneLib;
-          inherit (toolchain) llvm-tools;
-          instrumented = packageWith extra instrumentedFlags;
-        };
+        import ./pgo.nix (
+          {
+            inherit pkgs craneLib;
+            inherit (toolchain) llvm-tools;
+            instrumented = packageWith extra instrumentedFlags;
+          }
+          // lib.optionalAttrs (extra == epitaphArgs) {
+            machine = import ./epitaph-machine.nix { inherit pkgs epitaph; };
+            share = if pkgs.stdenv.hostPlatform.isAarch64 then 10 else 1;
+          }
+        );
       variant =
         extra:
         if pkgs.stdenv.hostPlatform.isLinux then
@@ -207,10 +214,8 @@
       portable = variant portableArgs;
 
       # The build for hosts that run the Epitaph kernel: its target, compiled by its toolchain,
-      # with the connections on the kernel's queues (src/net/queue.rs). Its standard library
-      # has no profiler runtime, so the build cannot be instrumented, and the Linux build's
-      # counters name other symbols and hold none for the queues: it is not profile-guided.
-      # Everything else is the release profile.
+      # with the connections on the kernel's queues (src/net/queue.rs). It trains its profile in a
+      # machine with that kernel, as the queues are nowhere else.
       epitaphArgs = {
         CARGO_BUILD_TARGET = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-epitaph";
         preConfigure = epitaph.devShells.${system}.epitaph.shellHook;
@@ -355,7 +360,7 @@
         default = upstreamer;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-        epitaph = packageWith epitaphArgs null;
+        epitaph = variant epitaphArgs;
         # The `kubernetes` build as a container image: tests/kubernetes runs it as a pod.
         kubernetes-image = pkgs.dockerTools.buildLayeredImage {
           name = "upstreamer";
@@ -481,6 +486,9 @@
           # What the shipped builds compile against.
           package = guided { };
           portable = guided portableArgs;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          epitaph-guided = guided epitaphArgs;
         }
         // lib.optionalAttrs (system == "x86_64-linux") {
           # What the NixOS VM tests take besides nixpkgs.
