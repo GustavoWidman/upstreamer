@@ -272,6 +272,10 @@ class Network:
         proc = Path(f"/proc/{self.pid(role) or 'self'}/net")
         return sum(time_wait((proc / table).read_text().splitlines(), ports) for table in ("tcp", "tcp6"))
 
+    def end_closed(self, role: str, ports) -> None:
+        """End `role`'s closed connections to `ports`, which hold a local port each for a minute more.
+        That takes a namespace of the harness's own; elsewhere the kernel ends them in its time."""
+
     def pid(self, role: str) -> int | None:
         """A process in `role`'s namespace; None for the harness's own."""
         return None
@@ -378,6 +382,11 @@ class Namespaces(Network):
                     + _permission_hint(res["stderr"])
                 )
         return results
+
+    def end_closed(self, role: str, ports) -> None:
+        to = " or ".join(f"dport = :{port}" for port in ports)
+        ss = tool("iproute2").exe("ss")
+        self.run([{"role": role, "argv": [ss, "-K", "-Htan", "state", "time-wait", f"( {to} )"], "check": False}])
 
     def _ip(self) -> str:
         return tool("iproute2").exe("ip")
