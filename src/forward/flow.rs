@@ -219,6 +219,8 @@ pub(crate) struct Link {
     pub origin: Polled,
     pub to_origin: Flow,
     pub to_client: Flow,
+    /// Whether the origin knows that the connection is open.
+    greeted: bool,
     idle: Option<Duration>,
     watch: Deadline,
 }
@@ -245,6 +247,7 @@ impl Link {
             origin,
             to_origin,
             to_client: Flow::default(),
+            greeted: false,
             idle: idle.map(|idle| idle.after),
             watch,
         }
@@ -270,6 +273,7 @@ impl Link {
             origin,
             to_origin,
             to_client,
+            greeted,
             idle,
             watch,
         } = self;
@@ -279,6 +283,9 @@ impl Link {
         poll_fn(|cx| {
             let (sent, sent_back) = (&bytes.to_origin, &bytes.to_client);
             let up = to_origin.poll(cx, client, origin, core, sent, to_client.stage);
+            if !std::mem::replace(greeted, true) && !to_origin.moved {
+                origin.acknowledge();
+            }
             let down = to_client.poll(cx, origin, client, core, sent_back, to_origin.stage);
             let moved = std::mem::take(&mut to_origin.moved) | std::mem::take(&mut to_client.moved);
             if moved && idle.is_some() {
@@ -354,6 +361,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Mutex;
+    use tokio::time::Instant;
 
     async fn pair() -> (Polled, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -378,6 +386,28 @@ mod tests {
             let keepalive = socket2::SockRef::from(&origin).keepalive().unwrap();
             assert_eq!(keepalive, watched, "after {after:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_origin_hears_of_a_connection_whose_client_says_nothing() {
+        let core = testing::core(&testing::generation(1, &[]));
+        let mut soonest = Duration::MAX;
+        for _ in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, _client_peer) = pair().await;
+            let started = Instant::now();
+            let origin = Polled::connect(listener.local_addr().unwrap());
+            let mut link = Link::new(client, origin.await.unwrap(), Flow::default(), None);
+            let bytes = Bytes::default();
+            let never = pin!(None::<Pending<()>>);
+            tokio::select! {
+                _ = link.run(&core, &bytes, never) => panic!("nobody has closed"),
+                accepted = listener.accept() => drop(accepted.unwrap()),
+            };
+            soonest = soonest.min(started.elapsed());
+        }
+        // Linux would tell it by itself after 200 ms.
+        assert!(soonest < Duration::from_millis(100), "{soonest:?}");
     }
 
     #[tokio::test]

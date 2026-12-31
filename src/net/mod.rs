@@ -70,11 +70,16 @@ impl Polled {
     pub fn set_write_stall(&mut self, limit: Duration) {
         self.fd.get_mut().set_stall(limit);
     }
+    /// The first bytes sent also tell the origin that the handshake is over, which spares a packet.
+    /// Without any at hand, `acknowledge` tells it at once and not only 200 ms later.
     pub async fn connect(addr: SocketAddr) -> io::Result<Polled> {
         let sock = nonblocking(addr, socket2::Type::STREAM)?;
         sock.set_tcp_nodelay(true)?;
         #[cfg(any(target_os = "linux", target_os = "epitaph"))]
-        search_every_port(&sock);
+        {
+            search_every_port(&sock);
+            quick_ack(&sock, false);
+        }
         // macOS cuts the urgent pointer that it sends to 16 bits. With over 64 KiB queued ahead of
         // an urgent byte, a receiver that takes that byte out of the stream takes others too.
         #[cfg(target_vendor = "apple")]
@@ -250,6 +255,11 @@ impl Polled {
     }
     pub fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.poll_writev(cx, &[IoSlice::new(buf)])
+    }
+    /// Ends the handshake of a connection that has nothing to send yet.
+    pub fn acknowledge(&self) {
+        #[cfg(any(target_os = "linux", target_os = "epitaph"))]
+        quick_ack(&socket2::SockRef::from(self.fd.get_ref()), true);
     }
     /// Tells the peer that nothing more is sent. It fails only once the connection is gone, which
     /// reading finds out too.
@@ -1276,6 +1286,11 @@ fn search_every_port(sock: &socket2::Socket) {
     /// other, zero for none.
     const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
     let _ = listen::setsockopt_int(sock, libc::IPPROTO_IP, IP_LOCAL_PORT_RANGE, 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
+fn quick_ack(sock: &socket2::Socket, on: bool) {
+    let _ = listen::setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_QUICKACK, on.into());
 }
 
 #[cfg(test)]
