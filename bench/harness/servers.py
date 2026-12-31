@@ -22,6 +22,10 @@ from .tools import tool
 UDP_IDLE_S = 60
 UDP_IDLE_SHORT_S = 1
 
+ACCESS_LOG = "access.log"
+# What a config needs besides its usual text to write that log. It leaves the rest as it is.
+PLAIN = frozenset({Feature.ACCESS_LOG})
+
 TEMPLATES = Path(__file__).resolve().parent.parent / "servers"
 
 
@@ -48,6 +52,18 @@ class Context:
         """Where a server that keeps its cache in files keeps them: read through the page cache,
         and deleted when the server stops."""
         return self.run_dir / "cache"
+
+    @property
+    def log_dir(self) -> Path:
+        """Where a server writes its access log, deleted when the server stops."""
+        return self.run_dir / "access"
+
+    @property
+    def scratch(self) -> Path | None:
+        """The directory the scenario has the server fill."""
+        if self.scenario and self.scenario.cached:
+            return self.cache_dir
+        return self.log_dir if self.scenario and self.scenario.logged else None
 
     @property
     def features(self) -> frozenset[Feature]:
@@ -83,6 +99,7 @@ class Context:
             "www": str(self.www),
             "run_dir": str(self.run_dir),
             "cache_dir": str(self.cache_dir),
+            "log": str(self.log_dir / ACCESS_LOG),
             "config": str(self.config),
             "pkg": str(self.pkg),
             "idle_s": str(UDP_IDLE_SHORT_S if self.scenario and self.scenario.arrivals else UDP_IDLE_S),
@@ -120,6 +137,9 @@ class Server:
     feature_template: str | None = None
     feature_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     feature_tuning: tuple[str, ...] = ()
+    access_log: str = ""
+    no_access_log: str = ""
+    access_log_tuning: tuple[str, ...] = ()
     origin_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     origin_h2_tuning: tuple[str, ...] = ()
     forward_templates: dict[Forward, str] = field(default_factory=dict)
@@ -151,7 +171,7 @@ class Server:
     @property
     def caches_only(self) -> bool:
         """Whether it has a config for the cache scenarios and for no other feature."""
-        return self.features <= {Feature.CACHE, Feature.GZIP}
+        return self.features <= {Feature.CACHE, Feature.GZIP} | PLAIN
 
     def runs(self, scenario: Scenario) -> bool:
         return self.not_applicable_reason(scenario) is None
@@ -182,13 +202,15 @@ class Server:
     def template_for(self, scenario: Scenario | None) -> str | None:
         if scenario and scenario.forward:
             return self.forward_templates.get(scenario.forward)
-        return self.feature_template if scenario and scenario.features else self.template
+        return self.feature_template if scenario and scenario.features - PLAIN else self.template
 
     def config_values(self, ctx: Context) -> dict[str, str]:
         if ctx.forward:
             return ctx.values() | self.forward_values(ctx)
         values = ctx.values() | self.origin_values(ctx)
-        if ctx.features:
+        logged = Feature.ACCESS_LOG in ctx.features
+        values["access_log"] = render(self.access_log, values) if logged else self.no_access_log
+        if ctx.features - PLAIN:
             values |= self.feature_values(ctx)
         return values
 

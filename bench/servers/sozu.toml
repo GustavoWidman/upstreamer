@@ -1,6 +1,6 @@
-log_level = "warn"
+log_level = "{{log_level}}"
 log_target = "stdout"
-worker_count = {{workers}}
+{{access_log}}worker_count = {{workers}}
 disable_cluster_metrics = true
 
 max_connections = 20000

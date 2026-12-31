@@ -114,6 +114,8 @@ def config(ctx: Context, on_disk: bool = False) -> dict:
         out["sites"].append(
             _site("metrics", t.ADMIN_PORTS[0], [{"when": {"path": METRICS_PATH}, "metrics": {}}], ctx)
         )
+    if Feature.ACCESS_LOG in features:
+        out["sites"][0]["accessLog"] = ctx.values()["log"]
     if Feature.TRUSTED in features:
         out["trustedProxies"] = {"from": [f"{ctx.client_host}/32"], "header": "X-Forwarded-For"}
     return out
@@ -218,6 +220,7 @@ def server() -> Server:
             f"cache-gzip: {ENCODE}",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
+        access_log_tuning=("accessLog on the site, in the one format it has: a JSON object for each request",),
         origin_h2_tuning=("http2 = true on the proxy step",),
         forward_tuning=(
             "one forward and no sites; TCP at its defaults",

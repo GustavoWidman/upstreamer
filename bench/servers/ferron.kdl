@@ -5,7 +5,7 @@
     protocols "h1" "h2" "h3"
     tls_min_version "TLSv1.3"
     ocsp_stapling #false
-    error_log_stderr
+    error_log_stderr{{access_log}}
 }
 
 *:{{h1_port}} {

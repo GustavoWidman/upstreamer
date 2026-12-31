@@ -27,7 +27,16 @@ SERVER = Server(
     },
     feature_na={Feature.CACHE: "sozu has no response cache"},
     template="sozu.toml",
-    origin_values=lambda ctx: {"origin_protocol": "\nhttp2 = true" if ctx.h2_origin else ""},
+    features=frozenset({Feature.ACCESS_LOG}),
+    access_log='access_logs_target = "file://{{log}}"\n',
+    access_log_tuning=(
+        "access_logs_target with a file and the ascii format (the default); log_level info, the level it logs "
+        "successful requests at",
+    ),
+    origin_values=lambda ctx: {
+        "origin_protocol": "\nhttp2 = true" if ctx.h2_origin else "",
+        "log_level": "info" if Feature.ACCESS_LOG in ctx.features else "warn",
+    },
     origin_h2_tuning=("http2 = true on the cluster",),
     forward_templates={Forward.TCP: "sozu-tcp.toml", Forward.UDP: "sozu-udp.toml"},
     forward_values=lambda ctx: {"responses": "1" if ctx.scenario.arrivals else "0"},

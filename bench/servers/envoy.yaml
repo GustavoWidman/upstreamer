@@ -47,7 +47,7 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: h1
                 codec_type: HTTP1
-                use_remote_address: true
+                use_remote_address: true{{access_log}}
                 normalize_path: true
                 merge_slashes: true
                 path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT

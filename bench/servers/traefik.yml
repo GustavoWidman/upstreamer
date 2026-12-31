@@ -4,7 +4,7 @@ global:
 
 log:
   level: WARN
-
+{{access_log}}
 entryPoints:
   h1:
     address: "{{host}}:{{h1_port}}"

@@ -36,6 +36,7 @@ class Feature(StrEnum):
     TRUSTED = "trusted"
     CACHE = "cache"
     GZIP = "gzip"
+    ACCESS_LOG = "access-log"
 
 
 LB = frozenset({Feature.LB_ROUND_ROBIN, Feature.LB_LEAST, Feature.LB_HASH})
@@ -116,6 +117,10 @@ class Scenario:
     @property
     def cached(self) -> bool:
         return Feature.CACHE in self.features
+
+    @property
+    def logged(self) -> bool:
+        return Feature.ACCESS_LOG in self.features
 
     @property
     def encoding(self) -> str | None:
@@ -340,6 +345,7 @@ FEATURE_SCENARIOS = (
     ),
     _h1_feature("h1-limit-const", "h1, rate limit with one bucket for every request, never rejecting", {Feature.LIMIT_CONST}),
     _h1_feature("h1-metrics", f"h1, request metrics on, scraped every {METRICS_SCRAPE_S} s", {Feature.METRICS}),
+    _h1_feature("h1-log", "h1, every request written to an access log in the server's own format", {Feature.ACCESS_LOG}),
     _h1_feature(
         "h1-all",
         "h1, round robin over two health-checked origin addresses, per-client rate limit on the "

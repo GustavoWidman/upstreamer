@@ -289,6 +289,12 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) 
         split = [x - y for x, y in zip(after, before)]
         if min(split) == 0:
             return f"balance: requests per origin address {split}"
+    if sc.logged:
+        spec = RunSpec(server, sc, runner.origin.profile, "closed", None, 0, 0, 0)
+        try:
+            runner.check_log(spec, run_dir, requests)
+        except (OSError, RuntimeError) as e:
+            return f"access log: {e}"
     if Feature.METRICS in sc.features:
         scraper = Scraper(server, run_dir, runner.net)
         scraper.start()
@@ -364,6 +370,8 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- n/a {cap}: {why}")
         for line in server.feature_tuning:
             print(f"- feature scenarios: {line}")
+        for line in server.access_log_tuning:
+            print(f"- access log: {line}")
         for line in server.origin_h2_tuning:
             print(f"- HTTP/2 to the origin: {line}")
         for line in server.forward_tuning:

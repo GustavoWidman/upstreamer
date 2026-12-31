@@ -665,14 +665,14 @@ the `fleet` profile with every server, before calibration:
 | netcheck | 3 | 0.10 h | 0.10 h |
 | calibration | 27 | 2.00 h | 4.81 h |
 | mix ladders | 261 | 17.56 h | 39.49 h |
-| micro-scenarios, closed loop | 729 | 4.25 h | 4.25 h |
+| micro-scenarios, closed loop | 762 | 4.45 h | 4.45 h |
 | cache scenarios, closed loop | 243 | 2.09 h | 2.09 h |
 | idle scenarios | 72 | 0.80 h | 0.80 h |
-| re-queued runs (up to 10%) | | 2.68 h | 5.16 h |
-| **total** | 1335 | **29.49 h** | **56.71 h** |
+| re-queued runs (up to 10%) | | 2.70 h | 5.17 h |
+| **total** | 1368 | **29.70 h** | **56.92 h** |
 
 With `--paths lan,inet`, the paths of the benchmarks page, `desktop-nixos` needs
-no calibration and the total is 18.56 h, or 28.16 h at worst.
+no calibration and the total is 18.77 h, or 28.37 h at worst.
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs,
 each with half of the path's longest drain ([Runs](#runs)). The worst case runs
@@ -739,6 +739,7 @@ it.
 | `h1-limit` | a rate limit with one bucket per `X-Client` value, never rejecting |
 | `h1-limit-const` | a rate limit with one bucket for every request, never rejecting |
 | `h1-metrics` | request metrics on, the endpoint scraped every 5 s during the run |
+| `h1-log` | an access log with a line for every request, in each server's own format |
 | `h1-all` | round robin over two health-checked addresses, a per-client limit keyed on the address a trusted peer forwards in `X-Forwarded-For`, metrics scraped |
 | `h2-tls-all` | `h1-all` over HTTP/2 |
 
@@ -754,6 +755,14 @@ A server takes part only if it has an equivalent of every feature in the
 scenario. upstreamer, nginx, haproxy, caddy, envoy and traefik have feature
 configs (`servers/*-features*`, filled per scenario by the server's module). A
 scenario without features renders each server's usual config byte for byte.
+
+`h1-log` runs on every server, with the usual config plus the lines that turn the
+log on. Each writes the format it has by default, so the lines differ in length:
+87 bytes in nginx, 299 in upstreamer, 453 in caddy. A server that can collect
+lines before it writes them does so. haproxy writes to no file, so its log goes to
+standard output, which is one. The file lies in the run's directory and is deleted
+after the run. It must hold a line for at least 99.9% of the requests the origin
+answered, those in flight at the end aside, or the run fails.
 
 Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is

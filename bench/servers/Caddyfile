@@ -31,7 +31,7 @@
 }
 
 http://:{{h1_port}} {
-	bind {{host}}
+	bind {{host}}{{access_log}}
 	import proxy
 }
 
