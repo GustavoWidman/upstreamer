@@ -1161,6 +1161,7 @@ impl<'s> Compiler<'s> {
     fn listeners(&mut self, config: &Config, sites: &mut Vec<SitePlan>) -> Derived {
         let mut listeners: Vec<(ListenerKey, Vec<HostEntry>)> = Vec::new();
         let mut certs: Vec<CertSource> = Vec::new();
+        let mut unnamed: Vec<(Where, PathBuf)> = Vec::new();
         let mut redirect_hosts: Vec<HostEntry> = Vec::new();
         let mut token_hosts: Vec<HostEntry> = Vec::new();
         let https_port = config.listen.https.first().map_or(443, SocketAddr::port);
@@ -1282,9 +1283,26 @@ impl<'s> Compiler<'s> {
                         }
                     };
                     if let Some(source) = source {
+                        if !source.names.iter().any(|name| picks_a_certificate(name)) {
+                            unnamed.push((at.at("hosts"), source.cert.clone()));
+                        }
                         add_cert(&mut certs, source);
                     }
                 }
+            }
+        }
+        for (at, cert) in unnamed {
+            // Another site with the same files may have a name for it.
+            let mut names = certs
+                .iter()
+                .filter(|c| c.cert == cert)
+                .flat_map(|c| &c.names);
+            if !names.any(|name| picks_a_certificate(name)) {
+                self.warn(
+                    &at,
+                    "no client can get this site's certificate: it is picked by the host name \
+                     that a client asks for, and `*` or an IP address is none; list the names too",
+                );
             }
         }
 
@@ -1360,6 +1378,11 @@ impl<'s> Compiler<'s> {
             certs,
         }
     }
+}
+
+fn picks_a_certificate(host: &str) -> bool {
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host != "*" && address.parse::<std::net::IpAddr>().is_err()
 }
 
 fn add_cert(certs: &mut Vec<CertSource>, source: CertSource) {
@@ -1984,6 +2007,43 @@ mod tests {
         assert_eq!(http.hosts.lookup(b"other"), Some(SiteId(2)));
         let quic = &plan.listeners[1];
         assert_eq!(quic.hosts.lookup(b"b.example"), None);
+    }
+
+    #[test]
+    fn a_certificate_that_no_name_picks_warns() {
+        let warnings = |sites: &[(&str, &str)]| -> Vec<String> {
+            let sites: Vec<String> = sites
+                .iter()
+                .enumerate()
+                .map(|(i, (hosts, cert))| {
+                    format!(
+                        r#"{{"name":"s{i}","hosts":{hosts},"listen":["127.0.0.1:{}"],
+                            "tls":{{"cert":"/{cert}.pem","key":"/{cert}.key"}}}}"#,
+                        8443 + i
+                    )
+                })
+                .collect();
+            let config = format!(r#"{{"version":1,"sites":[{}]}}"#, sites.join(","));
+            let (_, warnings) = compile_json(&config, &[]).unwrap();
+            warnings.iter().map(ToString::to_string).collect()
+        };
+        let why = "no client can get this site's certificate: it is picked by the host name that \
+                   a client asks for, and `*` or an IP address is none; list the names too";
+        let first = format!("warning: /sites/0/hosts: {why}");
+        assert_eq!(warnings(&[(r#"["*"]"#, "a")]), [first.as_str()]);
+        assert_eq!(
+            warnings(&[(r#"["*","10.0.0.1","[::1]"]"#, "a")]),
+            [first.as_str()]
+        );
+        assert_eq!(
+            warnings(&[(r#"["*"]"#, "a"), (r#"["b.example"]"#, "b")]),
+            [first.as_str()]
+        );
+        let shared = [(r#"["*"]"#, "a"), (r#"["a.example"]"#, "a")];
+        assert_eq!(warnings(&shared), [""; 0], "another site's name picks it");
+        for hosts in [r#"["*","a.example"]"#, r#"["*.a.example"]"#, r#"["a"]"#] {
+            assert_eq!(warnings(&[(hosts, "a")]), [""; 0], "{hosts}");
+        }
     }
 
     #[test]
