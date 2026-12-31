@@ -34,10 +34,11 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- full --plan` | The whole benchmark in one command: see [The full run](#the-full-run). `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. |
 | `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
-`--scenarios` takes a comma list of scenarios and of these groups: `all`, `core`
-(the scenarios without proxy features and with HTTP/1.1 to the origin),
+`--scenarios` takes a comma list of scenarios and of these groups: `all`,
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), `cache`
-(the cache scenarios) and `origin-h2` (those with HTTP/2 to the origin).
+(the cache scenarios), `origin-h2` (those with HTTP/2 to the origin), `forward`
+(the [TCP and UDP forwards](#tcp-and-udp-forwards)) and `core` (the scenarios in
+none of the others).
 
 Useful options: `--reps`, `--warmup` (s, default 3), `--duration` (s, default
 10), `--label`, `--quiet-wait` (s to wait for a quiet host before each run,
@@ -664,14 +665,14 @@ the `fleet` profile with every server, before calibration:
 | netcheck | 3 | 0.10 h | 0.10 h |
 | calibration | 27 | 2.00 h | 4.81 h |
 | mix ladders | 261 | 17.56 h | 39.49 h |
-| micro-scenarios, closed loop | 549 | 3.20 h | 3.20 h |
+| micro-scenarios, closed loop | 729 | 4.25 h | 4.25 h |
 | cache scenarios, closed loop | 243 | 2.09 h | 2.09 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 2.53 h | 5.01 h |
-| **total** | 1116 | **27.86 h** | **55.08 h** |
+| re-queued runs (up to 10%) | | 2.64 h | 5.11 h |
+| **total** | 1296 | **29.01 h** | **56.23 h** |
 
 With `--paths lan,inet`, the paths of the benchmarks page, `desktop-nixos` needs
-no calibration and the total is 16.93 h, or 26.53 h at worst.
+no calibration and the total is 18.08 h, or 27.69 h at worst.
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs,
 each with half of the path's longest drain ([Runs](#runs)). The worst case runs
@@ -689,11 +690,12 @@ On the bench host:
     nix run .#bench -- full --deadline 06:30
     nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img
 
-`report --charts DIR` draws three figures as SVG bars, each in one file per page
+`report --charts DIR` draws four figures as SVG bars, each in one file per page
 theme: the `lan` micro-scenarios, a panel per scenario (`benchmarks-light.svg`,
 `benchmarks-dark.svg`), seven of the cache scenarios (`cache-light.svg`,
-`cache-dark.svg`), and the highest rate each server sustained in the `lan` and
-`inet` mix cells (`page-load-light.svg`, `page-load-dark.svg`).
+`cache-dark.svg`), the forwards (`forwards-light.svg`, `forwards-dark.svg`), and
+the highest rate each server sustained in the `lan` and `inet` mix cells
+(`page-load-light.svg`, `page-load-dark.svg`).
 
 `report --markdown` writes the benchmarks page: the charts, upstreamer against
 the best other server of each test, the machine and versions, and every server's
@@ -792,6 +794,72 @@ On lab that cost it 26% more CPU per request in `h1-origin-h2` and 13% more in
 The report has the connections each server held to the origin beside its number.
 A run whose requests reached the origin over another protocol than the
 scenario's is flagged `work_mismatch`, in every scenario that proxies.
+
+### TCP and UDP forwards
+
+In these scenarios the proxy passes on bytes or datagrams it does not read, as in
+front of a database, a DNS server or a game server.
+
+| Scenario | Load | Load generator |
+|---|---|---|
+| `tcp-small` | 256 connections that stay, 1 KiB per answer | wrk |
+| `tcp-large` | 32 connections that stay, 1 MiB per answer | wrk |
+| `tcp-connect` | a new connection for each answer of 1 KiB, 64 at a time | bench-forward |
+| `udp-small` | 64 clients, one datagram of 64 bytes each way at a time | bench-forward |
+| `udp-burst` | 64 clients, 16 datagrams of 64 bytes each way at a time | bench-forward |
+| `udp-large` | 64 clients, 16 datagrams of 1,400 bytes each way at a time | bench-forward |
+| `udp-download` | 64 clients, each datagram of 64 bytes answered with 43 of 1,400 bytes | bench-forward |
+| `udp-clients` | 5,000 new clients a second, one datagram of 64 bytes each way | bench-forward |
+
+Over TCP the bytes are HTTP/1.1 without TLS, so the origin, its counters and the
+checks are those of `h1`, and `tcp-small` against `h1` is what reading the
+requests costs. In `tcp-connect` the origin closes first and the client last, so
+no closed connection holds one of the client's ports.
+
+`bench-forward` is a program of `bench/origin`, for Linux. In `udp-small`,
+`udp-burst`, `udp-large` and `udp-download` a client sends its datagrams
+together, waits for every answer and starts over. Each datagram names its client,
+round and place, so an answer that comes twice, late or to the wrong client is
+noticed. What is missing after 100 ms counts as lost and the client starts over,
+so a loss lowers the proxy's rate, and the tables give the share. Before the load
+begins the clients send a single datagram each, one client after another, and wait
+until it comes back, so a proxy knows them all by then.
+
+Datagrams sent together leave as one run (`UDP_SEGMENT`), cross the veth links
+whole and reach a socket that asks for runs (`UDP_GRO`) as one. A socket that does
+not ask gets them one by one. Datagrams that arrive together at a NIC with GRO
+fare the same. It favours the proxies that ask, which are upstreamer and envoy.
+
+The clients of `udp-clients` never come back. Each has a source port of its own,
+taken in order, so that none returns while a proxy still knows it. The sessions
+they leave behind end after a second, or at their one answer where a server can
+be told to expect one. The rate is fixed, because a proxy takes a local port for
+each session and has 28,000 of them: at full speed the servers that keep sessions
+for a second would run out. So the number is the proxy's CPU time for each client,
+and less is better.
+
+| Server | TCP | UDP |
+|---|---|---|
+| upstreamer | `[[forwards]]` | `[[forwards]]` with `protocol = "udp"` |
+| nginx | the stream module | the stream module, `listen ... udp` |
+| haproxy | `mode tcp` with `option splice-auto` | n/a |
+| envoy | the `tcp_proxy` filter | the `udp_proxy` filter |
+| traefik | a TCP router | a UDP router |
+| sozu | a `tcp` listener | a `udp` listener, served by one worker of the two |
+| lighttpd | `mod_sockproxy` | n/a |
+| socat | `TCP-LISTEN` with `fork` | `UDP-LISTEN` with `fork` |
+
+traefik and sozu lose some of every burst: they have no setting for the size of
+their receive buffer, and the kernel's default holds less than 64 clients send at
+once.
+
+socat takes part in these scenarios only, and not in `udp-clients`. Its new
+clients share one socket until it has forked a process for the first of them, and
+that process keeps what the others sent meanwhile, so clients that arrive together
+get no answer or another's.
+
+caddy forwards TCP and UDP with a third-party plugin, and ferron, h2o and httpd
+forward HTTP only.
 
 ### Cache scenarios
 
@@ -914,8 +982,8 @@ once per connection.
 
 Competitors live in `harness/competitors/<name>.py` with their config template
 in `servers/`: nginx (mainline), haproxy, caddy, envoy (upstream binary),
-traefik, h2o, Apache httpd (event MPM), lighttpd, sozu, ferron, and for the
-cache scenarios Varnish, Squid and Apache Traffic Server. `nix run .#bench --
+traefik, h2o, Apache httpd (event MPM), lighttpd, sozu, ferron, for the cache
+scenarios Varnish, Squid and Apache Traffic Server, and for the forwards socat. `nix run .#bench --
 tuning` prints each one's settings, the vendor documentation behind them, and
 why it is n/a where it is. `direct` sends the load straight at the origin and
 gives the ceiling every proxy is measured under.
@@ -972,7 +1040,8 @@ the end of the profile, and every attempt stays in the JSONL.
 ## What a record holds
 
 - Requests, req/s, bytes/s, latency p50/p99/p99.9/max/mean, errors (connect,
-  read, write, timeout, non-2xx, stream), origin request and body-byte deltas,
+  read, write, timeout, non-2xx, stream), datagrams lost over UDP (`lost` and
+  `lost_share`), origin request and body-byte deltas,
   the most connections the origin had open at once and the CPU share of its
   busiest thread.
 - Per role (proxy, origin, load generator), the cgroup CPU seconds, utilisation,
@@ -995,11 +1064,12 @@ CPU time alone.
 A run is valid only without these:
 
 - `errors`: any failed, timed-out or non-2xx request; on a mix cell, more than one
-  in 10,000.
+  in 10,000. Over UDP, any answer to the wrong client, and without a proxy more than
+  one datagram in 1,000 lost.
 - `work_mismatch`: bytes per response off the expected body size (in
   `cache-gzip`: any response off the size checked before the window), the origin's
   request count off the load generator's by more than twice the in-flight window
-  plus 1% of the requests,
+  plus 1% of the requests and what got lost over UDP,
   upload bytes missing at the origin, requests at the origin over another protocol
   than the scenario's, or (static) requests reaching the origin.
   For `idle-tls`: fewer than 10,000 connections answered. One closed during the
@@ -1026,7 +1096,8 @@ A run is valid only without these:
 These are notes and leave a run valid:
 
 - `proxy_below_saturation`: the proxy's vCPUs were over 10% idle in closed loop,
-  so the proxy was not the limiter.
+  so the proxy was not the limiter. `udp-clients` never has it, since its rate is
+  fixed.
 - `origin_saturated`: the origin's vCPUs were under 20% idle, or one of its threads
   used over 80% of its own.
 - `loadgen_lagged`: `bench/client` sent later than it aims to.
