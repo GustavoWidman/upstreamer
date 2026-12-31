@@ -40,6 +40,13 @@ let
         routes = [ { proxy = "http://127.0.0.1:8000"; } ];
       }
     ];
+    forwards = [
+      {
+        name = "tcp";
+        listen = [ "0.0.0.0:8090" ];
+        to = "127.0.0.1:8000";
+      }
+    ];
   };
   # The address is the one that QEMU's user network forwards connections to.
   init = pkgs.writeScript "init" ''
@@ -86,7 +93,7 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
       -drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd \
       -drive if=pflash,format=raw,file=vars.fd \
       -drive if=virtio,format=raw,file=fat:rw:esp \
-      -netdev user,id=net,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8443-:8443 \
+      -netdev user,id=net,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp:127.0.0.1:8090-:8090 \
       -device virtio-net-pci,netdev=net \
       -serial file:console -no-reboot &
     qemu=$!
@@ -110,6 +117,8 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
         fail "a wrong answer of $size bytes over HTTP/1.1"
       curl -skf --http2 -o body https://localhost:8443/$size && cmp body root/www/$size ||
         fail "a wrong answer of $size bytes over HTTP/2"
+      curl -sf --http1.1 -o body http://127.0.0.1:8090/$size && cmp body root/www/$size ||
+        fail "a wrong answer of $size bytes through a TCP forward"
     done
 
     # load N ARGS...: N requests, every one answered 2xx. The connections open one by one, as QEMU
@@ -125,6 +134,8 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
     load 2000 -c16 --h1 http://127.0.0.1:8080/65536
     load 50 -c4 --h1 http://127.0.0.1:8080/8388608
     load 10000 -c16 -m8 https://localhost:8443/1024
+    load 20000 -c32 --h1 http://127.0.0.1:8090/1024
+    load 50 -c4 --h1 http://127.0.0.1:8090/8388608
     ! grep -i panic console || fail "the kernel or upstreamer panicked"
     cp console $out
   ''
