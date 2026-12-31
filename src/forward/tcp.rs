@@ -2,7 +2,7 @@ use crate::forward::flow::{End, Flow, Link, Stage};
 use crate::forward::origin::{Held, Search};
 use crate::forward::{moving, proxy_protocol};
 use crate::metrics::ForwardCounters;
-use crate::net::Polled;
+use crate::net::Socket;
 use crate::plan::{OriginId, ProbePlan, TcpPlan};
 use crate::proxy::{self, ProxyError};
 use crate::runtime::handover::wire::Idle;
@@ -23,7 +23,7 @@ use std::time::Duration;
 )]
 pub(crate) fn serve(
     conn: ConnGuard,
-    client: Polled,
+    client: Socket,
     remote: SocketAddr,
 ) -> impl Future<Output = ()> {
     async move {
@@ -99,7 +99,7 @@ async fn connect(
     snap: &CoreSnapshot,
     plan: &TcpPlan,
     client: IpAddr,
-) -> Option<(Polled, Held)> {
+) -> Option<(Socket, Held)> {
     let mut search = Search::new(core, snap, &plan.name, plan.to, client);
     loop {
         let (id, held) = search.next()?;
@@ -119,10 +119,10 @@ async fn dial(
     up: &Upstreams,
     id: OriginId,
     timeout: Duration,
-) -> Result<Polled, ProxyError> {
+) -> Result<Socket, ProxyError> {
     let connected = async {
         loop {
-            match proxy::reach(core, up, id, Polled::connect).await {
+            match proxy::reach(core, up, id, Socket::connect).await {
                 Err(ProxyError::Dial(e)) if out_of_resources(&e) && core.upstreams.shed() => {}
                 done => return done.map(|(sock, _)| sock),
             }

@@ -3,7 +3,7 @@
 use crate::forward::flow::{Flow, Link};
 use crate::forward::origin::Held;
 use crate::forward::tcp;
-use crate::net::Polled;
+use crate::net::Socket;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::runtime::Core;
 use crate::runtime::handover::channel::Offer;
@@ -23,6 +23,10 @@ pub(crate) async fn give(
     origin: &str,
     link: &mut Link,
 ) -> bool {
+    #[cfg(target_os = "epitaph")]
+    if link.leave_queue().is_err() {
+        return false;
+    }
     let idle = link.idle();
     let (to_origin, to_client) = (link.to_origin.stage(), link.to_client.stage());
     let (Ok(for_origin), Ok(for_client)) = (link.to_origin.bytes(), link.to_client.bytes()) else {
@@ -76,7 +80,7 @@ impl Adopted {
             return Err(format!("no forward on {addr} here"));
         };
         let socket = |fd: OwnedFd, side: &str| {
-            Polled::from_fd(fd).map_err(|e| format!("the {side}'s socket: {e}"))
+            Socket::from_fd(fd).map_err(|e| format!("the {side}'s socket: {e}"))
         };
         let (client, origin) = (socket(client, "client")?, socket(origin, "origin")?);
         let flow = |Half { held, stage }| Flow::holding(BytesMut::from(held), stage);
