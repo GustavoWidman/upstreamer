@@ -20,7 +20,7 @@
 			keepalive 75s
 			keepalive_idle_conns 256
 			keepalive_idle_conns_per_host 256
-		}
+{{origin_tls}}		}
 	}
 }
 

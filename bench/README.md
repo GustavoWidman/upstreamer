@@ -36,7 +36,8 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 
 `--scenarios` takes a comma list of scenarios and of these groups: `all`,
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), `cache`
-(the cache scenarios), `origin-h2` (those with HTTP/2 to the origin), `forward`
+(the cache scenarios), `origin-h2` (those with HTTP/2 to the origin),
+`origin-tls` (those with [HTTPS to the origin](#https-to-the-origin)), `forward`
 (the [TCP and UDP forwards](#tcp-and-udp-forwards)) and `core` (the scenarios in
 none of the others).
 
@@ -829,6 +830,39 @@ On lab that cost it 26% more CPU per request in `h1-origin-h2` and 13% more in
 The report has the connections each server held to the origin beside its number.
 A run whose requests reached the origin over another protocol than the
 scenario's is flagged `work_mismatch`, in every scenario that proxies.
+
+### HTTPS to the origin
+
+These scenarios are two of the others with TLS between the proxy and the origin
+too, as where the network between them is not trusted. The client's side is the
+same to the last flag, so `h1-tls-origin-tls` against `h1-tls` is what the second
+TLS costs.
+
+| Scenario | Its pair |
+|---|---|
+| `h1-tls-origin-tls` | `h1-tls` |
+| `large-response-origin-tls` | `large-response` |
+
+The origin speaks TLS 1.3 with one cipher suite, AES-128-GCM, and one key exchange,
+X25519, and HTTP/1.1 only, so every proxy decrypts the same. Its certificate comes
+from a CA the harness makes, and every proxy checks it. Some do so only when told to:
+
+| Server | HTTPS to the origin | Checks the certificate by default |
+|---|---|---|
+| upstreamer | an `https://` target, the CA by `SSL_CERT_FILE` | yes |
+| nginx | `proxy_pass https://`, `proxy_ssl_verify on`, `proxy_ssl_trusted_certificate`, `proxy_ssl_name` | no |
+| haproxy | `ssl verify required ca-file ... sni ... verifyhost ...` on the server line | yes |
+| caddy | `tls_trust_pool` and `tls_server_name` in the http transport | yes |
+| envoy | a TLS transport socket on the cluster with a validation context, and TLS 1.3 allowed, which a cluster does not by default | no |
+| traefik | an `https://` server URL and `rootCAs` in `serversTransport` | yes |
+| h2o | an `https://` target and `proxy.ssl.cafile` | yes |
+| httpd | an `https://` target, `SSLProxyEngine on`, `SSLProxyVerify require` | no |
+| ferron | an `https://` backend, the CA by `SSL_CERT_FILE` | yes |
+
+The origin has an address and no name that resolves. The certificate is for a name
+that some servers take as a setting, and for the address, as an address and as a
+name, since httpd and h2o compare the target with the certificate's names alone.
+lighttpd and sozu speak no TLS to their backends.
 
 ### TCP and UDP forwards
 

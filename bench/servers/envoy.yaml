@@ -181,7 +181,7 @@ static_resources:
             idle_timeout: 60s
           explicit_http_config:
             {{origin_protocol}}
-      load_assignment:
+{{origin_tls}}      load_assignment:
         cluster_name: origin
         endpoints:
           - lb_endpoints:

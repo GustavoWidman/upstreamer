@@ -66,7 +66,7 @@ class Load(unittest.TestCase):
                                profile=SimpleNamespace(foreign_cores_max=1.5))
         n = 100_000
         for seen, want in ((n, []), (n // 2, ["work_mismatch"])):
-            out = {"origin": {"requests": seen, "requests_by_address": [seen, 0], "body_bytes_in": seen * 1024, "http2_requests": 0,
+            out = {"origin": {"requests": seen, "requests_by_address": [seen, 0], "body_bytes_in": seen * 1024, "http2_requests": 0, "tls_requests": 0,
                               "busiest_thread": 0.1}, "system": {"foreign_cores": 0.0}}
             result = self.parse(answered=n, body_bytes=n * 1024)
             self.assertEqual(runner.Runner._flags(None, spec, result, usage, out, 0), want)

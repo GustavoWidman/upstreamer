@@ -18,6 +18,7 @@ class Capability(StrEnum):
     H3 = "h3"
     STATIC = "static"
     H2_ORIGIN = "h2-origin"
+    TLS_ORIGIN = "tls-origin"
     TCP_FORWARD = "tcp-forward"
     UDP_FORWARD = "udp-forward"
 
@@ -118,6 +119,7 @@ class Scenario:
     # In a cache scenario: every request is for an object that nobody asked for before.
     fresh: bool = False
     origin_protocol: Protocol = Protocol.H1
+    origin_tls: bool = False
     forward: Forward | None = None
     # Over UDP: the datagrams that answer one message, or 0 where the message itself comes back,
     # and the clients that arrive each second, or 0 where `connections` of them stay.
@@ -200,7 +202,8 @@ class Scenario:
                 Protocol.H2: Capability.H2,
                 Protocol.H3: Capability.H3,
             }[self.protocol]
-        return (client, Capability.H2_ORIGIN) if self.h2_origin else (client,)
+        origin = {Capability.H2_ORIGIN: self.h2_origin, Capability.TLS_ORIGIN: self.origin_tls}
+        return (client, *(capability for capability, needed in origin.items() if needed))
 
     @property
     def unit(self) -> str:
@@ -539,6 +542,19 @@ def over_h2_origin(name: str) -> Scenario:
 
 ORIGIN_H2_SCENARIOS = tuple(over_h2_origin(name) for name in ORIGIN_H2_PAIRS)
 SCENARIOS |= {s.name: s for s in ORIGIN_H2_SCENARIOS}
+
+ORIGIN_TLS_PAIRS = ("h1-tls", "large-response")
+
+
+def over_tls_origin(name: str) -> Scenario:
+    """The scenario `name` with TLS between the proxy and the origin too, and an origin whose certificate
+    the proxy checks. The load is the same, so the two compare."""
+    pair = SCENARIOS[name]
+    return replace(pair, name=f"{name}-origin-tls", description=f"{pair.description}; TLS 1.3 to the origin as well", origin_tls=True)
+
+
+ORIGIN_TLS_SCENARIOS = tuple(over_tls_origin(name) for name in ORIGIN_TLS_PAIRS)
+SCENARIOS |= {s.name: s for s in ORIGIN_TLS_SCENARIOS}
 
 DATAGRAM = 1400
 UDP_CLIENTS = 64

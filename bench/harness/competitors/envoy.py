@@ -19,6 +19,18 @@ COMPRESSOR = "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Co
 GZIP = "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
 FILE_LOG = "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog"
 H2_CLUSTER = "http2_protocol_options: { initial_stream_window_size: 65536, initial_connection_window_size: 1048576 }"
+ORIGIN_TLS = """      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: "{{origin_name}}"
+          common_tls_context:
+            tls_params: { tls_maximum_protocol_version: TLSv1_3 }
+            validation_context:
+              trusted_ca: { filename: "{{origin_ca}}" }
+              match_typed_subject_alt_names:
+                - { san_type: DNS, matcher: { exact: "{{origin_name}}" } }
+"""
 ALWAYS = "{ default_value: { numerator: 100, denominator: HUNDRED }, runtime_key: %s }"
 
 
@@ -118,7 +130,14 @@ SERVER = Server(
     ),
     feature_template="envoy-features.yaml",
     feature_values=features,
-    origin_values=lambda ctx: {"origin_protocol": H2_CLUSTER if ctx.h2_origin else "http_protocol_options: {}"},
+    origin_values=lambda ctx: {
+        "origin_protocol": H2_CLUSTER if ctx.h2_origin else "http_protocol_options: {}",
+        "origin_tls": ORIGIN_TLS if ctx.tls_origin else "",
+    },
+    origin_tls_tuning=(
+        "a tls transport socket on the cluster with sni and a validation context for the CA and the name; "
+        "tls_maximum_protocol_version TLSv1_3 (the default for a cluster is TLS 1.2, which the origin does not speak)",
+    ),
     origin_h2_tuning=(
         "explicit_http_config with http2_protocol_options in the cluster, with the 64 KiB stream and 1 MiB connection "
         "windows of the edge best practices",

@@ -1,6 +1,6 @@
 from ..scenarios import Capability as C
 from ..scenarios import Feature
-from ..servers import ALL, FORWARDS, NO_FORWARDS, Context, Server, exe
+from ..servers import ALL, FORWARDS, NO_FORWARDS, Context, Server, exe, trust_by_environment
 
 
 def features(ctx: Context) -> dict[str, str]:
@@ -37,6 +37,8 @@ SERVER = Server(
         "cache-gzip: dynamic_compressed on both proxy sites, which has no level to set. The cache module comes before the "
         "compression in ferron's order of modules, so it stores the compressed body, by its Vary: Accept-Encoding",
     ),
+    env=trust_by_environment,
+    origin_tls_tuning=("an https:// backend; ferron trusts what the system does, so the CA comes by SSL_CERT_FILE",),
     argv=lambda ctx: [exe("ferron"), "--config", str(ctx.config)],
     tuning=(
         "one request handler thread per CPU in the affinity mask (available_parallelism honours taskset); ferron has no thread directive",

@@ -18,7 +18,7 @@ hosts:
       port: {{h1_port}}
     paths:
       /:
-        proxy.reverse.url: http://{{origin}}/
+        proxy.reverse.url: {{origin_scheme}}://{{origin}}/
   "tls":
     listen: &tls
       host: {{host}}
@@ -34,7 +34,7 @@ hosts:
     header.set: 'alt-svc: h3=":{{tls_port}}"; ma=86400'
     paths:
       /:
-        proxy.reverse.url: http://{{origin}}/
+        proxy.reverse.url: {{origin_scheme}}://{{origin}}/
   "static":
     listen:
       host: {{host}}

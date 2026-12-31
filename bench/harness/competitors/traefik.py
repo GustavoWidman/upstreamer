@@ -75,7 +75,11 @@ SERVER = Server(
     },
     feature_template="traefik-features.yml",
     feature_values=features,
-    origin_values=lambda ctx: {"origin_scheme": "h2c" if ctx.h2_origin else "http"},
+    origin_values=lambda ctx: {
+        "origin_tls": '  rootCAs: ["{{origin_ca}}"]\n' if ctx.tls_origin else "",
+    }
+    | ({"origin_scheme": "h2c"} if ctx.h2_origin else {}),
+    origin_tls_tuning=("an https:// server URL in the service's loadBalancer; rootCAs in serversTransport",),
     forward_templates={Forward.TCP: "traefik-tcp.yml", Forward.UDP: "traefik-udp.yml"},
     forward_tuning=(
         "TCP: a router with HostSNI(`*`) on an entryPoint of its own",
