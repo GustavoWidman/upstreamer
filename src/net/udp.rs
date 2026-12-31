@@ -141,6 +141,27 @@ impl Datagrams {
         sent
     }
 
+    /// Sends one datagram, or nothing when that takes more than a plain call.
+    fn send_one(&self, datagram: &[u8], to: Option<&Address>) -> bool {
+        let (name, len) = match to {
+            Some(to) if to.source.len > 0 => return false,
+            Some(to) => (to.remote.as_ptr().cast(), to.remote.len()),
+            None => (std::ptr::null(), 0),
+        };
+        // SAFETY: the datagram and the address are valid for their lengths.
+        let sent = unsafe {
+            libc::sendto(
+                self.fd.get_ref().as_raw_fd(),
+                datagram.as_ptr().cast(),
+                datagram.len(),
+                SEND,
+                name,
+                len,
+            )
+        };
+        sent >= 0
+    }
+
     fn send_all(&self, out: &Runs, to: Option<&Address>, sent: &mut Sent) {
         let mut runs = &out.runs[..];
         while let [first, rest @ ..] = runs {
@@ -269,13 +290,13 @@ impl<'a> Runs<'a> {
 }
 
 /// A peer in the form that a send takes.
-struct Address {
+pub(crate) struct Address {
     remote: socket2::SockAddr,
     source: Control,
 }
 
 impl Address {
-    fn of(peer: &Peer) -> Address {
+    pub fn of(peer: &Peer) -> Address {
         Address {
             remote: peer.remote.into(),
             source: peer.local.map_or(Control::EMPTY, Control::from_address),
@@ -427,8 +448,19 @@ impl Batch {
             .map(move |i| &bytes[i * size..bytes.len().min((i + 1) * size)])
     }
 
-    /// Sends the messages on through `socket`, to `peer` if it is one that listens.
-    pub fn pass_on(&self, messages: Range<usize>, socket: &Datagrams, peer: Option<&Peer>) -> Sent {
+    /// Sends the messages on through `socket`, `to` a peer if it is one that listens.
+    pub fn pass_on(
+        &self,
+        messages: Range<usize>,
+        socket: &Datagrams,
+        to: Option<&Address>,
+    ) -> Sent {
+        if let [Received { len, size, .. }] = self.messages[messages.clone()]
+            && len == size
+            && socket.send_one(self.bytes(messages.start), to)
+        {
+            return Sent::default();
+        }
         let mut out = Runs::default();
         for i in messages {
             if socket.runs.get() {
@@ -439,9 +471,8 @@ impl Batch {
                 }
             }
         }
-        let to = peer.map(Address::of);
         let mut sent = Sent::default();
-        socket.send_all(&out, to.as_ref(), &mut sent);
+        socket.send_all(&out, to, &mut sent);
         sent
     }
 }
@@ -464,6 +495,11 @@ impl Header {
 }
 
 const MANY: bool = cfg!(any(target_os = "linux", target_os = "epitaph"));
+
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
+const SEND: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
+const SEND: libc::c_int = 0;
 
 /// # Safety
 ///
@@ -488,17 +524,16 @@ unsafe fn receive(fd: &OwnedFd, headers: *mut Header) -> io::Result<usize> {
 /// The headers have to point at memory that the kernel may read.
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 unsafe fn send(fd: &OwnedFd, headers: &mut [Header]) -> io::Result<usize> {
-    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
     // SAFETY: the caller's headers, laid out as `mmsghdr`.
     unsafe {
         if let [one] = headers {
-            return cvt(libc::sendmsg(fd.as_raw_fd(), &one.message, flags)).map(|_| 1);
+            return cvt(libc::sendmsg(fd.as_raw_fd(), &one.message, SEND)).map(|_| 1);
         }
         cvt(libc::sendmmsg(
             fd.as_raw_fd(),
             headers.as_mut_ptr().cast(),
             headers.len() as _,
-            flags as _,
+            SEND as _,
         ) as isize)
     }
 }
@@ -526,7 +561,7 @@ unsafe fn receive(fd: &OwnedFd, headers: *mut Header) -> io::Result<usize> {
 #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 unsafe fn send(fd: &OwnedFd, headers: &mut [Header]) -> io::Result<usize> {
     // SAFETY: the caller's header.
-    cvt(unsafe { libc::sendmsg(fd.as_raw_fd(), &headers[0].message, 0) }).map(|_| 1)
+    cvt(unsafe { libc::sendmsg(fd.as_raw_fd(), &headers[0].message, SEND) }).map(|_| 1)
 }
 
 const fn space(len: usize) -> usize {
@@ -774,7 +809,11 @@ mod tests {
             assert_eq!(take(&ours, &mut batch).await.unwrap(), 1);
             let peer = batch.peer(0).unwrap();
             assert_eq!(peer.local, Some(to.ip()));
-            assert_eq!(batch.pass_on(0..1, &ours, Some(&peer)), Sent::default());
+            let client_at = Address::of(&peer);
+            assert_eq!(
+                batch.pass_on(0..1, &ours, Some(&client_at)),
+                Sent::default()
+            );
             let mut answer = [0; 16];
             assert_eq!(client.recv_from(&mut answer).unwrap(), (5, to));
         }
