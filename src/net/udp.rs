@@ -303,7 +303,8 @@ struct Received {
 /// Where the kernel puts messages. The headers stay as they are from call to call, so that one
 /// message costs nothing for the others that could have come.
 struct Slots {
-    headers: [Header; BATCH],
+    /// Those for a connected socket, which leave the sender out, and those for one that listens.
+    headers: [[Header; BATCH]; 2],
     parts: [libc::iovec; BATCH],
     names: [Name; BATCH],
     controls: [Control; BATCH],
@@ -325,25 +326,30 @@ impl Room {
                     iov_base: (&raw mut (*slots).bytes[i]).cast(),
                     iov_len: ROOM,
                 });
-                let mut header = Header::of(std::ptr::slice_from_raw_parts_mut(part, 1));
-                header.message.msg_name = (&raw mut (*slots).names[i]).cast();
-                header.message.msg_control = (&raw mut (*slots).controls[i].bytes).cast();
-                (&raw mut (*slots).headers[i]).write(header);
+                for listens in [false, true] {
+                    let mut header = Header::of(std::ptr::slice_from_raw_parts_mut(part, 1));
+                    if listens {
+                        header.message.msg_name = (&raw mut (*slots).names[i]).cast();
+                    }
+                    header.message.msg_control = (&raw mut (*slots).controls[i].bytes).cast();
+                    (&raw mut (*slots).headers[usize::from(listens)][i]).write(header);
+                }
             }
         }
         // SAFETY: a box is never null.
         let room = Room(unsafe { NonNull::new_unchecked(slots) });
-        room.reset(BATCH);
+        room.reset(false, BATCH);
+        room.reset(true, BATCH);
         room
     }
 
     /// Says again how much room the first `messages` have, over what the kernel has written.
-    fn reset(&self, messages: usize) {
+    fn reset(&self, listens: bool, messages: usize) {
         for i in 0..messages {
             // SAFETY: `new` has written the header.
             unsafe {
-                let message = &raw mut (*self.0.as_ptr()).headers[i].message;
-                (*message).msg_namelen = size_of::<Name>() as _;
+                let message = &raw mut (*self.0.as_ptr()).headers[usize::from(listens)][i].message;
+                (*message).msg_namelen = if listens { size_of::<Name>() as _ } else { 0 };
                 (*message).msg_controllen = CONTROL as _;
             }
         }
@@ -360,16 +366,20 @@ impl Drop for Room {
 impl Batch {
     fn receive(&mut self, socket: &Datagrams) -> io::Result<usize> {
         let room = self.room.get_or_insert_with(Room::new);
-        room.reset(self.messages.len());
         self.messages.clear();
         let slots = room.0.as_ptr();
+        let kind = usize::from(socket.listens);
         // SAFETY: every header points at a name, a part and a control message of its own.
-        let count = unsafe { receive(socket.fd.get_ref(), (&raw mut (*slots).headers).cast()) }?;
+        let received = unsafe {
+            let headers = &raw mut (*slots).headers[kind];
+            receive(socket.fd.get_ref(), headers.cast())
+        };
+        let count = received?;
         for i in 0..count {
             // SAFETY: the kernel has filled in the first `count` headers and what they point at.
             // A socket that listens hears the sender's address, of a family that fits.
             let received = unsafe {
-                let header = &(*slots).headers[i];
+                let header = &(*slots).headers[kind][i];
                 let (local, run) = read_control(&header.message);
                 let remote = match socket.listens {
                     true => read_name(&raw const (*slots).names[i]),
@@ -384,6 +394,7 @@ impl Batch {
             };
             self.messages.push(received);
         }
+        room.reset(socket.listens, count);
         Ok(count)
     }
 
