@@ -1,3 +1,5 @@
+#[cfg(feature = "internals")]
+pub use super::client::harness::origin_input;
 use super::engine::{Begin, Engine, Event, OUT_HIGH, Opened, SHARE_MIN, Step};
 use super::frame::{self, Reason};
 use super::hpack::{Decoder, Encoder};

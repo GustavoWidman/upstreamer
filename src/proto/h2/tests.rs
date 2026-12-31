@@ -77,7 +77,7 @@ fn length(out: &mut Vec<u8>, mut n: usize) {
     out.push(n as u8);
 }
 
-fn block(fields: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn block(fields: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in fields {
         out.push(0);
@@ -99,7 +99,7 @@ pub(super) fn data(stream: u32, len: usize, end_stream: bool) -> Vec<u8> {
     frame(frame::DATA, flags, stream, &vec![b'd'; len])
 }
 
-fn rst_stream(stream: u32) -> Vec<u8> {
+pub(super) fn rst_stream(stream: u32) -> Vec<u8> {
     frame(frame::RST_STREAM, 0, stream, &8u32.to_be_bytes())
 }
 

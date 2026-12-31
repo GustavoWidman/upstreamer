@@ -113,7 +113,7 @@ FUZZ = [
     ("src/files/*", {"files"} | CONNECTIONS),
     ("src/net/quic*", {"h3_conn"}),
     ("src/proto/h1/*", {"request", "response", "chunked", "h1_conn", "route"}),
-    ("src/proto/h2/*", {"h2_frames", "h2_hpack", "h2_conn"}),
+    ("src/proto/h2/*", {"h2_frames", "h2_hpack", "h2_conn", "h2_origin"}),
     ("src/proto/h3*", {"h3_conn"}),
     ("src/proto/qpack.rs", {"h3_conn"}),
     ("src/runtime/handover*", {"tunnel", "cache_handover"}),
