@@ -1159,7 +1159,8 @@ each, eight samples per cell. Instructions take the larger spread of two such
 runs. The two HTTP/3 rows come from re-running CI's counts job on one commit
 that leaves the proxy unchanged. Each run is a pair on a runner of its own, so
 two samples: `h3` has 12 samples from six runs, `large-response-h3` eight from
-four.
+four. The two rows with HTTP/2 to the origin take the spread over four runners
+together, two repetitions of the pair on each, 16 samples per cell.
 
 | Scenario | instructions | allocations | bytes | syscalls |
 |---|---|---|---|---|
@@ -1173,6 +1174,8 @@ four.
 | `large-response` | 55,745 (1.57%) | 0.04 | 9.9 | 10.9 |
 | `large-response-h3` | 201,098 (2.49%) | 38.6 | 7,274 | 2.58 |
 | `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
+| `h1-origin-h2` | 45 (0.20%) | 0.00 | 0.0 | 0.01 |
+| `large-response-origin-h2` | 6,086 (0.11%) | 8.83 | 320,477 | 4.69 |
 
 `idle-tls` held 3,456 bytes in 7 blocks per connection on every run. Its
 anonymous PSS per connection spread 16 bytes (2,466 to 2,482, 0.66%) over eight
@@ -1187,18 +1190,21 @@ how many bytes each read finds, which follows the timing of client, proxy and
 origin. A 1 KiB response over HTTP/3 takes about 7 allocations and 62,000
 instructions per request, which held within 0.13 allocations and 1.6%. Both
 causes together, in `large-response-h3`, move the allocations: about 300 per
-request, from 304 to 342 on identical binaries.
+request, from 304 to 342 on identical binaries. In `large-response-origin-h2`,
+14 of the 16 samples lie between 23.3 and 24.3 allocations; the other two, one
+repetition on one runner, took 30 and 32.
 
 The comment marks a change with ⚠️ when it exceeds twice its cell's spread and
 the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
 syscall, 64 bytes of anonymous PSS per idle connection, 4 KiB of binary. One
 more heap allocation per request therefore shows in every scenario but
-`large-response-h3`; one more syscall shows everywhere but the 1 MiB bodies. The
-syscalls of the 1 MiB bodies over TLS are shown and never flagged. Between two
-runners, identical binaries moved `large-upload` from 119 to 193 syscalls per
-request, far beyond the spread four repetitions on one pair of runners gave.
-Over HTTP/3 the same bodies took 147 to 150 syscalls on four runners, which
-`large-response-h3` flags against its spread.
+`large-response-h3` and `large-response-origin-h2`; one more syscall shows
+everywhere but the 1 MiB bodies. The syscalls of `large-response` and
+`large-upload` are shown and never flagged. Between two runners, identical
+binaries moved `large-upload` from 119 to 193 syscalls per request, far beyond
+the spread four repetitions on one pair of runners gave. The other two took 147
+to 150 (`large-response-h3`) and 58 to 62 (`large-response-origin-h2`) on four
+runners and are flagged against their spread.
 
 `NOISE` in `harness/counts.py` holds the spreads and `UNFLAGGED` the metrics
 left out; `bench counts --reps 4` with two builds of one source as base and head
