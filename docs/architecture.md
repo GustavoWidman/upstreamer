@@ -334,13 +334,19 @@ through the same balancing, health cells and pool of local ports as a request
 - **What it holds.** A direction takes bytes only when it holds none, and holds a buffer or a pipe
   only while the socket it writes to is full. An idle connection has neither. The kernel limits
   what a user has in pipes, so a core that gets no pipe copies for the next ten seconds.
+- **The task** is what an idle connection takes most of its memory for here, next to the 8 KiB
+  that its two sockets take in the kernel. It is as large as its largest phase, so those that
+  last a moment (`tcp::connect`, `moving::give`, `Link::abort`) are boxed. `serve` and `carry` are
+  plain functions around an `async move` block, since an `async fn` keeps its arguments twice.
 - **The end of a direction** is passed on by shutting down the other socket's write side, once what
   was held is written. A failure ends both. A reset loses what is still in a socket's buffer, and
   a plain close would make a transfer that broke off look whole. So each end is reset once it has
   received what was sent to it, or has taken nothing for 10 seconds.
 - **Short connections** cost what their system calls and packets cost. When a sender has finished,
-  its last bytes and the end that follows them leave in one packet. TCP keepalive, which finds an
-  origin that is gone without a word, is turned on once a connection is five seconds old.
+  its last bytes and the end that follows them leave in one packet. The ACK that ends the
+  handshake with an origin waits for the first bytes too (`TCP_QUICKACK`), and `Link::run` sends it
+  by itself when the client has not said anything yet. TCP keepalive, which finds an origin that
+  is gone without a word, is turned on once a connection is five seconds old.
 - **A failure met by a write** is not seen by the next read, which says that the stream has ended.
   The direction that writes notes it for the other (`Stage::Lost`). `EPIPE` is the exception: the
   peer had finished sending before it closed, so the end that the read sees is one.
@@ -363,6 +369,8 @@ passed on by the table's task, which hands a session nothing but the datagram's 
   goes out as it came (GSO), and single datagrams of one size to the same socket are sent as a run
   too. That saves the walk through the network stack for each, which is most of what a datagram
   costs. A device that takes no runs, or a run whose datagrams need fragments, gets them one by one.
+- **One at a time.** A lone datagram goes out with a plain `sendto`. The kernel is asked which
+  address a client has sent to only where the socket is bound to all of them.
 - **Fragments.** Datagrams larger than the path takes go in fragments, and IPv4 routers on the way
   may make some too. Linux forbids them that unless told otherwise, and reports what one says about
   its size as an error on a connected socket, which could not be told from a refusal. IPv6 routers
