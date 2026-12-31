@@ -169,11 +169,10 @@ impl LastHead {
             && self.date.as_ref() == date
             && self.bytes == fields.buf
             && self.fields.len() == fields.table.len()
-            && self
-                .fields
-                .iter()
-                .zip(&fields.table)
-                .all(|(a, b)| (a.name, a.value, a.tag, a.live) == (b.name, b.value, b.tag, b.live))
+            && self.fields.iter().zip(&fields.table).all(|(a, b)| {
+                (a.name, a.value, a.tag, a.live, a.guarded)
+                    == (b.name, b.value, b.tag, b.live, b.guarded)
+            })
     }
 
     fn keep(

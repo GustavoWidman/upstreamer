@@ -4,7 +4,7 @@ use super::engine::{
 };
 use super::frame::{self, Reason};
 use super::harness::{self, Happened, Responder, Session};
-use super::hpack::Decoder;
+use super::hpack::{Decoder, Form};
 use crate::msg::{Fields, Method, RequestHead, Status};
 use bytes::Bytes;
 
@@ -2122,6 +2122,37 @@ fn a_repeated_head_is_sent_as_the_same_small_block_and_others_are_not_mistaken_f
         let (decoded, size) = answer(&mut client, &page, 1024, noon);
         assert_eq!(decoded, expected(&PAGE, 1024, noon));
         assert!(size > 50, "{size} bytes");
+    }
+}
+
+#[test]
+fn a_head_with_a_field_that_no_table_may_hold_is_not_sent_as_one_without() {
+    let mut client = Client::new();
+    let mut head = Fields::default();
+    head.push(b"x-key", b"value");
+    for (stream, guarded) in [(1, false), (3, false), (5, false), (7, true), (9, false)] {
+        if guarded {
+            head.guard_last();
+        }
+        let slot = client.get(stream);
+        client
+            .session
+            .engine
+            .send_head(slot, Status::OK, &head, None, None, true);
+        let block = harness::frames(&client.session.written())[0].1.clone();
+        let mut forms = Vec::new();
+        client
+            .decoder
+            .decode_forms(&block, |name, value, form| {
+                if name == b"x-key" {
+                    assert_eq!(value, b"value");
+                    forms.push(matches!(form, Form::NeverIndexed));
+                }
+            })
+            .unwrap();
+        assert_eq!(forms, [guarded], "stream {stream}");
+        head.clear();
+        head.push(b"x-key", b"value");
     }
 }
 
