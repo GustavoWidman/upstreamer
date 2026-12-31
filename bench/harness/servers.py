@@ -70,6 +70,10 @@ class Context:
         return self.scenario.features if self.scenario else frozenset()
 
     @property
+    def gzip_level(self) -> int | None:
+        return self.scenario.gzip_level if self.scenario else None
+
+    @property
     def h2_origin(self) -> bool:
         return self.scenario is not None and self.scenario.h2_origin
 
@@ -189,7 +193,7 @@ class Server:
             if not self.supports(capability):
                 return self.not_applicable.get(capability, "not supported")
         missing = sorted(scenario.features - self.features)
-        if missing and not scenario.cached and self.caches_only:
+        if missing and not scenario.cached and self.caches_only and not set(missing) <= set(self.feature_na):
             return NO_FEATURES
         if missing:
             return "; ".join(f"{f}: {self.feature_na.get(f, 'not supported')}" for f in missing)

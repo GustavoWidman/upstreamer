@@ -3,7 +3,7 @@ tcp-reuseport: ON
 max-connections: 65536
 pid-file: {{run_dir}}/h2o.pid
 error-log: /dev/stderr
-{{access_log}}temp-buffer-path: {{run_dir}}
+{{access_log}}{{gzip}}temp-buffer-path: {{run_dir}}
 
 http1-request-timeout: 75
 http1-request-io-timeout: 75

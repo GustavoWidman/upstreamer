@@ -14,6 +14,7 @@ from pathlib import Path
 from . import topology as t
 from .scenarios import (
     CLIENT_HEADER,
+    GZIP_LEVEL,
     HEALTH_INTERVAL_S,
     HEALTH_PATH,
     LIMIT_CLIENT_RATE,
@@ -218,6 +219,7 @@ def server() -> Server:
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
             f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
             f"cache-gzip: {ENCODE}",
+            f"gzip: the same encode step without the cache; it compresses at level {GZIP_LEVEL}, which no setting changes",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
         access_log_tuning=("accessLog on the site, in the one format it has: a JSON object for each request",),

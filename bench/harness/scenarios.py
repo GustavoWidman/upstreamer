@@ -376,6 +376,18 @@ FEATURE_SCENARIOS = (
         version=2,
     ),
     Scenario(
+        "gzip",
+        1,
+        "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB page of HTML from the origin, compressed with gzip "
+        "for each response",
+        Endpoint.TLS,
+        Protocol.H1,
+        f"/page/0/{MEDIUM}",
+        MEDIUM,
+        connections=32,
+        features=frozenset({Feature.GZIP}),
+    ),
+    Scenario(
         "h2-tls-all",
         3,
         "h2-tls, round robin over two health-checked origin addresses, per-client rate limit on the "

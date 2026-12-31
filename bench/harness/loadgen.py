@@ -160,6 +160,13 @@ class Plan:
         return _parse_h2load(self, text)
 
 
+def body_range(scenario: Scenario, body_bytes: int) -> tuple[int, int]:
+    """The smallest and the largest body a compressed response may have where the checked one had
+    `body_bytes`: a stored one that very size, one compressed as it arrives a little more or less."""
+    slack = 0 if scenario.cached else body_bytes * COMPRESSED_SLACK // 100
+    return body_bytes - slack, body_bytes + slack
+
+
 def _wrk_script(
     scenario: Scenario, path: Path, connect: tuple[str, int] | None = None, body_bytes: int | None = None,
     first_id: int = 0,
@@ -265,8 +272,9 @@ end
         )
     if scenario.encoding:
         # The size of a compressed response is the server's own, and an average would hide a
-        # few uncompressed ones, so each thread looks at every response: its status, its exact
-        # size and gzip's first two bytes. wrk only calls response() where a script has one.
+        # few uncompressed ones, so each thread looks at every response: its status, its size
+        # and gzip's first two bytes. wrk only calls response() where a script has one.
+        least, most = body_range(scenario, body_bytes)
         lines.append(f'wrk.headers["Accept-Encoding"] = "{scenario.encoding}"')
         lines.append(
             f"""
@@ -277,7 +285,7 @@ end
 expected = 0
 body_bytes = 0
 response = function(status, headers, body)
-  if status == 200 and #body == {body_bytes} and body:byte(1) == 0x1f and body:byte(2) == 0x8b then
+  if status == 200 and #body >= {least} and #body <= {most} and body:byte(1) == 0x1f and body:byte(2) == 0x8b then
     expected = expected + 1
   end
   body_bytes = body_bytes + #body

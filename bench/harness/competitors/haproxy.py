@@ -1,4 +1,5 @@
 from ..scenarios import (
+    GZIP_LEVEL,
     CLIENT_HEADER,
     HEALTH_INTERVAL_S,
     HEALTH_PATH,
@@ -17,7 +18,7 @@ F = Feature
 def features(ctx: Context) -> dict[str, str]:
     f = ctx.features
     v = ctx.values()
-    frontend, backend, sections = [], [], []
+    glob, frontend, backend, sections = [], [], [], []
     check = f" check inter {HEALTH_INTERVAL_S}s" if F.HEALTH in f else ""
     if F.HEALTH in f:
         backend.append(f"    option httpchk GET {HEALTH_PATH}")
@@ -53,12 +54,15 @@ def features(ctx: Context) -> dict[str, str]:
         sections.append("cache responses\n    total-max-size 1024\n    max-object-size 4194304\n    max-age 3600")
     if F.GZIP in f:
         backend += ["    compression algo gzip", "    compression type text/html"]
+        if ctx.gzip_level:
+            glob.append(f"    tune.comp.maxlevel {ctx.gzip_level}")
     if F.METRICS in f:
         sections.append(
             f"frontend metrics\n    bind {v['host']}:{v['admin_port']}\n"
             f"    http-request use-service prometheus-exporter if {{ path {METRICS_PATH} }}"
         )
     return {
+        "global_extra": "".join(f"\n{line}" for line in glob),
         "frontend_extra": "\n".join(frontend),
         "backend": "\n".join(backend),
         "sections_extra": "\n\n".join(sections),
@@ -109,6 +113,7 @@ SERVER = Server(
         "cache: a cache section in shared memory, cache-use and cache-store in the backend; total-max-size 1024 MB; "
         "max-object-size 4 MiB (default a 256th of the size, set so that it does not follow the size); max-age 3600 "
         "(default 60 s, which would expire every object inside a run)",
+        f"gzip: compression algo gzip as in cache-gzip, with tune.comp.maxlevel {GZIP_LEVEL}",
         "cache-gzip: compression algo gzip for text/html in the backend, at the default level (tune.comp.maxlevel 1). Each hit "
         "is compressed: haproxy always compresses after the cache has stored the response, and stores none that is "
         "compressed before",
