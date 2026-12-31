@@ -18,7 +18,8 @@ use crate::metrics;
 use crate::net::buf::BufPool;
 use crate::net::listen::{self, Inherited, Listener, SocketKind};
 use crate::net::quic::Endpoint;
-use crate::net::{Socket, Transport};
+use crate::net::splice::Pipes;
+use crate::net::{Polled, Socket, Transport};
 use crate::plan::{ListenerKey, ListenerKind, Plan, RegexId, ServerParams};
 use crate::proxy::pool::Pools;
 use crate::tls::{self, CertStore, TicketKeys};
@@ -337,6 +338,8 @@ pub(crate) struct Core {
     pub access: access::Writer,
     pub retired: Rc<RefCell<metrics::Retired>>,
     pub connections: metrics::ConnCounters,
+    pub forwards: metrics::Forwards,
+    pub pipes: Pipes,
     pub draining: Cell<bool>,
     drain_started: Notify,
     pub keep_alive: Cell<bool>,
@@ -371,6 +374,8 @@ impl Core {
             access: access::Writer::new(generation.access.clone()),
             retired,
             connections: metrics::ConnCounters::default(),
+            forwards: metrics::Forwards::default(),
+            pipes: Default::default(),
             draining: Cell::new(false),
             rested: Cell::new(0),
             drain_started: Notify::new(),
@@ -454,21 +459,17 @@ impl Core {
             found.map(|at| sockets.swap_remove(at))
         };
         let fd = match inherited {
-            Some(socket) => socket.adopt()?,
+            Some(socket) => socket.adopt(key.kind)?,
             None => listen::bind(key.addr, key.kind)?,
         };
         let socket = fd.try_clone()?;
         match key.kind {
-            ListenerKind::Http | ListenerKind::Https => {
-                let listener = Listener::new(key, fd)?;
-                let task = tokio::task::spawn_local(accept_loop(self.clone(), listener));
-                Ok(Bound {
-                    key,
-                    task: Some(task),
-                    socket,
-                    quic: None,
-                })
-            }
+            ListenerKind::Http | ListenerKind::Https | ListenerKind::Tcp => Ok(Bound {
+                key,
+                task: Some(self.accept_on(Listener::new(key, fd)?)),
+                socket,
+                quic: None,
+            }),
             ListenerKind::Quic => {
                 let config = snap
                     .quic
@@ -497,14 +498,18 @@ impl Core {
             }
             None if bound.task.is_none() => {
                 let listener = Listener::new(bound.key, bound.socket.try_clone()?)?;
-                bound.task = Some(tokio::task::spawn_local(accept_loop(
-                    self.clone(),
-                    listener,
-                )));
+                bound.task = Some(self.accept_on(listener));
             }
             None => {}
         }
         Ok(())
+    }
+    fn accept_on(self: &Rc<Self>, listener: Listener) -> JoinHandle<()> {
+        let core = self.clone();
+        match listener.key.kind {
+            ListenerKind::Tcp => tokio::task::spawn_local(forward_loop(core, listener)),
+            _ => tokio::task::spawn_local(accept_loop(core, listener)),
+        }
     }
     async fn pause(&self) {
         self.keep_alive.set(false);
@@ -577,6 +582,7 @@ impl Core {
             + self.h3_requests.trim()
             + self.h3_runners.trim()
             + crate::proto::h2::trim_tasks()
+            + self.pipes.trim()
             + self.rested.replace(0);
         // SAFETY: `mi_collect` only frees and purges this thread's allocator state.
         unsafe { libmimalloc_sys::mi_collect(released > 0) };
@@ -590,7 +596,7 @@ impl Core {
         self.closing_idle.set(true);
         self.idle_close_started.notify_waiters();
     }
-    fn track(self: &Rc<Self>, key: ListenerKey) -> ConnGuard {
+    pub(crate) fn track(self: &Rc<Self>, key: ListenerKey) -> ConnGuard {
         self.opened(key);
         ConnGuard {
             core: self.clone(),
@@ -720,7 +726,7 @@ async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) 
     }
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     core: Rc<Core>,
     key: ListenerKey,
 }
@@ -1078,29 +1084,48 @@ async fn next_turn() {
     tokio::task::yield_now().await;
 }
 
+async fn accepted<S>(
+    core: &Core,
+    listener: &Listener,
+    wrap: fn(OwnedFd) -> io::Result<S>,
+) -> (S, SocketAddr) {
+    let addr = listener.key.addr;
+    loop {
+        match listener.accept(wrap).await {
+            Ok(accepted) => return accepted,
+            Err(e) if out_of_resources(&e) => {
+                if core.upstreams.shed() {
+                    continue;
+                }
+                warning!("core {}: accept on {addr}: {e}", core.index);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => debug!("core {}: accept on {addr}: {e}", core.index),
+        }
+    }
+}
+
+async fn forward_loop(core: Rc<Core>, listener: Listener) {
+    let key = listener.key;
+    loop {
+        let (sock, remote) = accepted(&core, &listener, Polled::from_fd).await;
+        let conn = core.track(key);
+        tokio::task::spawn_local(async move {
+            crate::forward::tcp::serve(&conn.core, key, sock, remote).await;
+        });
+        next_turn().await;
+    }
+}
+
 async fn accept_loop(core: Rc<Core>, listener: Listener) {
     let key = listener.key;
     loop {
-        let (sock, remote) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                if out_of_resources(&e) {
-                    if core.upstreams.shed() {
-                        continue;
-                    }
-                    warning!("core {}: accept on {}: {e}", core.index, key.addr);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                } else {
-                    debug!("core {}: accept on {}: {e}", core.index, key.addr);
-                }
-                continue;
-            }
-        };
+        let (sock, remote) = accepted(&core, &listener, Socket::from_fd).await;
         let info = ConnInfo {
             remote,
             scheme: match key.kind {
                 ListenerKind::Https => Scheme::Https,
-                ListenerKind::Http | ListenerKind::Quic => Scheme::Http,
+                _ => Scheme::Http,
             },
             proto: Proto::H1,
             listener: key,

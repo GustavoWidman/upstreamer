@@ -787,7 +787,7 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     let (tls, problems) = if plan
         .listeners
         .iter()
-        .any(|l| l.key.kind != ListenerKind::Http)
+        .any(|l| matches!(l.key.kind, ListenerKind::Https | ListenerKind::Quic))
     {
         let (mut certs, problems) = tls::load(&plan.certs, previous.map(|t| &*t.certs));
         certs.acme = acme.clone();

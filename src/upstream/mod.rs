@@ -7,13 +7,15 @@ pub(crate) use health::Health;
 
 use crate::discover::{Found, SourceKey, SourceState};
 use crate::plan::{
-    MembersPlan, OriginAddr, OriginId, OriginKey, OriginSpec, Plan, PoolId, SourceSpec, UpstreamTls,
+    MembersPlan, OriginAddr, OriginId, OriginKey, OriginProtocol, OriginSpec, Plan, PoolId,
+    SourceSpec, UpstreamTls,
 };
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Epoch(pub u32);
@@ -35,6 +37,9 @@ pub(crate) struct Members {
     pub origins: Box<[OriginId]>,
     pub weights: Box<[u16]>,
     pub select: Select,
+    /// How often the forwards of every core have picked from the pool. A core sees few of their
+    /// connections, so its own turn would not spread them.
+    pub picks: AtomicU32,
 }
 
 pub(crate) enum Select {
@@ -161,6 +166,8 @@ impl Registry {
                     select: tables::select(&pool.balance, &keys, &weights),
                     origins: ids.into(),
                     weights: weights.into(),
+                    // From anywhere, so that new tables do not favour the first origin.
+                    picks: AtomicU32::new(RandomState::new().hash_one(epoch.0) as u32),
                 }
             })
             .collect();
@@ -229,7 +236,7 @@ fn discovered(source: &SourceSpec, addr: SocketAddr) -> (OriginSpec, Arc<str>) {
                     server_name: k.server_name.clone(),
                     verify: k.verify,
                 }),
-                http2: k.http2,
+                protocol: OriginProtocol::http(k.http2),
                 idle: k.idle,
                 probe: k.probe.clone(),
             },

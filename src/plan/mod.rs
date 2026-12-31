@@ -11,6 +11,7 @@ pub(crate) use host::HostIndex;
 pub(crate) use template::Template;
 
 use crate::auth::password::Hash;
+use crate::config::forward::ProxyProtocol;
 use crate::encode::{Encoding, EncodingSet};
 use crate::exchange::{ASpan, Exchange};
 use crate::msg::{Fields, HeaderName, Status, fold, spells};
@@ -50,6 +51,7 @@ pub(crate) struct Plan {
     pub workers: Option<u16>,
     pub listeners: Box<[ListenerSpec]>,
     pub sites: Box<[SitePlan]>,
+    pub tcp: Box<[TcpPlan]>,
     pub origins: Box<[OriginSpec]>,
     pub pools: Box<[PoolPlan]>,
     pub sources: Box<[SourceSpec]>,
@@ -102,6 +104,7 @@ pub(crate) enum ListenerKind {
     Http,
     Https,
     Quic,
+    Tcp,
 }
 
 #[derive(Debug)]
@@ -477,6 +480,16 @@ pub(crate) fn respelled(name: &[u8]) -> Option<Written> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TcpPlan {
+    pub name: Arc<str>,
+    pub listen: Box<[SocketAddr]>,
+    pub to: Target,
+    pub dial_timeout: Duration,
+    pub idle: Option<Duration>,
+    pub proxy_protocol: Option<ProxyProtocol>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Origin(OriginId),
@@ -518,9 +531,25 @@ pub(crate) struct OriginSpec {
     pub port: u16,
     pub addr: OriginAddr,
     pub tls: Option<UpstreamTls>,
-    pub http2: bool,
+    pub protocol: OriginProtocol,
     pub idle: Duration,
     pub probe: Option<ProbePlan>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OriginProtocol {
+    Http1,
+    Http2,
+    Tcp,
+}
+
+impl OriginProtocol {
+    pub fn http(http2: bool) -> OriginProtocol {
+        match http2 {
+            true => OriginProtocol::Http2,
+            false => OriginProtocol::Http1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -530,7 +559,7 @@ pub(crate) struct OriginKey {
     pub port: u16,
     pub server_name: Option<Box<str>>,
     pub verify: bool,
-    pub http2: bool,
+    pub protocol: OriginProtocol,
 }
 
 impl OriginSpec {
@@ -541,7 +570,7 @@ impl OriginSpec {
             port: self.port,
             server_name: self.tls.as_ref().and_then(|t| t.server_name.clone()),
             verify: self.tls.as_ref().is_none_or(|t| t.verify),
-            http2: self.http2,
+            protocol: self.protocol,
         }
     }
 
@@ -721,6 +750,10 @@ impl Plan {
         let spec = self.listeners.iter().find(|l| l.key == *listener)?;
         let id = spec.hosts.lookup(host)?;
         Some((id, &self.sites[id.0 as usize]))
+    }
+
+    pub fn tcp_at(&self, addr: SocketAddr) -> Option<&TcpPlan> {
+        self.tcp.iter().find(|plan| plan.listen.contains(&addr))
     }
 }
 

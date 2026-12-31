@@ -1,0 +1,28 @@
+# Plain TCP connections passed on to other machines: two replicas of a database, and SSH.
+#
+#   psql -h proxy.example.com
+#   ssh -p 2222 proxy.example.com
+
+version = 1
+
+# A new connection goes to the replica that has fewer. An origin that refuses a connection is
+# passed over for the next, and one that fails its check gets none until it is back.
+[[forwards]]
+name = "postgres"
+listen = ["0.0.0.0:5432", "[::]:5432"]
+to = ["10.0.0.5:5432", "10.0.0.6:5432"]
+balance = "leastConnections"
+health.active = { interval = "5s" }
+
+[[forwards]]
+name = "ssh"
+listen = ["0.0.0.0:2222"]
+to = "10.0.0.7:22"
+timeouts.idle = "1h"            # closes a session that carried nothing for an hour
+
+# An origin sees connections from the proxy. One that reads the PROXY protocol is told the
+# client's own address by it:
+#
+#   proxyProtocol = "v2"
+
+# Sites and forwards fit in one config, and either may be left out.

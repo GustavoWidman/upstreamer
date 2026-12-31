@@ -1,9 +1,11 @@
 use super::{Compiler, DEFAULT_IDLE, Where, fmt_duration, parse_origin};
-use crate::config::{ActiveSpec, BalanceSpec, HealthSpec, Member, Members, ProxyFull, ProxySpec};
+use crate::config::{
+    ActiveSpec, BalanceSpec, Dur, HealthSpec, Member, Members, PassiveSpec, ProxyFull, ProxySpec,
+};
 use crate::plan::template::Scope;
 use crate::plan::{
-    BalancePlan, MembersPlan, OriginAddr, OriginId, OriginSpec, PassivePlan, PoolId, PoolPlan,
-    ProbePlan, SourceSpec, StatusSet, Target, UpstreamTls,
+    BalancePlan, MembersPlan, OriginAddr, OriginId, OriginProtocol, OriginSpec, PassivePlan,
+    PoolId, PoolPlan, ProbePlan, SourceSpec, StatusSet, Target, UpstreamTls,
 };
 use crate::proto::h2::put_line;
 use std::time::Duration;
@@ -27,11 +29,36 @@ const DEFAULT_UNHEALTHY_AFTER: u8 = 3;
 struct Probe {
     path: String,
     host: Option<String>,
+    expect: StatusSet,
+    cadence: Cadence,
+}
+
+pub(super) struct Every {
+    pub interval: Option<Dur>,
+    pub timeout: Option<Dur>,
+    pub healthy_after: Option<u8>,
+    pub unhealthy_after: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cadence {
     interval: Duration,
     timeout: Duration,
-    expect: StatusSet,
     healthy_after: u8,
     unhealthy_after: u8,
+}
+
+impl Cadence {
+    pub fn probe(self, request: Box<[u8]>, expect: StatusSet) -> ProbePlan {
+        ProbePlan {
+            request,
+            interval: self.interval,
+            timeout: self.timeout,
+            expect,
+            healthy_after: self.healthy_after,
+            unhealthy_after: self.unhealthy_after,
+        }
+    }
 }
 
 struct Settings<'a> {
@@ -69,14 +96,7 @@ impl Probe {
                 lines
             }
         };
-        ProbePlan {
-            request: request.into(),
-            interval: self.interval,
-            timeout: self.timeout,
-            expect: self.expect,
-            healthy_after: self.healthy_after,
-            unhealthy_after: self.unhealthy_after,
-        }
+        self.cadence.probe(request.into(), self.expect)
     }
 }
 
@@ -198,20 +218,29 @@ impl Compiler<'_> {
         spec: Option<&HealthSpec>,
         at: &Where,
     ) -> (Option<Option<PassivePlan>>, Option<Probe>) {
-        let passive = spec.and_then(|h| h.passive.as_ref());
+        let passive = self.passive(spec.and_then(|h| h.passive.as_ref()), &at.at("passive"));
+        let probe = match spec.and_then(|h| h.active.as_ref()) {
+            Some(active) => self.active_check(active, &at.at("active")),
+            None => None,
+        };
+        (passive, probe)
+    }
+
+    pub(super) fn passive(
+        &mut self,
+        passive: Option<&PassiveSpec>,
+        at: &Where,
+    ) -> Option<Option<PassivePlan>> {
         let max_fails = passive
             .and_then(|p| p.max_fails)
             .unwrap_or(DEFAULT_MAX_FAILS);
         let cooldown = passive
             .and_then(|p| p.cooldown.as_ref())
             .map_or(DEFAULT_COOLDOWN, |d| d.0);
-        let passive = if max_fails == 0 {
+        if max_fails == 0 {
             Some(None)
         } else if cooldown < Duration::from_secs(1) {
-            self.error(
-                &at.at("passive").at("cooldown"),
-                "an ejection lasts at least 1s",
-            );
+            self.error(&at.at("cooldown"), "an ejection lasts at least 1s");
             None
         } else {
             let whole = cooldown.as_secs() + u64::from(cooldown.subsec_nanos() > 0);
@@ -219,12 +248,7 @@ impl Compiler<'_> {
                 max_fails,
                 cooldown: whole.try_into().unwrap_or(u32::MAX),
             }))
-        };
-        let probe = match spec.and_then(|h| h.active.as_ref()) {
-            Some(active) => self.active_check(active, &at.at("active")),
-            None => None,
-        };
-        (passive, probe)
+        }
     }
 
     fn active_check(&mut self, spec: &ActiveSpec, at: &Where) -> Option<Probe> {
@@ -246,20 +270,6 @@ impl Compiler<'_> {
         }
         if let Some(host) = spec.host.as_deref().filter(|h| !visible(h)) {
             fail(self, "host", format!("{host:?} is not a Host value"));
-        }
-        let interval = spec
-            .interval
-            .as_ref()
-            .map_or(DEFAULT_PROBE_INTERVAL, |d| d.0);
-        let timeout = spec.timeout.as_ref().map_or(DEFAULT_PROBE_TIMEOUT, |d| d.0);
-        for (key, d) in [("interval", interval), ("timeout", timeout)] {
-            if d < Duration::from_millis(100) {
-                fail(
-                    self,
-                    key,
-                    format!("{} is shorter than 100ms", fmt_duration(d)),
-                );
-            }
         }
         let mut expect = StatusSet::default();
         match &spec.expect {
@@ -283,38 +293,50 @@ impl Compiler<'_> {
                 }
             }
         }
-        let mut count = |c: &mut Self, key: &str, value: Option<u8>, default: u8| -> u8 {
-            match value {
-                Some(0) => {
-                    c.error(&at.at(key), "count at least 1");
-                    ok = false;
-                    0
-                }
-                Some(n) => n,
-                None => default,
-            }
-        };
-        let healthy_after = count(
-            self,
-            "healthyAfter",
-            spec.healthy_after,
-            DEFAULT_HEALTHY_AFTER,
-        );
-        let unhealthy_after = count(
-            self,
-            "unhealthyAfter",
-            spec.unhealthy_after,
-            DEFAULT_UNHEALTHY_AFTER,
-        );
+        let cadence = self.cadence(
+            Every {
+                interval: spec.interval,
+                timeout: spec.timeout,
+                healthy_after: spec.healthy_after,
+                unhealthy_after: spec.unhealthy_after,
+            },
+            at,
+        )?;
         ok.then(|| Probe {
             path: spec.path.clone(),
             host: spec.host.clone(),
-            interval,
-            timeout,
             expect,
-            healthy_after,
-            unhealthy_after,
+            cadence,
         })
+    }
+
+    pub(super) fn cadence(&mut self, every: Every, at: &Where) -> Option<Cadence> {
+        let cadence = Cadence {
+            interval: every.interval.map_or(DEFAULT_PROBE_INTERVAL, |d| d.0),
+            timeout: every.timeout.map_or(DEFAULT_PROBE_TIMEOUT, |d| d.0),
+            healthy_after: every.healthy_after.unwrap_or(DEFAULT_HEALTHY_AFTER),
+            unhealthy_after: every.unhealthy_after.unwrap_or(DEFAULT_UNHEALTHY_AFTER),
+        };
+        let mut ok = true;
+        for (key, d) in [("interval", cadence.interval), ("timeout", cadence.timeout)] {
+            if d < Duration::from_millis(100) {
+                self.error(
+                    &at.at(key),
+                    format!("{} is shorter than 100ms", fmt_duration(d)),
+                );
+                ok = false;
+            }
+        }
+        for (key, count) in [
+            ("healthyAfter", cadence.healthy_after),
+            ("unhealthyAfter", cadence.unhealthy_after),
+        ] {
+            if count == 0 {
+                self.error(&at.at(key), "count at least 1");
+                ok = false;
+            }
+        }
+        ok.then_some(cadence)
     }
 
     fn list(
@@ -323,17 +345,26 @@ impl Compiler<'_> {
         at: &Where,
         settings: &Settings<'_>,
     ) -> Option<MembersPlan> {
-        if list.is_empty() {
+        let list = list.iter().enumerate().map(|(i, member)| match member {
+            Member::Url(url) => (&**url, 1, at.at(i)),
+            Member::Weighted { url, weight } => (&**url, *weight, at.at(i).at("url")),
+        });
+        self.members(list, at, |c, url, at| c.origin(url, at, settings))
+    }
+
+    pub(super) fn members<'m>(
+        &mut self,
+        list: impl ExactSizeIterator<Item = (&'m str, u16, Where)>,
+        at: &Where,
+        mut origin: impl FnMut(&mut Self, &str, &Where) -> Option<OriginId>,
+    ) -> Option<MembersPlan> {
+        if list.len() == 0 {
             self.error(at, "list at least one origin");
             return None;
         }
         let mut members: Vec<(OriginId, u16)> = Vec::with_capacity(list.len());
         let mut ok = true;
-        for (i, member) in list.iter().enumerate() {
-            let (url, weight, url_at) = match member {
-                Member::Url(url) => (url, 1, at.at(i)),
-                Member::Weighted { url, weight } => (url, *weight, at.at(i).at("url")),
-            };
+        for (i, (address, weight, address_at)) in list.enumerate() {
             if weight > MAX_WEIGHT {
                 self.error(
                     &at.at(i).at("weight"),
@@ -341,14 +372,14 @@ impl Compiler<'_> {
                 );
                 ok = false;
             }
-            let Some(id) = self.origin(url, &url_at, settings) else {
+            let Some(id) = origin(self, address, &address_at) else {
                 ok = false;
                 continue;
             };
             if members.iter().any(|&(other, _)| other == id) {
                 self.error(
-                    &url_at,
-                    format!("origin {url} is listed twice; give it one entry with a weight"),
+                    &address_at,
+                    format!("origin {address} is listed twice; give it one entry with a weight"),
                 );
                 ok = false;
             }
@@ -533,18 +564,18 @@ impl Compiler<'_> {
             idle_at,
             probe,
         } = settings;
-        let origin = match parse_origin(url) {
+        let (https, origin) = match parse_origin(url) {
             Ok(o) => o,
             Err(message) => {
                 self.error(url_at, message);
                 return None;
             }
         };
-        if let Some(skip_at) = skip_verify.filter(|_| !origin.https) {
+        if let Some(skip_at) = skip_verify.filter(|_| !https) {
             self.error(skip_at, "tlsSkipVerify applies to an https upstream");
             return None;
         }
-        let tls = origin.https.then(|| UpstreamTls {
+        let tls = https.then(|| UpstreamTls {
             server_name: match origin.addr {
                 OriginAddr::Ip(_) => None,
                 OriginAddr::Name => Some(origin.host.clone()),
@@ -556,7 +587,7 @@ impl Compiler<'_> {
             port: origin.port,
             addr: origin.addr,
             tls,
-            http2,
+            protocol: OriginProtocol::http(http2),
             idle: idle.unwrap_or(DEFAULT_IDLE),
             probe: None,
         };
@@ -589,29 +620,38 @@ impl Compiler<'_> {
             );
             return None;
         }
-        match (&known.probe, spec.probe) {
-            (Some(theirs), Some(ours)) if *theirs != ours => {
-                self.error(
-                    url_at,
-                    format!(
-                        "origin {url} already has another health check from another proxy step; one origin has one health check"
-                    ),
-                );
-                return None;
-            }
-            (None, Some(ours)) => known.probe = Some(ours),
-            _ => {}
+        if !known.checked_by(spec.probe) {
+            self.error(
+                url_at,
+                format!(
+                    "origin {url} already has another health check from another proxy step; one origin has one health check"
+                ),
+            );
+            return None;
         }
         Some(OriginId(i as u16))
     }
 
-    fn pool(&mut self, pool: PoolPlan) -> PoolId {
+    pub(super) fn pool(&mut self, pool: PoolPlan) -> PoolId {
         let pools = &mut self.upstreams.pools;
         let index = pools.iter().position(|p| *p == pool).unwrap_or_else(|| {
             pools.push(pool);
             pools.len() - 1
         });
         PoolId(index as u16)
+    }
+}
+
+impl OriginSpec {
+    pub(super) fn checked_by(&mut self, probe: Option<ProbePlan>) -> bool {
+        match (&self.probe, probe) {
+            (Some(theirs), Some(ours)) => *theirs == ours,
+            (None, Some(ours)) => {
+                self.probe = Some(ours);
+                true
+            }
+            (_, None) => true,
+        }
     }
 }
 

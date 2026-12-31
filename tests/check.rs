@@ -340,7 +340,7 @@ fn a_firewall_that_disagrees_with_the_listeners_is_rejected() {
     assert_eq!(
         errors,
         [
-            "@dir@/config.json: the firewall opens TCP 80, 443 and UDP none, but the sites listen on TCP 80, 443, 8080 and UDP 443"
+            "@dir@/config.json: the firewall opens TCP 80, 443 and UDP none, but the config listens on TCP 80, 443, 8080 and UDP 443"
         ]
     );
 }

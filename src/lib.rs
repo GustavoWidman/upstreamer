@@ -46,6 +46,7 @@ mod discover;
 mod encode;
 mod exchange;
 mod files;
+mod forward;
 mod interim;
 mod key;
 mod limit;
@@ -231,6 +232,7 @@ pub struct ExpectedPorts {
 pub struct CheckReport {
     pub sites: usize,
     pub steps: usize,
+    pub forwards: usize,
     pub warnings: Vec<Diagnostic>,
     /// What the config's pools, health checks, limits and metrics cost at run time.
     pub costs: Costs,

@@ -59,7 +59,7 @@ fn check_rejects_a_firewall_that_disagrees_with_the_listeners() {
     assert_eq!(
         stderr.trim_end(),
         format!(
-            "{config}: the firewall opens TCP 80, 443 and UDP none, but the sites listen on TCP 80, 443 and UDP 443"
+            "{config}: the firewall opens TCP 80, 443 and UDP none, but the config listens on TCP 80, 443 and UDP 443"
         )
     );
 }
