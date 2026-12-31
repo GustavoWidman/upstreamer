@@ -25,6 +25,11 @@ in
           };
           proxy = "http://127.0.0.1:8000";
         };
+        forwards.backend = {
+          listen = [ "0.0.0.0:7000" ];
+          to = "127.0.0.1:8000";
+          openFirewall = true;
+        };
       };
       services.prometheus = {
         enable = true;
@@ -137,6 +142,19 @@ in
 
     with subtest("a WebSocket upgrade is proxied both ways"):
         client.succeed(f"python3 ${./websocket.py} wss://${host}/ws {ca}")
+
+    with subtest("a forward passes connections on, and a large transfer goes through a pipe"):
+        out = client.succeed("curl -sf 'http://server:7000/v?q=1'")
+        assert out == "backend GET /v?q=1", out
+        pipes = f"ls -l /proc/{unit('MainPID')}/fd | grep 'pipe:'"
+        server.fail(pipes)
+        size = 32 << 20
+        client.succeed(
+            f"curl -sf --limit-rate 8M 'http://server:7000/zeros?size={size}' -o /tmp/zeros"
+            " > /dev/null 2>&1 &"
+        )
+        server.wait_until_succeeds(pipes, timeout=20)
+        client.wait_until_succeeds(f"test $(stat -c %s /tmp/zeros) = {size}", timeout=60)
 
     with subtest("more requests at once than local ports to the backend are all answered"):
         ports = server.succeed("sysctl -n net.ipv4.ip_local_port_range").strip()

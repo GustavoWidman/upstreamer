@@ -546,6 +546,11 @@
           };
           sites = mapAttrsToList site cfg.virtualHosts ++ optional cfg.metrics.enable metricsSite;
         }
+        // optionalAttrs (cfg.forwards != { }) {
+          forwards = mapAttrsToList (
+            name: forward: { inherit name; } // removeAttrs forward [ "openFirewall" ]
+          ) cfg.forwards;
+        }
         // optionalAttrs (cfg.trustedProxies != null) { inherit (cfg) trustedProxies; }
         // optionalAttrs (selfIssued != [ ]) { acme.stateDirectory = stateDir; }
       ) cfg.settings;
@@ -578,13 +583,12 @@
           ) cfg.listen.httpPort
         ) vhosts
       );
-      metricsPorts = unique (
-        map (a: lib.toInt (lib.last (lib.splitString ":" a))) (
-          optionals cfg.metrics.enable cfg.metrics.listen
-        )
-      );
-      usedPorts = unique (hostPorts ++ metricsPorts);
+      portsOf = addrs: unique (map (a: lib.toInt (lib.last (lib.splitString ":" a))) addrs);
+      metricsPorts = portsOf (optionals cfg.metrics.enable cfg.metrics.listen);
+      forwardPorts = forwards: portsOf (concatMap (f: f.listen) forwards);
+      usedPorts = unique (hostPorts ++ metricsPorts ++ forwardPorts (attrValues cfg.forwards));
       firewallPorts = unique (hostPorts ++ optionals cfg.metrics.openFirewall metricsPorts);
+      openForwards = forwardPorts (filter (f: f.openFirewall) (attrValues cfg.forwards));
       udpPorts = unique (concatMap (v: optionals (v.tls.enable && v.http3) (ports v)) vhosts);
 
       seconds =
@@ -824,6 +828,50 @@
           '';
         };
 
+        forwards = mkOption {
+          type = types.attrsOf (
+            types.submodule {
+              freeformType = json;
+              options = {
+                listen = mkOption {
+                  type = types.nonEmptyListOf types.str;
+                  example = [
+                    "0.0.0.0:5432"
+                    "[::]:5432"
+                  ];
+                  description = "Addresses the forward is served on, with their port (IPv6 in brackets).";
+                };
+                openFirewall = mkOption {
+                  type = types.bool;
+                  default = false;
+                  description = ''
+                    Open the forward's ports on every interface. Off by default even when
+                    `services.upstreamer.openFirewall` is on, because what is behind a forward
+                    may have no protection of its own.
+                  '';
+                };
+              };
+            }
+          );
+          default = { };
+          example = {
+            postgres = {
+              listen = [ "0.0.0.0:5432" ];
+              to = [
+                "10.0.0.5:5432"
+                "10.0.0.6:5432"
+              ];
+              openFirewall = true;
+            };
+          };
+          description = ''
+            Plain TCP connections to pass on, by the name of the forward. `to` is an origin
+            (`"10.0.0.5:5432"`) or a list of them. The other keys are `balance`, `health`,
+            `proxyProtocol` and `timeouts`, as `docs/config.md` in the upstreamer repository
+            describes them.
+          '';
+        };
+
         virtualHosts = mkOption {
           type = types.attrsOf (types.submodule vhostOptions);
           default = { };
@@ -1043,9 +1091,9 @@
           }
         );
 
-        networking.firewall = mkIf cfg.openFirewall {
-          allowedTCPPorts = firewallPorts;
-          allowedUDPPorts = udpPorts;
+        networking.firewall = {
+          allowedTCPPorts = optionals cfg.openFirewall firewallPorts ++ openForwards;
+          allowedUDPPorts = optionals cfg.openFirewall udpPorts;
         };
       };
     };

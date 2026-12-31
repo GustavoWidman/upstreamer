@@ -1,6 +1,7 @@
 """Upstream for the proxy tests: /ws echoes WebSocket text messages, a path ending in /fields
-answers the request's fields as a JSON list of pairs, and every other path answers
-"backend <method> <path>", after as many seconds as a `wait` in its query says."""
+answers the request's fields as a JSON list of pairs, one ending in /zeros answers as many zero
+bytes as the `size` in its query, and every other path answers "backend <method> <path>", after as
+many seconds as a `wait` in its query says."""
 
 import asyncio
 import sys
@@ -24,6 +25,8 @@ async def answer(request):
         await asyncio.sleep(wait)
     if request.path.endswith("/fields"):
         return web.json_response([list(field) for field in request.headers.items()])
+    if request.path.endswith("/zeros"):
+        return web.Response(body=bytes(int(request.query["size"])))
     return web.Response(text=f"backend {request.method} {request.path_qs}")
 
 
