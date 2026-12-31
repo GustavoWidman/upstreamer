@@ -1,20 +1,16 @@
 use crate::forward::flow::{End, Flow, Link, Stage};
+use crate::forward::origin::{Held, Search};
 use crate::forward::{moving, proxy_protocol};
-use crate::log::warning;
 use crate::metrics::ForwardCounters;
 use crate::net::Polled;
 use crate::net::listen::keepalive;
-use crate::plan::{ListenerKey, OriginId, OriginProtocol, PoolId, ProbePlan, Target, TcpPlan};
-use crate::proxy::{self, ProxyError, pool};
+use crate::plan::{ListenerKey, OriginId, ProbePlan, TcpPlan};
+use crate::proxy::{self, ProxyError};
 use crate::runtime::handover::wire::Idle;
 use crate::runtime::{Core, CoreSnapshot, out_of_resources};
-use crate::upstream::balance::{self, Demand, PoolLocal, Tried};
-use crate::upstream::health::{self, Outcome};
-use crate::upstream::{Origin, Upstreams};
+use crate::upstream::Upstreams;
 use bytes::BytesMut;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub(crate) async fn serve(core: &Core, listener: ListenerKey, client: Polled, remote: SocketAddr) {
@@ -65,134 +61,23 @@ pub(crate) async fn carry(
     }
 }
 
-/// A connection's hold on its origin. The connection counts in this core's gauge and in the
-/// balancing of all cores while the origin is in the config.
-pub(crate) struct Held {
-    label: Arc<str>,
-    _busy: Option<pool::Busy>,
-    _open: Option<health::Open>,
-}
-
-impl Held {
-    fn on(core: &Core, up: &Upstreams, id: OriginId) -> Held {
-        let origin = up.origin(id);
-        Held {
-            label: origin.label.clone(),
-            _busy: core.upstreams.busy(id, up.epoch),
-            _open: Some(origin.health.count_open()),
-        }
-    }
-
-    pub fn labelled(core: &Core, up: &Upstreams, label: &str) -> Held {
-        let known = up.origins().iter().position(|origin| {
-            origin.spec.protocol == OriginProtocol::Tcp && *origin.label == *label
-        });
-        match known {
-            Some(index) => Held::on(core, up, OriginId(index as u16)),
-            None => Held {
-                label: label.into(),
-                _busy: None,
-                _open: None,
-            },
-        }
-    }
-}
-
 async fn connect(
     core: &Core,
     snap: &CoreSnapshot,
     plan: &TcpPlan,
     client: IpAddr,
 ) -> Option<(Polled, Held)> {
-    let up = &*snap.upstreams;
-    let mut tried = Tried::new();
+    let mut search = Search::new(core, snap, &plan.name, plan.to, client);
     loop {
-        let id = match plan.to {
-            Target::Origin(id) => id,
-            Target::Pool(pool) => pick(core, snap, pool, client, &tried)?,
-        };
-        let held = Held::on(core, up, id);
-        let dialed = dial(core, up, id, plan.dial_timeout).await;
-        let again = match plan.to {
-            Target::Origin(_) => false,
-            Target::Pool(pool) => settle(core, snap, pool, id, dialed.is_ok(), &mut tried),
-        };
-        match dialed {
-            Ok(sock) => return Some((sock, held)),
-            Err(error) => report(core, snap, plan, id, &error),
+        let (id, held) = search.next()?;
+        match dial(core, &snap.upstreams, id, plan.dial_timeout).await {
+            Ok(sock) => {
+                search.answered(id);
+                return Some((sock, held));
+            }
+            Err(error) if search.failed(id, &error) => {}
+            Err(_) => return None,
         }
-        if !again {
-            return None;
-        }
-    }
-}
-
-fn pick(
-    core: &Core,
-    snap: &CoreSnapshot,
-    pool: PoolId,
-    client: IpAddr,
-    tried: &Tried,
-) -> Option<OriginId> {
-    let up = &*snap.upstreams;
-    let members = up.members(pool);
-    let demand = Demand {
-        load: |id| up.origin(id).health.open(),
-        hash: |key: &_| crate::key::of_client(key, client, crate::key::FIXED_SEED),
-        passes: balance::FOR_A_CONNECTION,
-    };
-    balance::pick(
-        &snap.plan.pools[usize::from(pool.0)],
-        members,
-        up,
-        &PoolLocal::at(members.picks.fetch_add(1, Ordering::Relaxed)),
-        demand,
-        tried,
-        core.clock.mono.get(),
-    )
-}
-
-/// Counts the attempt for the origin's health, and says whether to try another origin.
-fn settle(
-    core: &Core,
-    snap: &CoreSnapshot,
-    pool: PoolId,
-    id: OriginId,
-    connected: bool,
-    tried: &mut Tried,
-) -> bool {
-    let spec = &snap.plan.pools[usize::from(pool.0)];
-    let up = &*snap.upstreams;
-    let outcome = match connected {
-        true => Outcome::Answered,
-        false => Outcome::Failed,
-    };
-    if let Some(local) = core.upstreams.local(id, up.epoch) {
-        let now = core.clock.mono.get();
-        health::observe(up.origin(id), &local, spec.passive.as_ref(), outcome, now);
-    }
-    let again = !connected && tried.len() < usize::from(spec.retries);
-    if again {
-        if let Some(metrics) = &snap.metrics {
-            metrics.retried(id);
-        }
-        tried.push(id);
-    }
-    again
-}
-
-fn report(core: &Core, snap: &CoreSnapshot, plan: &TcpPlan, id: OriginId, error: &ProxyError) {
-    if let (Some(metrics), Some(cause)) = (&snap.metrics, error.cause()) {
-        metrics.upstream(id, Err(cause), Duration::ZERO);
-    }
-    let Origin { health, label, .. } = snap.upstreams.origin(id);
-    if health.reports(core.clock.mono.get()) {
-        let why = match error {
-            ProxyError::DialTimeout => "no answer in time".to_owned(),
-            ProxyError::Dial(e) => e.to_string(),
-            error => format!("{error:?}"),
-        };
-        warning!("forward {}: cannot connect to {label}: {why}", plan.name);
     }
 }
 

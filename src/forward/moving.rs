@@ -1,7 +1,8 @@
 //! A forward's connections that move to the process that takes over.
 
 use crate::forward::flow::{Flow, Link};
-use crate::forward::tcp::{self, Held};
+use crate::forward::origin::Held;
+use crate::forward::tcp;
 use crate::net::Polled;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::runtime::Core;
