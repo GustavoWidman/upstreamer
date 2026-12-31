@@ -1,6 +1,8 @@
 use super::channel::{Answer, Channel, FDS, Offer};
+use super::stream;
 use super::tunnel::{Account, Log, Metrics, Origin, Tunnel};
 use super::wire::Idle;
+use crate::forward::moving as forward;
 use crate::log::warning;
 use crate::net::{Socket, TlsStream, Transport};
 use crate::observe;
@@ -166,21 +168,33 @@ pub(crate) async fn receive(core: Rc<Core>, channel: OwnedFd) {
                 return;
             }
         };
-        match Adopted::new(&core, offer) {
+        let adopted = match offer.message.first() {
+            Some(&stream::VERSION) => forward::Adopted::new(&core, offer).map(Moved::Forward),
+            _ => Adopted::new(&core, offer).map(Moved::Tunnel),
+        };
+        match adopted {
             Ok(adopted) => {
                 if channel.answer(Answer::Accepted).await.is_err() {
                     return;
                 }
-                tokio::task::spawn_local(adopted.run(core.clone()));
+                match adopted {
+                    Moved::Tunnel(tunnel) => tokio::task::spawn_local(tunnel.run(core.clone())),
+                    Moved::Forward(link) => tokio::task::spawn_local(link.run(core.clone())),
+                };
             }
             Err(reason) => {
-                warning!("core {}: a tunnel was refused: {reason}", core.index);
+                warning!("core {}: a connection was refused: {reason}", core.index);
                 if channel.answer(Answer::Refused).await.is_err() {
                     return;
                 }
             }
         }
     }
+}
+
+enum Moved {
+    Tunnel(Adopted),
+    Forward(forward::Adopted),
 }
 
 struct Adopted {

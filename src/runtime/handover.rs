@@ -1,5 +1,6 @@
 pub(crate) mod channel;
 pub(crate) mod moving;
+pub(crate) mod stream;
 pub(crate) mod tunnel;
 pub(crate) mod wire;
 

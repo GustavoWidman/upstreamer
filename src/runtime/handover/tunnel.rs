@@ -241,9 +241,13 @@ const HTTPS: u8 = 1;
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
+    use crate::runtime::handover::stream;
     use crate::tls::record::Session;
 
     pub fn input(data: &[u8]) {
+        if data.first() == Some(&stream::VERSION) {
+            return stream::harness::input(data);
+        }
         let Ok(tunnel) = Tunnel::decode(data) else {
             return;
         };

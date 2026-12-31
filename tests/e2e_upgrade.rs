@@ -2044,6 +2044,133 @@ fn a_tunnel_the_new_process_refuses_stays_in_the_old_one() {
     stays_until_the_deadline(proxy, tunnel);
 }
 
+/// A program that serves its metrics, and one forward at `at`.
+fn forwarding(program: &Program, at: &Reserved, origin: SocketAddr, shutdown: &str) -> Proxy {
+    let routes = json!([
+        { "when": { "path": "/metrics" }, "metrics": {} },
+        { "respond": { "body": "local" } },
+    ]);
+    Proxy::start_program(
+        &program.path,
+        support::site(routes),
+        json!({
+            "timeouts": { "shutdown": shutdown },
+            "forwards": [{ "name": "db", "listen": [at.addr], "to": origin }],
+        }),
+    )
+}
+
+fn forwarded(at: &Reserved, far_end: &std::sync::mpsc::Receiver<TcpStream>) -> [TcpStream; 2] {
+    let near = TcpStream::connect(at.addr).unwrap();
+    near.set_read_timeout(Some(PATIENCE)).unwrap();
+    [near, far_end.recv_timeout(PATIENCE).unwrap()]
+}
+
+#[test]
+fn the_connections_of_a_forward_move_with_what_they_hold() {
+    let (ends, far_end) = std::sync::mpsc::channel();
+    let origin = Origin::start(move |stream, _| drop(ends.send(stream)));
+    let (program, at) = (Program::install(), Reserved::new());
+    let mut proxy = forwarding(&program, &at, origin.addr, "120s");
+
+    let [quiet, mut quiet_far] = forwarded(&at, &far_end);
+    let [mut asked, mut answering] = forwarded(&at, &far_end);
+    asked.write_all(b"all of it").unwrap();
+    asked.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut question = Vec::new();
+    answering.read_to_end(&mut question).unwrap();
+    assert_eq!(question, b"all of it");
+
+    let [near, far] = forwarded(&at, &far_end);
+    let mut holder = None;
+    for _ in 0..2 {
+        let ways = [(&near, &far), (&far, &near)].map(|(from, to)| {
+            let mut from = from.try_clone().unwrap();
+            let bytes = Stream {
+                seed: from.local_addr().unwrap().port().into(),
+                piece: 64 << 10,
+            };
+            let went = Arc::new(AtomicUsize::new(0));
+            let sending = std::thread::spawn({
+                let went = went.clone();
+                move || bytes.send(&mut from, &went)
+            });
+            (bytes, went, sending, to.try_clone().unwrap())
+        });
+        stalled([&ways[0].1, &ways[1].1]);
+        let ways = ways.map(|(bytes, went, sending, to)| (bytes, Stream::stop(&went), sending, to));
+
+        program.replace();
+        let handed = Instant::now();
+        proxy.signal(libc::SIGHUP);
+        let new = handed_over(&proxy);
+        match holder.replace(new) {
+            None => {
+                let status = proxy
+                    .exit_within(PATIENCE)
+                    .expect("the first process exits");
+                assert!(status.success(), "{status}");
+            }
+            Some(pid) => support::eventually("the second process exits", || !runs(pid)),
+        }
+        assert!(
+            handed.elapsed() < Duration::from_secs(60),
+            "at its deadline"
+        );
+
+        for (bytes, len, sending, mut to) in ways {
+            assert!(len > 256 << 10, "only {len} bytes were on their way");
+            bytes.hear(&mut to, len, "every byte arrives");
+            sending.join().unwrap();
+        }
+        for (from, to) in [
+            (&quiet, &quiet_far),
+            (&quiet_far, &quiet),
+            (&near, &far),
+            (&far, &near),
+        ] {
+            let (mut from, mut to) = (from, to);
+            from.write_all(b"go on").unwrap();
+            let mut heard = [0; 5];
+            to.read_exact(&mut heard).unwrap();
+            assert_eq!(&heard, b"go on");
+        }
+        answering.write_all(b"answer").unwrap();
+        let mut answer = [0; 6];
+        asked.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"answer");
+    }
+
+    let open = || scraped(proxy.addr, "upstreamer_forward_connections_open", &["db"]);
+    support::eventually("the last process counts them", || open() == 3);
+    drop((answering, quiet, near));
+    assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(quiet_far.read(&mut [0; 1]).unwrap(), 0);
+    drop((quiet_far, far));
+    support::eventually("all of them are over", || open() == 0);
+    let taken = scraped(proxy.addr, "upstreamer_forward_connections_total", &["db"]);
+    assert_eq!(taken, 0, "they were counted where they were accepted");
+    stop_successor(&proxy, holder.unwrap());
+}
+
+#[test]
+fn a_connection_stays_in_the_old_process_when_the_new_one_has_no_forward_for_it() {
+    let origin = Origin::start(|mut stream, _| {
+        let mut writer = stream.try_clone().unwrap();
+        let _ = std::io::copy(&mut stream, &mut writer);
+    });
+    let (program, at) = (Program::install(), Reserved::new());
+    let proxy = forwarding(&program, &at, origin.addr, "3s");
+    let near = TcpStream::connect(at.addr).unwrap();
+    near.set_read_timeout(Some(PATIENCE)).unwrap();
+    proxy.rewrite_with(
+        support::site(json!([{ "respond": { "body": "local" } }])),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    program.replace();
+    stays_until_the_deadline(proxy, Side::Plain(near));
+}
+
 fn tls_echo_tunnel_origin() -> Origin {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])
