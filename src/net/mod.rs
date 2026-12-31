@@ -68,10 +68,7 @@ impl Polled {
         self.fd.get_mut().set_stall(limit);
     }
     pub async fn connect(addr: SocketAddr) -> io::Result<Polled> {
-        use socket2::{Domain, Protocol, Type};
-        let sock =
-            socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_nonblocking(true)?;
+        let sock = nonblocking(addr, socket2::Type::STREAM)?;
         sock.set_tcp_nodelay(true)?;
         #[cfg(any(target_os = "linux", target_os = "epitaph"))]
         search_every_port(&sock);
@@ -85,9 +82,12 @@ impl Polled {
             Err(e) => return Err(e),
         }
         let sock = Polled::from_fd(sock.into())?;
-        // Writability (or an error/hang-up event) marks the end of the handshake. SO_ERROR says
-        // whether it failed.
-        let _ready = sock.fd.writable().await?;
+        // Writability marks the end of the handshake. One that failed closes the socket as well,
+        // and SO_ERROR says why.
+        let ready = sock.fd.writable().await?.ready();
+        if !ready.is_write_closed() {
+            return Ok(sock);
+        }
         match socket2::SockRef::from(sock.fd.get_ref()).take_error()? {
             Some(e) => Err(e),
             None => Ok(sock),
@@ -1200,6 +1200,19 @@ impl AsyncWrite for Transport {
             Transport::Plain(sock) => Poll::Ready(sock.shutdown_write()),
             Transport::Tls(tls) => tls.poll_shutdown(cx),
         }
+    }
+}
+
+/// Opens a socket to reach `addr` with, whose calls do not wait.
+pub(crate) fn nonblocking(addr: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
+    let domain = socket2::Domain::for_address(addr);
+    #[cfg(target_os = "linux")]
+    return socket2::Socket::new(domain, kind.nonblocking(), None);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sock = socket2::Socket::new(domain, kind, None)?;
+        sock.set_nonblocking(true)?;
+        Ok(sock)
     }
 }
 
