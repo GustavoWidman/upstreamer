@@ -8,6 +8,7 @@ use bytes::{Buf, BytesMut};
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::io;
+use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -236,13 +237,13 @@ pub(crate) enum End<P> {
 }
 
 impl Link {
-    pub fn new(client: Polled, origin: Polled, idle: Option<Idle>) -> Link {
+    pub fn new(client: Polled, origin: Polled, to_origin: Flow, idle: Option<Idle>) -> Link {
         let mut watch = Deadline::default();
         watch.set(idle.map(|idle| idle.left));
         Link {
             client,
             origin,
-            to_origin: Flow::default(),
+            to_origin,
             to_client: Flow::default(),
             idle: idle.map(|idle| idle.after),
             watch,
@@ -262,7 +263,7 @@ impl Link {
         &mut self,
         core: &Core,
         bytes: &Bytes,
-        pause: impl Future<Output = P>,
+        mut pause: Pin<&mut Option<impl Future<Output = P>>>,
     ) -> End<P> {
         let Link {
             client,
@@ -275,7 +276,6 @@ impl Link {
         let mut check = Deadline::default();
         check.set(Some(LASTS));
         let mut lasts = false;
-        let mut pause = std::pin::pin!(Some(pause));
         poll_fn(|cx| {
             let (sent, sent_back) = (&bytes.to_origin, &bytes.to_client);
             let up = to_origin.poll(cx, client, origin, core, sent, to_client.stage);
@@ -348,6 +348,8 @@ impl Link {
 mod tests {
     use super::*;
     use crate::runtime::testing;
+    use std::future::Pending;
+    use std::pin::pin;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -366,10 +368,11 @@ mod tests {
         let core = testing::core(&testing::generation(1, &[]));
         let (client, _client_peer) = pair().await;
         let (origin, _origin_peer) = pair().await;
-        let mut link = Link::new(client, origin, None);
+        let mut link = Link::new(client, origin, Flow::default(), None);
         for (after, watched) in [(LASTS / 2, false), (LASTS * 2, true)] {
             let bytes = Bytes::default();
-            let running = link.run(&core, &bytes, std::future::pending::<()>());
+            let never = pin!(None::<Pending<()>>);
+            let running = link.run(&core, &bytes, never);
             assert!(tokio::time::timeout(after, running).await.is_err());
             let origin = link.origin.fd();
             let keepalive = socket2::SockRef::from(&origin).keepalive().unwrap();
@@ -388,13 +391,14 @@ mod tests {
         client_peer.write_all(b"def").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let mut link = Link::new(client, origin, None);
+        let mut link = Link::new(client, origin, Flow::default(), None);
         let bytes = Bytes::default();
+        let never = pin!(None::<Pending<()>>);
         let mut got = [0; 6];
         let reading =
             tokio::time::timeout(Duration::from_secs(5), origin_peer.read_exact(&mut got));
         tokio::select! {
-            _ = link.run(&core, &bytes, std::future::pending::<()>()) => panic!("nobody has closed"),
+            _ = link.run(&core, &bytes, never) => panic!("nobody has closed"),
             read = reading => read.expect("all of it arrives").unwrap(),
         };
         assert_eq!(&got, b"abcdef");
@@ -405,11 +409,12 @@ mod tests {
         let core = testing::core(&testing::generation(1, &[]));
         let (client, mut client_peer) = pair().await;
         let (origin, origin_peer) = pair().await;
-        let mut link = Link::new(client, origin, None);
+        let mut link = Link::new(client, origin, Flow::default(), None);
         let bytes = Bytes::default();
         let queue = Arc::new(Mutex::new(()));
         let ahead = queue.clone().lock_owned().await;
-        let running = link.run(&core, &bytes, queue.clone().lock_owned());
+        let turn = pin!(Some(queue.clone().lock_owned()));
+        let running = link.run(&core, &bytes, turn);
         let script = async {
             let full = Duration::from_millis(200);
             while tokio::time::timeout(full, origin_peer.writable())

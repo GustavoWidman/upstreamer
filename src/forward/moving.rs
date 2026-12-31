@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// Offers a connection to the successor. When it is not taken, `link` can go on.
 pub(crate) async fn give(
     core: &Core,
-    turn: &mut Turn,
+    mut turn: Turn,
     listener: SocketAddr,
     origin: &str,
     link: &mut Link,
@@ -43,7 +43,15 @@ pub(crate) async fn give(
     }
     .encode();
     match message {
-        Ok(message) => offer(core, turn, &message, [link.client.fd(), link.origin.fd()]).await,
+        Ok(message) => {
+            offer(
+                core,
+                &mut turn,
+                &message,
+                [link.client.fd(), link.origin.fd()],
+            )
+            .await
+        }
         Err(_) => false,
     }
 }
@@ -71,9 +79,8 @@ impl Adopted {
             Polled::from_fd(fd).map_err(|e| format!("the {side}'s socket: {e}"))
         };
         let (client, origin) = (socket(client, "client")?, socket(origin, "origin")?);
-        let mut link = Link::new(client, origin, stream.idle);
         let flow = |Half { held, stage }| Flow::holding(BytesMut::from(held), stage);
-        link.to_origin = flow(stream.to_origin);
+        let mut link = Link::new(client, origin, flow(stream.to_origin), stream.idle);
         link.to_client = flow(stream.to_client);
         Ok(Adopted {
             link,
@@ -87,9 +94,9 @@ impl Adopted {
     }
 
     pub async fn run(self, core: Rc<Core>) {
-        let _tracked = core.track(self.listener);
+        let conn = core.track(self.listener);
         let counters = core.forwards.of(&self.forward);
         let _open = counters.opened();
-        tcp::carry(&core, self.listener.addr, self.link, &counters, self.held).await;
+        tcp::carry(&conn, self.link, &counters, self.held).await;
     }
 }

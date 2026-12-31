@@ -52,7 +52,7 @@ impl Outbound {
             Poll::Pending
         })
         .await;
-        channel.lock_owned().await
+        Box::pin(channel.lock_owned()).await
     }
 }
 
