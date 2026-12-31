@@ -1,6 +1,6 @@
 [package]
 name = "bench-origin"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,7 +12,7 @@ httparse = "1"
 httpdate = "1"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", features = ["rt", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
 
 [profile.release]
 codegen-units = 1

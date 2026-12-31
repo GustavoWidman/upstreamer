@@ -1,4 +1,4 @@
-//! HTTP/1.1 origin for the proxy benchmarks.
+//! HTTP/1.1 and HTTP/2 origin for the proxy benchmarks.
 //!
 //! `GET /bytes/<n>` answers with an n-byte body, any other path with a 2-byte
 //! body. `GET /cache/<id>/<n>` answers with an n-byte body that a shared cache may
@@ -6,7 +6,7 @@
 //! made of the id and the size, so each id is an object of its own, and the `Date`
 //! caches compute its age from. `GET /page/<id>/<n>` is the same with n bytes of HTML that
 //! compress like a web page. Request bodies (Content-Length or chunked) are read and discarded.
-//! `GET /__stats` reports counters as JSON and is not counted itself.
+//! `GET /__stats` over HTTP/1.1 reports counters as JSON and is not counted itself.
 //!
 //! One thread per core, each with its own SO_REUSEPORT listener per address and
 //! a single-threaded runtime, so no lock or cross-thread wakeup sits on the
@@ -14,30 +14,42 @@
 //! and `/__stats` counts the requests each address after the first took, so a
 //! balancing proxy's split is visible.
 //!
+//! A connection that opens with HTTP/2's preface is served over HTTP/2 without TLS (`h2.rs`).
+//! Such connections are few and carry many requests each, so the kernel's spread over the
+//! listeners would leave some threads with two and others with none: each goes to the thread
+//! that has the fewest.
+//!
 //! `--log-targets <file>` appends the request target of every counted request to the file, one
 //! per line, so a test can check that the URLs a load generator sent reached the origin intact.
 //! It writes once per request and is meant for checks, not measured runs.
 
+mod h2;
+mod hpack;
+
 use std::net::SocketAddr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 const MAX_BODY: usize = 64 << 20;
 const READ_CHUNK: usize = 64 << 10;
 const MAX_HEAD: usize = 64 << 10;
 
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static HTTP2_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static OPEN: AtomicU64 = AtomicU64::new(0);
+static OPEN_PEAK: AtomicU64 = AtomicU64::new(0);
 static BODY_BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BODY_BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static NON_GET_REQUESTS: AtomicU64 = AtomicU64::new(0);
 const MAX_LISTEN: usize = 4;
 static LISTENER_REQUESTS: [AtomicU64; MAX_LISTEN] = [const { AtomicU64::new(0) }; MAX_LISTEN];
 static LISTENERS: OnceLock<usize> = OnceLock::new();
-static TARGETS: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
+static TARGETS: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
 fn payload() -> &'static [u8] {
     static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
@@ -109,7 +121,7 @@ fn parse_args() -> Args {
             "--threads" => threads = value.parse().expect("--threads <n>"),
             "--log-targets" => {
                 let file = std::fs::OpenOptions::new().create(true).append(true).open(&value).expect("--log-targets <file>");
-                TARGETS.set(std::sync::Mutex::new(file)).expect("one --log-targets");
+                TARGETS.set(Mutex::new(file)).expect("one --log-targets");
             }
             _ => panic!("unknown flag {flag}"),
         }
@@ -157,8 +169,16 @@ fn main() {
     LISTENERS.set(args.listen.len()).unwrap();
     payload();
     page();
-    let workers: Vec<_> = (0..args.threads)
+    let (threads, handed): (Vec<_>, Vec<_>) = (0..args.threads)
         .map(|_| {
+            let (inbox, handed) = unbounded_channel();
+            (Thread { inbox, http2_connections: 0 }, handed)
+        })
+        .unzip();
+    assert!(THREADS.set(threads.into()).is_ok());
+    let workers: Vec<_> = handed
+        .into_iter()
+        .map(|mut handed| {
             let std_listeners: Vec<_> = args.listen.iter().map(|&addr| listener(addr)).collect();
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -183,6 +203,16 @@ fn main() {
                             })
                         })
                         .collect();
+                    while let Some(Handed { stream, early, listener, _seat }) = handed.recv().await {
+                        let stream = TcpStream::from_std(stream).unwrap();
+                        tokio::task::spawn_local(async move {
+                            let _open = Open::new();
+                            if let Err(e) = h2::serve(stream, &early, listener).await {
+                                eprintln!("an HTTP/2 connection ended: {e}");
+                            }
+                            drop(_seat);
+                        });
+                    }
                     for accept in accepts {
                         let _ = accept.await;
                     }
@@ -190,10 +220,153 @@ fn main() {
             })
         })
         .collect();
+    #[cfg(target_os = "linux")]
+    THREAD_CLOCKS.set(workers.iter().map(clock_of).collect()).unwrap();
     eprintln!("bench-origin listening on {:?} with {} threads", args.listen, args.threads);
     for worker in workers {
         worker.join().unwrap();
     }
+}
+
+/// An HTTP/2 connection on its way to the thread that serves it, with what was read of it.
+struct Handed {
+    stream: std::net::TcpStream,
+    early: Vec<u8>,
+    listener: usize,
+    _seat: Seat,
+}
+
+struct Thread {
+    inbox: UnboundedSender<Handed>,
+    http2_connections: usize,
+}
+
+static THREADS: OnceLock<Mutex<Vec<Thread>>> = OnceLock::new();
+
+/// A place among the HTTP/2 connections of a thread.
+struct Seat(usize);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        THREADS.get().unwrap().lock().unwrap()[self.0].http2_connections -= 1;
+    }
+}
+
+/// Gives a connection to the thread that serves the fewest over HTTP/2.
+fn hand_over(stream: TcpStream, early: Vec<u8>, listener: usize) -> std::io::Result<()> {
+    let stream = stream.into_std()?;
+    let mut threads = THREADS.get().unwrap().lock().unwrap();
+    let least = (0..threads.len()).min_by_key(|&i| threads[i].http2_connections).unwrap();
+    threads[least].http2_connections += 1;
+    let refused = threads[least].inbox.send(Handed { stream, early, listener, _seat: Seat(least) });
+    // A refused connection gives its seat back, which takes the lock.
+    drop(threads);
+    drop(refused);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+static THREAD_CLOCKS: OnceLock<Vec<libc::clockid_t>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn clock_of(worker: &std::thread::JoinHandle<()>) -> libc::clockid_t {
+    use std::os::unix::thread::JoinHandleExt;
+    let mut clock = 0;
+    let failed = unsafe { libc::pthread_getcpuclockid(worker.as_pthread_t(), &mut clock) };
+    assert_eq!(failed, 0, "pthread_getcpuclockid");
+    clock
+}
+
+/// The CPU time each thread has used, in microseconds: nothing where threads have no clock.
+fn thread_cpu_us() -> Vec<i64> {
+    #[cfg(target_os = "linux")]
+    return THREAD_CLOCKS.get().map_or(Vec::new(), |clocks| {
+        let read = |&clock: &libc::clockid_t| unsafe {
+            let mut time: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(clock, &mut time);
+            time.tv_sec * 1_000_000 + time.tv_nsec / 1000
+        };
+        clocks.iter().map(read).collect()
+    });
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+/// A connection that asked for something other than the counters, while it is open.
+struct Open;
+
+impl Open {
+    fn new() -> Open {
+        let open = OPEN.fetch_add(1, Ordering::Relaxed) + 1;
+        OPEN_PEAK.fetch_max(open, Ordering::Relaxed);
+        Open
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What a request asks for: a number of bytes, of a cacheable object if it names one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Answer {
+    bytes: usize,
+    object: Option<u64>,
+    html: bool,
+}
+
+impl Answer {
+    /// The answer to a request that counts, whose target joins the log if there is one.
+    fn to(target: &str, get: bool) -> Answer {
+        if let Some(log) = TARGETS.get() {
+            use std::io::Write;
+            let _ = log.lock().unwrap().write_all(format!("{target}\n").as_bytes());
+        }
+        if !get {
+            NON_GET_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
+        let path = path_of(target);
+        if let Some(n) = path.strip_prefix("/bytes/").and_then(|n| n.parse::<usize>().ok()) {
+            Answer { bytes: n.min(MAX_BODY), object: None, html: false }
+        } else if let Some((id, bytes, html)) = cacheable(path) {
+            Answer { bytes, object: Some(id), html }
+        } else {
+            Answer { bytes: 2, object: None, html: false }
+        }
+    }
+
+    fn body(&self) -> &'static [u8] {
+        let whole = if self.html { page() } else { payload() };
+        &whole[..self.bytes]
+    }
+
+    fn fields(&self, mut field: impl FnMut(&str, &str)) {
+        field("content-type", if self.html { "text/html" } else { "application/octet-stream" });
+        field("content-length", &self.bytes.to_string());
+        if let Some(id) = self.object {
+            field("cache-control", "public, max-age=3600");
+            field("date", &httpdate::fmt_http_date(std::time::SystemTime::now()));
+            field("etag", &format!("\"{id}-{}\"", self.bytes));
+        }
+    }
+}
+
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or(target)
+}
+
+fn count(listener: usize, body_in: usize, body_out: usize, http2: bool) {
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
+    if http2 {
+        HTTP2_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    }
+    if listener > 0 {
+        LISTENER_REQUESTS[listener].fetch_add(1, Ordering::Relaxed);
+    }
+    BODY_BYTES_IN.fetch_add(body_in as u64, Ordering::Relaxed);
+    BODY_BYTES_OUT.fetch_add(body_out as u64, Ordering::Relaxed);
 }
 
 enum Framing {
@@ -207,10 +380,8 @@ struct Head {
     framing: Framing,
     close: bool,
     expect_continue: bool,
-    response_bytes: Option<usize>,
-    object: Option<u64>,
-    html: bool,
-    counted: bool,
+    /// None for the counters.
+    answer: Option<Answer>,
 }
 
 fn cacheable(path: &str) -> Option<(u64, usize, bool)> {
@@ -256,29 +427,8 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
         }
     }
     let target = req.path.unwrap_or("/");
-    let path = target.split('?').next().unwrap_or(target);
-    let counted = path != "/__stats";
-    if counted && let Some(log) = TARGETS.get() {
-        use std::io::Write;
-        let _ = log.lock().unwrap().write_all(format!("{target}\n").as_bytes());
-    }
-    if counted && req.method != Some("GET") {
-        NON_GET_REQUESTS.fetch_add(1, Ordering::Relaxed);
-    }
-    let mut object = None;
-    let mut html = false;
-    let response_bytes = if !counted {
-        None
-    } else if let Some(n) = path.strip_prefix("/bytes/").and_then(|n| n.parse::<usize>().ok()) {
-        Some(n.min(MAX_BODY))
-    } else if let Some((id, n, page)) = cacheable(path) {
-        object = Some(id);
-        html = page;
-        Some(n)
-    } else {
-        Some(2)
-    };
-    Ok(Some(Head { len, framing, close, expect_continue, response_bytes, object, html, counted }))
+    let answer = (path_of(target) != "/__stats").then(|| Answer::to(target, req.method == Some("GET")));
+    Ok(Some(Head { len, framing, close, expect_continue, answer }))
 }
 
 struct Conn {
@@ -359,11 +509,17 @@ fn stats_json() -> String {
     let others: Vec<u64> = LISTENER_REQUESTS[1..*LISTENERS.get().unwrap()].iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let mut by_listener = vec![requests.saturating_sub(others.iter().sum())];
     by_listener.extend(others);
+    // The most at once since the counters were last read.
+    let peak = OPEN_PEAK.swap(OPEN.load(Ordering::Relaxed), Ordering::Relaxed);
     format!(
-        "{{\"requests\":{},\"requests_by_listener\":{:?},\"connections\":{},\"body_bytes_in\":{},\"body_bytes_out\":{},\"non_get_requests\":{}}}",
+        "{{\"requests\":{},\"http2_requests\":{},\"requests_by_listener\":{:?},\"connections\":{},\"connections_peak\":{},\
+         \"thread_cpu_us\":{:?},\"body_bytes_in\":{},\"body_bytes_out\":{},\"non_get_requests\":{}}}",
         requests,
+        HTTP2_REQUESTS.load(Ordering::Relaxed),
         by_listener,
         CONNECTIONS.load(Ordering::Relaxed),
+        peak,
+        thread_cpu_us(),
         BODY_BYTES_IN.load(Ordering::Relaxed),
         BODY_BYTES_OUT.load(Ordering::Relaxed),
         NON_GET_REQUESTS.load(Ordering::Relaxed),
@@ -374,6 +530,7 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let mut conn = Conn { stream, buf: Vec::with_capacity(2 * READ_CHUNK), start: 0 };
     let mut out = Vec::with_capacity(READ_CHUNK);
+    let mut open = None;
     loop {
         let head = loop {
             match parse_head(conn.pending()) {
@@ -381,6 +538,16 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
                 Ok(None) if conn.pending().len() < MAX_HEAD => {
                     if !conn.fill().await? {
                         return Ok(());
+                    }
+                }
+                Err(()) if open.is_none() && opens_http2(conn.pending()) => {
+                    while conn.pending().len() < h2::PREFACE.len() {
+                        if !conn.fill().await? {
+                            return Ok(());
+                        }
+                    }
+                    if conn.pending().starts_with(h2::PREFACE) {
+                        return hand_over(conn.stream, conn.buf.split_off(conn.start), listener);
                     }
                 }
                 _ => {
@@ -404,37 +571,28 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
             Framing::Chunked => conn.skip_chunked().await?,
         };
 
-        let stats;
-        let (status_line, body): (&str, &[u8]) = match head.response_bytes {
-            Some(n) if head.html => ("HTTP/1.1 200 OK", &page()[..n]),
-            Some(n) => ("HTTP/1.1 200 OK", &payload()[..n]),
-            None => {
-                stats = stats_json();
-                ("HTTP/1.1 200 OK", stats.as_bytes())
+        out.clear();
+        out.extend_from_slice(b"HTTP/1.1 200 OK");
+        let mut field = |name: &str, value: &str| {
+            for part in ["\r\n", name, ": ", value] {
+                out.extend_from_slice(part.as_bytes());
             }
         };
-        if head.counted {
-            REQUESTS.fetch_add(1, Ordering::Relaxed);
-            if listener > 0 {
-                LISTENER_REQUESTS[listener].fetch_add(1, Ordering::Relaxed);
+        let stats;
+        let body: &[u8] = match head.answer {
+            Some(answer) => {
+                open.get_or_insert_with(Open::new);
+                answer.fields(field);
+                count(listener, body_in, answer.bytes, false);
+                answer.body()
             }
-            BODY_BYTES_IN.fetch_add(body_in as u64, Ordering::Relaxed);
-            BODY_BYTES_OUT.fetch_add(body.len() as u64, Ordering::Relaxed);
-        }
-
-        out.clear();
-        out.extend_from_slice(status_line.as_bytes());
-        let content_type = if head.html { "text/html" } else { "application/octet-stream" };
-        out.extend_from_slice(b"\r\ncontent-type: ");
-        out.extend_from_slice(content_type.as_bytes());
-        out.extend_from_slice(b"\r\ncontent-length: ");
-        out.extend_from_slice(body.len().to_string().as_bytes());
-        if let Some(id) = head.object {
-            let date = httpdate::fmt_http_date(std::time::SystemTime::now());
-            let fields =
-                format!("\r\ncache-control: public, max-age=3600\r\ndate: {date}\r\netag: \"{id}-{}\"", body.len());
-            out.extend_from_slice(fields.as_bytes());
-        }
+            None => {
+                stats = stats_json();
+                field("content-type", "application/json");
+                field("content-length", &stats.len().to_string());
+                stats.as_bytes()
+            }
+        };
         if head.close {
             out.extend_from_slice(b"\r\nconnection: close");
         }
@@ -453,12 +611,18 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
     }
 }
 
+/// Whether the bytes a connection opened with, which are no HTTP/1.1 request, can be HTTP/2's preface.
+fn opens_http2(bytes: &[u8]) -> bool {
+    let n = bytes.len().min(h2::PREFACE.len());
+    n > 0 && bytes[..n] == h2::PREFACE[..n]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn head(target: &str) -> Head {
-        parse_head(format!("GET {target} HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).unwrap().unwrap()
+    fn answer(target: &str) -> Option<Answer> {
+        parse_head(format!("GET {target} HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).unwrap().unwrap().answer
     }
 
     #[test]
@@ -477,9 +641,8 @@ mod tests {
             ("/page/7/99999999999", Some(MAX_PAGE), Some(7)),
             ("/page/65536", Some(2), None),
         ] {
-            let head = head(target);
-            assert_eq!((head.response_bytes, head.object), (bytes, object), "{target}");
-            assert_eq!(head.html, object.is_some() && target.starts_with("/page/"), "{target}");
+            let html = object.is_some() && target.starts_with("/page/");
+            assert_eq!(answer(target), bytes.map(|bytes| Answer { bytes, object, html }), "{target}");
         }
     }
 
