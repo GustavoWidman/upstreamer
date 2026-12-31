@@ -465,7 +465,9 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
         cpu, p99 = v.get("proxy_cpu_us_per_req_median"), v.get("p99_ms_median")
         rows[-1].append(f"{p99:,.2f}" if p99 is not None else "")
         if not scenario.arrivals:
+            peak = v.get("pss_peak_bytes_median")
             rows[-1].append(f"{cpu:,.1f}" if cpu and s != "direct" else "")
+            rows[-1].append(f"{peak / 2**20:,.0f} MiB" if peak and s != "direct" else "")
         if scenario.encoding:
             rows[-1].append(f"{v['body_bytes_median']:,.0f}")
         if scenario.h2_origin:
@@ -495,7 +497,7 @@ def _columns(scenario: Scenario) -> list[str]:
     unit = "req" if scenario.unit == "request" else scenario.unit
     more = (["body, bytes"] if scenario.encoding else ["origin connections"] if scenario.h2_origin
             else ["lost"] if scenario.forward is Forward.UDP else [])
-    return [f"{unit}{'' if unit == 'req' else 's'}/s", "lowest", "highest", "p99 ms", f"proxy CPU µs/{unit}", *more]
+    return [f"{unit}{'' if unit == 'req' else 's'}/s", "lowest", "highest", "p99 ms", f"proxy CPU µs/{unit}", "peak memory", *more]
 
 
 def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]:
@@ -604,8 +606,8 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
         "Each number is the median of three runs on `lan`, 10 seconds each after 3 of warm-up. The load is closed "
         "loop: each connection sends its next request as soon as the answer arrives, so requests per second is the "
         "most the server delivers at that concurrency. A run counts only if every request succeeded with the "
-        "expected size, the origin saw as many requests as were sent (from the cache: none), and nothing else used "
-        "the machine." + (" Datagrams may get lost, and their tables say how many did." if _forwarded(summary) else ""))
+        "expected size, the origin saw as many requests as were sent (from a filled cache: none), and nothing else used "
+        "the machine. Peak memory is what the server's processes held at their largest (PSS), without the kernel's." + (" Datagrams may get lost, and their tables say how many did." if _forwarded(summary) else ""))
     if loopback:
         lines += micro_section(
             loopback, "loopback", "Loopback (historical)",
