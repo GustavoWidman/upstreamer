@@ -387,17 +387,19 @@ def wait_quiet(profile: t.Profile, progress=print, max_wait_s: float = QUIET_WAI
 
 
 def wait_ports(net: Network, progress=print, max_wait_s: float = PORTS_WAIT_MAX_S) -> dict:
-    """Block until the proxy's ports are free of the connections an earlier run closed. Every
+    """Free the proxy's ports of the connections an earlier run closed, or block until they are. Every
     server reaches the origin from one address, so a server that closed many connections leaves
     the next one few ports or none, and its requests fail with EADDRNOTAVAIL."""
-    origin = (t.ORIGIN_PORT, t.ORIGIN_PORT2)
     start = time.monotonic()
-    before = held = net.ports_held("proxy", origin)
+    before = held = net.ports_held("proxy", t.ORIGIN_PORTS)
+    if held > PORTS_HELD_MAX:
+        net.end_closed("proxy", t.ORIGIN_PORTS)
+        held = net.ports_held("proxy", t.ORIGIN_PORTS)
     if held > PORTS_HELD_MAX:
         progress(f"closed connections still hold {held} ports; waiting for them")
     while held > PORTS_HELD_MAX and time.monotonic() - start < max_wait_s:
         time.sleep(1)
-        held = net.ports_held("proxy", origin)
+        held = net.ports_held("proxy", t.ORIGIN_PORTS)
     return {"ports_held_before": before, "ports_held": held, "ports_waited_s": time.monotonic() - start}
 
 
