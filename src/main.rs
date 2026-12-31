@@ -128,7 +128,7 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "forward",
-        "plain TCP connections passed on to other machines",
+        "plain TCP connections and UDP datagrams passed on to other machines",
         include_str!("../examples/forward.toml"),
     ),
     (

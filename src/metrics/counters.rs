@@ -2,7 +2,7 @@ use super::Hub;
 use crate::exchange::{AuthResult, CacheResult};
 use crate::forward::flow::Bytes;
 use crate::msg::Status;
-use crate::plan::{Action, Block, ListenerKey, OriginId, Plan, RouteSlot, TcpPlan};
+use crate::plan::{Action, Block, ListenerKey, OriginId, Plan, RouteSlot};
 use crate::upstream::Upstreams;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -560,8 +560,8 @@ pub(crate) mod forward {
     pub const OPEN: usize = 2;
     pub const TO_ORIGIN: usize = 3;
     pub const TO_CLIENT: usize = 4;
-    pub const LEN: usize = 5;
-    pub const SERIES: usize = 5;
+    pub const LOST: usize = 5;
+    pub const LEN: usize = 6;
 }
 
 #[derive(Default)]
@@ -581,9 +581,9 @@ impl Forwards {
     }
 
     /// A forward of the config is there from the start, with zeros.
-    fn copy_into(&self, plans: &[TcpPlan], out: &mut Vec<(Arc<str>, [u64; forward::LEN])>) {
-        for plan in plans {
-            self.of(&plan.name);
+    fn copy_into(&self, plan: &Plan, out: &mut Vec<(Arc<str>, [u64; forward::LEN])>) {
+        for name in plan.forwards() {
+            self.of(name);
         }
         out.clear();
         for (name, counters) in self.by_name.borrow().iter() {
@@ -599,6 +599,7 @@ pub(crate) struct ForwardCounters {
     connected: Cell<u64>,
     failed: Cell<u64>,
     open: Cell<u64>,
+    lost: Cell<u64>,
     pub bytes: Bytes,
 }
 
@@ -617,6 +618,11 @@ impl ForwardCounters {
         add(&self.failed, 1);
     }
 
+    /// Counts datagrams that were not passed on.
+    pub fn lost(&self, datagrams: u64) {
+        add(&self.lost, datagrams);
+    }
+
     fn values(&self) -> [u64; forward::LEN] {
         let mut out = [0; forward::LEN];
         out[forward::CONNECTED] = self.connected.get();
@@ -624,6 +630,7 @@ impl ForwardCounters {
         out[forward::OPEN] = self.open.get();
         out[forward::TO_ORIGIN] = self.bytes.to_origin.get();
         out[forward::TO_CLIENT] = self.bytes.to_client.get();
+        out[forward::LOST] = self.lost.get();
         out
     }
 }
@@ -657,8 +664,7 @@ pub(crate) fn publish(core: &crate::runtime::Core) {
     let mut published = slot.lock().unwrap_or_else(|e| e.into_inner());
     retired.publish(&counters.layout, core.clock.mono.get(), &mut published);
     core.connections.copy_into(&mut published.conns);
-    core.forwards
-        .copy_into(&snap.plan.tcp, &mut published.forwards);
+    core.forwards.copy_into(&snap.plan, &mut published.forwards);
     published.in_flight.clear();
     let epoch = snap.upstreams.epoch;
     for (i, origin) in snap.upstreams.origins().iter().enumerate() {

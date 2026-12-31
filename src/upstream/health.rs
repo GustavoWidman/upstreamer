@@ -266,6 +266,7 @@ async fn run_probe(core: &Core, up: &Upstreams, id: OriginId) -> bool {
             return matches!(status, Ok(Some(status)) if plan.expect.contains(status));
         }
         OriginProtocol::Tcp => return forward::tcp::probe(core, up, id, plan).await,
+        OriginProtocol::Udp => unreachable!("a UDP origin has no probe"),
     }
     let attempt = async {
         let mut conn = proxy::dial(core, up, id, plan.timeout).await.ok()?;

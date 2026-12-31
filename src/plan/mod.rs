@@ -52,6 +52,7 @@ pub(crate) struct Plan {
     pub listeners: Box<[ListenerSpec]>,
     pub sites: Box<[SitePlan]>,
     pub tcp: Box<[TcpPlan]>,
+    pub udp: Box<[UdpPlan]>,
     pub origins: Box<[OriginSpec]>,
     pub pools: Box<[PoolPlan]>,
     pub sources: Box<[SourceSpec]>,
@@ -105,6 +106,7 @@ pub(crate) enum ListenerKind {
     Https,
     Quic,
     Tcp,
+    Udp,
 }
 
 #[derive(Debug)]
@@ -490,6 +492,16 @@ pub(crate) struct TcpPlan {
     pub proxy_protocol: Option<ProxyProtocol>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UdpPlan {
+    pub name: Arc<str>,
+    pub listen: Box<[SocketAddr]>,
+    pub to: Target,
+    pub idle: Duration,
+    /// How many clients can have a session at once, over all cores.
+    pub max_sessions: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Origin(OriginId),
@@ -541,6 +553,7 @@ pub(crate) enum OriginProtocol {
     Http1,
     Http2,
     Tcp,
+    Udp,
 }
 
 impl OriginProtocol {
@@ -754,6 +767,17 @@ impl Plan {
 
     pub fn tcp_at(&self, addr: SocketAddr) -> Option<&TcpPlan> {
         self.tcp.iter().find(|plan| plan.listen.contains(&addr))
+    }
+
+    pub fn udp_at(&self, addr: SocketAddr) -> Option<(usize, &UdpPlan)> {
+        let mut plans = self.udp.iter().enumerate();
+        plans.find(|(_, plan)| plan.listen.contains(&addr))
+    }
+
+    /// The name of each forward.
+    pub fn forwards(&self) -> impl Iterator<Item = &Arc<str>> {
+        let tcp = self.tcp.iter().map(|plan| &plan.name);
+        tcp.chain(self.udp.iter().map(|plan| &plan.name))
     }
 }
 

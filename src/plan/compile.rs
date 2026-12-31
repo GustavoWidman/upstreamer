@@ -74,7 +74,7 @@ pub(crate) fn compile(
         sites.push(c.site(site, &config.listen, &format!("/sites/{i}")));
     }
     let mut derived = c.listeners(config, &mut sites);
-    let tcp = c.forwards(&config.forwards, &mut derived.listeners);
+    let forwards = c.forwards(&config.forwards, &mut derived.listeners);
     c.observe(&mut sites);
     c.limits(&config.limits);
     let identity = c.identity();
@@ -95,7 +95,8 @@ pub(crate) fn compile(
         workers: config.workers,
         listeners: derived.listeners.into(),
         sites: sites.into(),
-        tcp: tcp.into(),
+        tcp: forwards.tcp.into(),
+        udp: forwards.udp.into(),
         origins: origins.into(),
         pools: pools.into(),
         sources: sources.into(),
@@ -1411,6 +1412,7 @@ pub(crate) fn kind_name(kind: ListenerKind) -> &'static str {
         ListenerKind::Https => "https",
         ListenerKind::Quic => "quic",
         ListenerKind::Tcp => "tcp",
+        ListenerKind::Udp => "udp",
     }
 }
 

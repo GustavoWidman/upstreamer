@@ -24,6 +24,7 @@ pub(crate) struct Upstreams {
     pub epoch: Epoch,
     origins: Box<[Origin]>,
     pools: Box<[Members]>,
+    sessions: Box<[Arc<AtomicU32>]>,
 }
 
 pub(crate) struct Origin {
@@ -52,6 +53,10 @@ pub(crate) enum Select {
 }
 
 impl Upstreams {
+    /// How many sessions the UDP forward at `index` of the plan has open, over all cores.
+    pub fn sessions(&self, index: usize) -> &Arc<AtomicU32> {
+        &self.sessions[index]
+    }
     #[inline]
     pub fn origin(&self, id: OriginId) -> &Origin {
         &self.origins[id.0 as usize]
@@ -104,6 +109,8 @@ pub(crate) struct Registry {
     cores: u16,
     health: HashMap<OriginKey, Arc<Health>>,
     found: HashMap<SourceKey, Endpoints>,
+    /// By the name of the forward, so that a reload does not forget those that go on.
+    sessions: HashMap<Arc<str>, Arc<AtomicU32>>,
 }
 
 impl Registry {
@@ -113,6 +120,7 @@ impl Registry {
             cores: cores.max(1),
             health: HashMap::new(),
             found: HashMap::new(),
+            sessions: HashMap::new(),
         }
     }
 
@@ -147,6 +155,12 @@ impl Registry {
             ranges.push(start..origins.len());
         }
         self.health = health;
+        let sessions = plan.udp.iter().map(|forward| {
+            let open = self.sessions.get(&forward.name).cloned();
+            (forward.name.clone(), open.unwrap_or_default())
+        });
+        let (names, sessions): (Vec<_>, Vec<_>) = sessions.unzip();
+        self.sessions = names.into_iter().zip(sessions.iter().cloned()).collect();
         let pools = plan
             .pools
             .iter()
@@ -175,6 +189,7 @@ impl Registry {
             epoch,
             origins: origins.into(),
             pools,
+            sessions: sessions.into(),
         })
     }
 

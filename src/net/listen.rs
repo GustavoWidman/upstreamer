@@ -10,7 +10,7 @@ const FASTOPEN_QUEUE: libc::c_int = 256;
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_PROBES: u32 = 4;
-const UDP_BUFFER: usize = 4 * 1024 * 1024;
+pub(crate) const UDP_BUFFER: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,7 +23,7 @@ impl SocketKind {
     pub fn of(kind: ListenerKind) -> SocketKind {
         match kind {
             ListenerKind::Http | ListenerKind::Https | ListenerKind::Tcp => SocketKind::Tcp,
-            ListenerKind::Quic => SocketKind::Udp,
+            ListenerKind::Quic | ListenerKind::Udp => SocketKind::Udp,
         }
     }
 }

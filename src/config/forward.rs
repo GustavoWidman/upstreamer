@@ -19,6 +19,8 @@ pub(crate) struct Forward {
     #[serde(default)]
     pub proxy_protocol: Option<ProxyProtocol>,
     #[serde(default)]
+    pub max_sessions: Option<u32>,
+    #[serde(default)]
     pub timeouts: Timeouts,
 }
 
@@ -27,6 +29,7 @@ pub(crate) struct Forward {
 pub(crate) enum Protocol {
     #[default]
     Tcp,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

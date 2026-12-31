@@ -12,6 +12,7 @@ use crate::auth::logins::Remembered;
 use crate::cache::{Cache, CoreCache};
 use crate::exchange::{ConnInfo, ExchangePool, Proto, Scheme};
 use crate::files::catalog::Catalog;
+use crate::forward::udp;
 use crate::limit::Limiters;
 use crate::log::{debug, warning};
 use crate::metrics;
@@ -279,6 +280,7 @@ struct Bound {
     task: Option<JoinHandle<()>>,
     socket: OwnedFd,
     quic: Option<Endpoint>,
+    udp: Option<Rc<udp::Table>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +291,16 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
-    fn covers(self, transport: SocketKind) -> bool {
+    fn covers(self, kind: ListenerKind) -> bool {
+        match self {
+            Hold::All => true,
+            Hold::Quic => kind == ListenerKind::Quic,
+            Hold::Nothing => false,
+        }
+    }
+
+    /// Whether a socket that nothing took yet may still be wanted.
+    fn keeps(self, transport: SocketKind) -> bool {
         match self {
             Hold::All => true,
             Hold::Quic => transport == SocketKind::Udp,
@@ -340,6 +351,7 @@ pub(crate) struct Core {
     pub connections: metrics::ConnCounters,
     pub forwards: metrics::Forwards,
     pub pipes: Pipes,
+    pub datagrams: RefCell<crate::net::udp::Batch>,
     pub draining: Cell<bool>,
     drain_started: Notify,
     pub keep_alive: Cell<bool>,
@@ -376,6 +388,7 @@ impl Core {
             connections: metrics::ConnCounters::default(),
             forwards: metrics::Forwards::default(),
             pipes: Default::default(),
+            datagrams: RefCell::default(),
             draining: Cell::new(false),
             rested: Cell::new(0),
             drain_started: Notify::new(),
@@ -428,13 +441,16 @@ impl Core {
             .take()
             .into_iter()
             .partition(|b| wanted.iter().any(|l| l.key == b.key));
+        for b in kept.iter().chain(&gone) {
+            if let Some(table) = &b.udp {
+                let forward = snap.plan.udp_at(b.key.addr);
+                table.keep(forward.map(|(_, plan)| &*plan.name));
+            }
+        }
         close(gone).await;
         let mut bound = kept;
         let mut failures = Vec::new();
-        for spec in wanted
-            .iter()
-            .filter(|l| !hold.covers(SocketKind::of(l.key.kind)))
-        {
+        for spec in wanted.iter().filter(|l| !hold.covers(l.key.kind)) {
             let served = match bound.iter_mut().find(|b| b.key == spec.key) {
                 Some(b) => self.serve(b, snap),
                 None => self.listen(spec.key, snap).map(|b| bound.push(b)),
@@ -449,7 +465,7 @@ impl Core {
         *self.listeners.borrow_mut() = bound;
         self.inherited
             .borrow_mut()
-            .retain(|socket| hold.covers(socket.transport));
+            .retain(|socket| hold.keeps(socket.transport));
         failures
     }
     fn listen(self: &Rc<Self>, key: ListenerKey, snap: &CoreSnapshot) -> io::Result<Bound> {
@@ -469,7 +485,19 @@ impl Core {
                 task: Some(self.accept_on(Listener::new(key, fd)?)),
                 socket,
                 quic: None,
+                udp: None,
             }),
+            ListenerKind::Udp => {
+                let table = Rc::new(udp::Table::new(fd)?);
+                let task = tokio::task::spawn_local(table.clone().receive(self.clone(), key));
+                Ok(Bound {
+                    key,
+                    task: Some(task),
+                    socket,
+                    quic: None,
+                    udp: Some(table),
+                })
+            }
             ListenerKind::Quic => {
                 let config = snap
                     .quic
@@ -484,25 +512,29 @@ impl Core {
                     task: Some(task),
                     socket,
                     quic: Some(endpoint),
+                    udp: None,
                 })
             }
         }
     }
     fn serve(self: &Rc<Self>, bound: &mut Bound, snap: &CoreSnapshot) -> io::Result<()> {
-        match &bound.quic {
-            Some(endpoint) => {
-                if let Some(config) = &snap.quic {
-                    let config = quic_config(config.clone(), &snap.plan.server)?;
-                    endpoint.set_server_config(Some(config));
-                }
+        if let Some(endpoint) = &bound.quic {
+            if let Some(config) = &snap.quic {
+                let config = quic_config(config.clone(), &snap.plan.server)?;
+                endpoint.set_server_config(Some(config));
             }
-            None if bound.task.is_none() => {
-                let socket = listen::tuned(bound.socket.try_clone()?, bound.key.kind)?;
-                let listener = Listener::new(bound.key, socket)?;
-                bound.task = Some(self.accept_on(listener));
-            }
-            None => {}
+            return Ok(());
         }
+        if bound.task.is_some() {
+            return Ok(());
+        }
+        bound.task = Some(match &bound.udp {
+            Some(table) => tokio::task::spawn_local(table.clone().receive(self.clone(), bound.key)),
+            None => {
+                let socket = listen::tuned(bound.socket.try_clone()?, bound.key.kind)?;
+                self.accept_on(Listener::new(bound.key, socket)?)
+            }
+        });
         Ok(())
     }
     fn accept_on(self: &Rc<Self>, listener: Listener) -> JoinHandle<()> {
@@ -632,6 +664,9 @@ impl Core {
         }
         let listeners = self.listeners.take();
         let endpoints: Vec<Endpoint> = listeners.iter().filter_map(|b| b.quic.clone()).collect();
+        for table in listeners.iter().filter_map(|b| b.udp.as_ref()) {
+            table.leave();
+        }
         close(listeners).await;
         let deadline = tokio::time::Instant::from_std(drain.deadline);
         let idle_close = tokio::time::Instant::from_std(drain.idle_close);
