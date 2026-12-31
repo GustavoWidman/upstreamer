@@ -3,6 +3,7 @@ pub(crate) mod listen;
 #[cfg(target_os = "epitaph")]
 pub(crate) mod queue;
 pub(crate) mod quic;
+pub(crate) mod splice;
 
 use crate::proxy::timer::Deadline;
 use crate::tls::record::{self, MAX_PLAINTEXT, MAX_RECORD, Opened, Session, record_len};
@@ -206,6 +207,60 @@ impl Polled {
     }
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.get_ref().as_fd()
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        socket2::SockRef::from(self.fd.get_ref())
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+    /// Ready once there is something to read, the end of the stream included.
+    pub fn poll_received(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.fd.poll_read_ready(cx).map_ok(drop)
+    }
+    pub fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut BytesMut) -> Poll<io::Result<usize>> {
+        let mut spare = ReadBuf::uninit(buf.spare_capacity_mut());
+        ready!(self.poll_read_buf(cx, &mut spare))?;
+        let n = spare.filled().len();
+        // SAFETY: the kernel initialised `n` bytes of the spare capacity.
+        unsafe { buf.set_len(buf.len() + n) };
+        Poll::Ready(Ok(n))
+    }
+    pub fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_writev(cx, &[IoSlice::new(buf)])
+    }
+    /// Tells the peer that nothing more is sent. It fails only once the connection is gone, which
+    /// reading finds out too.
+    pub fn finish(&self) {
+        let _ = socket2::SockRef::from(self.fd.get_ref()).shutdown(std::net::Shutdown::Write);
+    }
+    /// Whether the connection has failed, or ended both ways.
+    pub fn is_gone(&self) -> bool {
+        socket2::SockRef::from(self.fd.get_ref())
+            .peer_addr()
+            .is_err()
+    }
+    /// Waits until the peer has received what was sent to it. It gives up on a connection that is
+    /// gone, and on a peer that has taken nothing for 10 seconds.
+    pub async fn delivered(&self) {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        const LONGEST: Duration = Duration::from_millis(100);
+        let mut left = unsent(self.fd()).unwrap_or(0);
+        let (mut wait, mut stalled) = (Duration::from_millis(1), Duration::ZERO);
+        while left > 0 && stalled < PATIENCE && !self.is_gone() {
+            tokio::time::sleep(wait).await;
+            stalled += wait;
+            wait = LONGEST.min(wait * 2);
+            let now = unsent(self.fd()).unwrap_or(0);
+            if now < left {
+                stalled = Duration::ZERO;
+            }
+            left = now;
+        }
+    }
+    /// Closes the connection with a reset, which loses what the peer has not received yet.
+    pub fn reset(self) {
+        let _ = socket2::SockRef::from(self.fd.get_ref()).set_linger(Some(Duration::ZERO));
     }
     fn poll_read_buf(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
