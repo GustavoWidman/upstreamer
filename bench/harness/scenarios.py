@@ -84,6 +84,9 @@ SMALL = 1024
 MEDIUM = 64 << 10
 LARGE = 1 << 20
 STATIC_FILE = "small.html"
+LARGE_FILE = "large.html"
+# upstreamer's level, which it has no setting for. The servers that have one get the same.
+GZIP_LEVEL = 5
 IDLE = 10_000
 
 
@@ -253,6 +256,16 @@ SCENARIOS = {
             SMALL,
             connections=32,
             streams=8,
+        ),
+        Scenario(
+            "static-large",
+            1,
+            "1 MiB static file over TLS 1.3 + HTTP/1.1, keep-alive",
+            Endpoint.STATIC,
+            Protocol.H1,
+            f"/{LARGE_FILE}",
+            LARGE,
+            connections=32,
         ),
         Scenario(
             "large-response",
