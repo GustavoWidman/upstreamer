@@ -665,14 +665,14 @@ the `fleet` profile with every server, before calibration:
 | netcheck | 3 | 0.10 h | 0.10 h |
 | calibration | 27 | 2.00 h | 4.81 h |
 | mix ladders | 261 | 17.56 h | 39.49 h |
-| micro-scenarios, closed loop | 762 | 4.45 h | 4.45 h |
-| cache scenarios, closed loop | 243 | 2.09 h | 2.09 h |
+| micro-scenarios, closed loop | 813 | 4.74 h | 4.74 h |
+| cache scenarios, closed loop | 276 | 2.38 h | 2.38 h |
 | idle scenarios | 72 | 0.80 h | 0.80 h |
-| re-queued runs (up to 10%) | | 2.70 h | 5.17 h |
-| **total** | 1368 | **29.70 h** | **56.92 h** |
+| re-queued runs (up to 10%) | | 2.76 h | 5.23 h |
+| **total** | 1452 | **30.34 h** | **57.56 h** |
 
 With `--paths lan,inet`, the paths of the benchmarks page, `desktop-nixos` needs
-no calibration and the total is 18.77 h, or 28.37 h at worst.
+no calibration and the total is 19.41 h, or 29.01 h at worst.
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs,
 each with half of the path's longest drain ([Runs](#runs)). The worst case runs
