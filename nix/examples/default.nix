@@ -72,7 +72,7 @@ let
       };
       tcp = sorted c.networking.firewall.allowedTCPPorts;
       udp = sorted c.networking.firewall.allowedUDPPorts;
-      expectTcp = expectTcpOf c;
+      expectTcp = expectOf "tcp" c;
       logs =
         let
           rotate = c.services.logrotate.settings.upstreamer or null;
@@ -92,13 +92,13 @@ let
         };
     };
 
-  expectTcpOf =
-    c:
+  expectOf =
+    transport: c:
     let
-      line = lib.findFirst (l: lib.hasInfix "--expect-tcp" l) "" (
+      line = lib.findFirst (l: lib.hasInfix "--expect-${transport}" l) "" (
         lib.splitString "\n" c.services.upstreamer.configFile.buildCommand
       );
-      ports = lib.head (builtins.match ".*--expect-tcp \"([0-9,]*)\".*" line);
+      ports = lib.head (builtins.match ".*--expect-${transport} \"([0-9,]*)\".*" line);
     in
     sorted (map lib.toInt (lib.filter (p: p != "") (lib.splitString "," ports)));
 
@@ -415,7 +415,7 @@ let
       };
       ports = c: {
         tcp = sorted c.networking.firewall.allowedTCPPorts;
-        expectTcp = expectTcpOf c;
+        expectTcp = expectOf "tcp" c;
       };
     in
     {
@@ -509,13 +509,37 @@ let
                   to = "10.0.0.7:22";
                   openFirewall = true;
                 };
+                wireguard = {
+                  protocol = "udp";
+                  listen = [ "0.0.0.0:51820" ];
+                  to = "10.0.0.8:51820";
+                  openFirewall = true;
+                };
+                dns = {
+                  protocol = "udp";
+                  listen = [ "0.0.0.0:53" ];
+                  to = "10.0.0.9:53";
+                };
               };
             };
           }
         ];
-        get = c: { inherit (settings c) forwards; } // ports c;
+        get =
+          c:
+          {
+            inherit (settings c) forwards;
+            udp = sorted c.networking.firewall.allowedUDPPorts;
+            expectUdp = expectOf "udp" c;
+          }
+          // ports c;
         want = {
           forwards = [
+            {
+              name = "dns";
+              protocol = "udp";
+              listen = [ "0.0.0.0:53" ];
+              to = "10.0.0.9:53";
+            }
             {
               name = "postgres";
               listen = [
@@ -536,8 +560,19 @@ let
               listen = [ "0.0.0.0:2222" ];
               to = "10.0.0.7:22";
             }
+            {
+              name = "wireguard";
+              protocol = "udp";
+              listen = [ "0.0.0.0:51820" ];
+              to = "10.0.0.8:51820";
+            }
           ];
           tcp = [ 2222 ];
+          udp = [ 51820 ];
+          expectUdp = [
+            53
+            51820
+          ];
           expectTcp = [
             80
             2222

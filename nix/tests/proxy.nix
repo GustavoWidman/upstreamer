@@ -30,6 +30,18 @@ in
           to = "127.0.0.1:8000";
           openFirewall = true;
         };
+        forwards.datagrams = {
+          protocol = "udp";
+          listen = [ "0.0.0.0:7000" ];
+          to = "127.0.0.1:8000";
+          openFirewall = true;
+        };
+        forwards.narrow = {
+          protocol = "udp";
+          listen = [ "0.0.0.0:7001" ];
+          to = "10.9.1.2:8000";
+          openFirewall = true;
+        };
       };
       services.prometheus = {
         enable = true;
@@ -155,6 +167,27 @@ in
         )
         server.wait_until_succeeds(pipes, timeout=20)
         client.wait_until_succeeds(f"test $(stat -c %s /tmp/zeros) = {size}", timeout=60)
+
+    with subtest("a forward passes datagrams on, and those that go in fragments too"):
+        client.succeed("python3 ${./datagrams.py} server 7000")
+
+    with subtest("datagrams reach an origin behind a link that takes only smaller ones"):
+        server.succeed(
+            "ip netns add router && ip netns add far",
+            "ip link add near type veth peer name eth0 netns router",
+            "ip -n router link add eth1 mtu 1400 type veth peer name eth0 mtu 1400 netns far",
+            "ip addr add 10.9.0.1/24 dev near && ip link set near up",
+            "ip -n router addr add 10.9.0.2/24 dev eth0 && ip -n router link set eth0 up",
+            "ip -n router addr add 10.9.1.1/24 dev eth1 && ip -n router link set eth1 up",
+            "ip -n far addr add 10.9.1.2/24 dev eth0 && ip -n far link set eth0 up",
+            "ip netns exec router sysctl -w net.ipv4.ip_forward=1",
+            "ip route add 10.9.1.0/24 via 10.9.0.2",
+            "ip -n far route add default via 10.9.1.1",
+            "systemd-run --unit=far-backend -p NetworkNamespacePath=/run/netns/far"
+            " ${lib.getExe python} ${./backend.py} 10.9.1.2 8000",
+        )
+        server.wait_until_succeeds("ip netns exec far ss -Hlun 'sport = :8000' | grep 8000")
+        client.succeed("python3 ${./datagrams.py} server 7001")
 
     with subtest("more requests at once than local ports to the backend are all answered"):
         ports = server.succeed("sysctl -n net.ipv4.ip_local_port_range").strip()

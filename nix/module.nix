@@ -559,7 +559,7 @@
       checkedConfig = pkgs.runCommand "upstreamer-config.json" { nativeBuildInputs = [ cfg.package ]; } ''
         upstreamer check --config ${configJSON} \
           --expect-tcp "${lib.concatMapStringsSep "," toString usedPorts}" \
-          --expect-udp "${lib.concatMapStringsSep "," toString udpPorts}"
+          --expect-udp "${lib.concatMapStringsSep "," toString (unique (http3Ports ++ forwardPorts forwardsBy.right))}"
         cp ${configJSON} "$out"
       '';
 
@@ -585,11 +585,13 @@
       );
       portsOf = addrs: unique (map (a: lib.toInt (lib.last (lib.splitString ":" a))) addrs);
       metricsPorts = portsOf (optionals cfg.metrics.enable cfg.metrics.listen);
+      isUdp = f: (f.protocol or "tcp") == "udp";
+      forwardsBy = lib.partition isUdp (attrValues cfg.forwards);
       forwardPorts = forwards: portsOf (concatMap (f: f.listen) forwards);
-      usedPorts = unique (hostPorts ++ metricsPorts ++ forwardPorts (attrValues cfg.forwards));
+      openPorts = forwards: forwardPorts (filter (f: f.openFirewall) forwards);
+      usedPorts = unique (hostPorts ++ metricsPorts ++ forwardPorts forwardsBy.wrong);
       firewallPorts = unique (hostPorts ++ optionals cfg.metrics.openFirewall metricsPorts);
-      openForwards = forwardPorts (filter (f: f.openFirewall) (attrValues cfg.forwards));
-      udpPorts = unique (concatMap (v: optionals (v.tls.enable && v.http3) (ports v)) vhosts);
+      http3Ports = unique (concatMap (v: optionals (v.tls.enable && v.http3) (ports v)) vhosts);
 
       seconds =
         d:
@@ -863,12 +865,18 @@
               ];
               openFirewall = true;
             };
+            wireguard = {
+              protocol = "udp";
+              listen = [ "0.0.0.0:51820" ];
+              to = "10.0.0.8:51820";
+              openFirewall = true;
+            };
           };
           description = ''
-            Plain TCP connections to pass on, by the name of the forward. `to` is an origin
-            (`"10.0.0.5:5432"`) or a list of them. The other keys are `balance`, `health`,
-            `proxyProtocol` and `timeouts`, as `docs/config.md` in the upstreamer repository
-            describes them.
+            Plain TCP connections, or datagrams with `protocol = "udp"`, to pass on, by the name
+            of the forward. `to` is an origin (`"10.0.0.5:5432"`) or a list of them. The other
+            keys are `balance`, `health`, `proxyProtocol`, `maxSessions` and `timeouts`, as
+            `docs/config.md` in the upstreamer repository describes them.
           '';
         };
 
@@ -1092,8 +1100,8 @@
         );
 
         networking.firewall = {
-          allowedTCPPorts = optionals cfg.openFirewall firewallPorts ++ openForwards;
-          allowedUDPPorts = optionals cfg.openFirewall udpPorts;
+          allowedTCPPorts = optionals cfg.openFirewall firewallPorts ++ openPorts forwardsBy.wrong;
+          allowedUDPPorts = optionals cfg.openFirewall http3Ports ++ openPorts forwardsBy.right;
         };
       };
     };
