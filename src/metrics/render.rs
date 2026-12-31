@@ -289,7 +289,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_forward_connections_open",
         Kind::Gauge,
-        "Connections a forward carries now.",
+        "Connections a forward carries now, or sessions of a UDP forward.",
         |s, name, out| {
             for (forward, cells) in &s.forwards {
                 labelled(out, name, "forward", forward, cells[forward::OPEN]);
@@ -299,7 +299,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_forward_connections_total",
         Kind::Counter,
-        "Connections to a forward, by whether an origin was reached.",
+        "Connections or sessions of a forward, by whether an origin was reached.",
         |s, name, out| {
             for (forward, cells) in &s.forwards {
                 let labels = labels("forward", forward);
@@ -332,6 +332,16 @@ pub(super) const SERIES: &[Family] = &[
                 ] {
                     sample(out, name, "", &labels, Some(("to", to)), cells[cell]);
                 }
+            }
+        },
+    ),
+    family(
+        "upstreamer_forward_lost_datagrams_total",
+        Kind::Counter,
+        "Datagrams a UDP forward could not pass on.",
+        |s, name, out| {
+            for (forward, cells) in &s.forwards {
+                labelled(out, name, "forward", forward, cells[forward::LOST]);
             }
         },
     ),
@@ -638,6 +648,7 @@ fn listener_sample(
     let transport = match listener.kind {
         ListenerKind::Http | ListenerKind::Https | ListenerKind::Tcp => "tcp",
         ListenerKind::Quic => "quic",
+        ListenerKind::Udp => "udp",
     };
     let _ = write!(out, "{{listener=\"{}/{transport}\"", listener.addr);
     if let Some(result) = result {

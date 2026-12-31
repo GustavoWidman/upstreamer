@@ -2171,6 +2171,75 @@ fn a_connection_stays_in_the_old_process_when_the_new_one_has_no_forward_for_it(
     stays_until_the_deadline(proxy, Side::Plain(near));
 }
 
+#[test]
+fn no_datagram_is_lost_to_an_upgrade_and_late_answers_arrive() {
+    let udp = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        socket
+    };
+    let (origin, slow) = (udp(), udp());
+    let (program, at, slow_at) = (Program::install(), reserve_udp(), reserve_udp());
+    let forward = |name: &str, at: &Reserved, origin: &std::net::UdpSocket| {
+        let to = origin.local_addr().unwrap();
+        json!({ "name": name, "protocol": "udp", "listen": [at.addr], "to": to })
+    };
+    let mut proxy = Proxy::start_program(
+        &program.path,
+        support::site(json!([{ "respond": { "body": "local" } }])),
+        json!({
+            "timeouts": { "shutdown": "60s" },
+            "forwards": [forward("echo", &at, &origin), forward("slow", &slow_at, &slow)],
+        }),
+    );
+    std::thread::spawn(move || {
+        let mut buf = [0; 8];
+        while let Ok((n, peer)) = origin.recv_from(&mut buf) {
+            let _ = origin.send_to(&buf[..n], peer);
+        }
+    });
+
+    let patient = udp();
+    patient.connect(slow_at.addr).unwrap();
+    patient.send(b"question").unwrap();
+    let (_, session) = slow.recv_from(&mut [0; 8]).unwrap();
+
+    let (upgraded, busy) = (std::sync::atomic::AtomicBool::new(false), udp());
+    busy.connect(at.addr).unwrap();
+    let successor = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut answer = [0; 8];
+            for i in 0u64.. {
+                if upgraded.load(Ordering::SeqCst) {
+                    break;
+                }
+                busy.send(&i.to_be_bytes()).unwrap();
+                busy.recv(&mut answer).expect("each question is answered");
+                assert_eq!(answer, i.to_be_bytes());
+            }
+        });
+        let successor = upgrade(&program, &proxy);
+        std::thread::sleep(Duration::from_millis(200));
+        upgraded.store(true, Ordering::SeqCst);
+        successor
+    });
+
+    let mut answer = [0; 8];
+    slow.send_to(b"answer 1", session).unwrap();
+    assert_eq!(patient.recv(&mut answer).unwrap(), 8);
+    assert_eq!(&answer, b"answer 1");
+    patient.send(b"question").unwrap();
+    let (_, next) = slow.recv_from(&mut [0; 8]).unwrap();
+    assert_ne!(session, next, "the new process has a session of its own");
+    slow.send_to(b"answer 2", next).unwrap();
+    assert_eq!(patient.recv(&mut answer).unwrap(), 8);
+    assert_eq!(&answer, b"answer 2");
+
+    let status = proxy.exit_within(Duration::from_secs(20));
+    assert!(status.expect("quiet sessions hold no process").success());
+    stop_successor(&proxy, successor);
+}
+
 fn tls_echo_tunnel_origin() -> Origin {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])

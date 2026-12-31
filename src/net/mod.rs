@@ -4,6 +4,7 @@ pub(crate) mod listen;
 pub(crate) mod queue;
 pub(crate) mod quic;
 pub(crate) mod splice;
+pub(crate) mod udp;
 
 use crate::proxy::timer::Deadline;
 use crate::tls::record::{self, MAX_PLAINTEXT, MAX_RECORD, Opened, Session, record_len};

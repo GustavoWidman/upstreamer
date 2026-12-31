@@ -103,7 +103,7 @@ pub(crate) fn series(plan: &Plan) -> usize {
             }
         })
         .sum();
-    let forwards = plan.tcp.len() * counters::forward::SERIES;
+    let forwards = plan.forwards().count() * counters::forward::LEN;
     let sources = plan.sources.len() * 2;
     let results = CacheResult::ALL.len();
     let cache = plan

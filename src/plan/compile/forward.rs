@@ -1,20 +1,31 @@
 use super::upstream::Every;
-use super::{Compiler, DEFAULT_DIAL, DEFAULT_IDLE, Where, kind_name, parse_address};
+use super::{Compiler, DEFAULT_DIAL, DEFAULT_IDLE, Where, fmt_duration, kind_name, parse_address};
 use crate::config::forward::{Balance, Forward, Origin, Origins, Protocol};
 use crate::forward::proxy_protocol;
 use crate::net::listen::SocketKind;
 use crate::plan::{
     BalancePlan, HostIndex, KeyPlan, ListenerKey, ListenerKind, ListenerSpec, MembersPlan,
-    OriginId, OriginProtocol, OriginSpec, PoolPlan, ProbePlan, StatusSet, Target, TcpPlan,
+    OriginId, OriginProtocol, OriginSpec, PoolPlan, ProbePlan, StatusSet, Target, TcpPlan, UdpPlan,
 };
+use std::time::Duration;
+
+/// Long enough for a client that says something every now and then, as a VPN's keepalive does.
+const DEFAULT_SESSION_IDLE: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_SESSIONS: u32 = 10_000;
+
+#[derive(Default)]
+pub(super) struct Forwards {
+    pub tcp: Vec<TcpPlan>,
+    pub udp: Vec<UdpPlan>,
+}
 
 impl Compiler<'_> {
     pub(super) fn forwards(
         &mut self,
         forwards: &[Forward],
         listeners: &mut Vec<ListenerSpec>,
-    ) -> Vec<TcpPlan> {
-        let mut plans = Vec::with_capacity(forwards.len());
+    ) -> Forwards {
+        let mut plans = Forwards::default();
         for (i, forward) in forwards.iter().enumerate() {
             let at = Where {
                 file: None,
@@ -28,21 +39,65 @@ impl Compiler<'_> {
                 self.error(&at.at("name"), message);
             }
             self.forward_listeners(forward, earlier, listeners, &at.at("listen"));
+            self.only_of_the_other_protocol(forward, &at);
             let Some(to) = self.forward_target(forward, &at) else {
                 continue;
             };
+            let (name, listen) = (
+                forward.name.as_str().into(),
+                forward.listen.as_slice().into(),
+            );
+            let timeouts = &forward.timeouts;
             match forward.protocol {
-                Protocol::Tcp => plans.push(TcpPlan {
-                    name: forward.name.as_str().into(),
-                    listen: forward.listen.as_slice().into(),
+                Protocol::Tcp => plans.tcp.push(TcpPlan {
+                    name,
+                    listen,
                     to,
-                    dial_timeout: forward.timeouts.dial.map_or(DEFAULT_DIAL, |d| d.0),
-                    idle: forward.timeouts.idle.map(|d| d.0),
+                    dial_timeout: timeouts.dial.map_or(DEFAULT_DIAL, |d| d.0),
+                    idle: timeouts.idle.map(|d| d.0),
                     proxy_protocol: forward.proxy_protocol,
+                }),
+                Protocol::Udp => plans.udp.push(UdpPlan {
+                    name,
+                    listen,
+                    to,
+                    idle: timeouts.idle.map_or(DEFAULT_SESSION_IDLE, |d| d.0),
+                    max_sessions: forward.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS),
                 }),
             }
         }
         plans
+    }
+
+    fn only_of_the_other_protocol(&mut self, forward: &Forward, at: &Where) {
+        if forward.protocol == Protocol::Tcp {
+            if forward.max_sessions.is_some() {
+                self.error(&at.at("maxSessions"), "only a `udp` forward has sessions");
+            }
+            return;
+        }
+        if forward.proxy_protocol.is_some() {
+            let message = "a `udp` forward cannot tell the origin the client's address";
+            self.error(&at.at("proxyProtocol"), message);
+        }
+        if forward.health.as_ref().is_some_and(|h| h.active.is_some()) {
+            let message = "a `udp` forward has no active check: UDP itself never says that an \
+                           origin works";
+            self.error(&at.at("health").at("active"), message);
+        }
+        if forward.timeouts.dial.is_some() {
+            let message = "a `udp` forward makes no connections";
+            self.error(&at.at("timeouts").at("dial"), message);
+        }
+        if let Some(idle) = &forward.timeouts.idle
+            && idle.0 < Duration::from_secs(1)
+        {
+            let message = format!("{} is shorter than 1s", fmt_duration(idle.0));
+            self.error(&at.at("timeouts").at("idle"), message);
+        }
+        if forward.max_sessions == Some(0) {
+            self.error(&at.at("maxSessions"), "with 0 sessions no client is served");
+        }
     }
 
     fn forward_listeners(
@@ -57,6 +112,7 @@ impl Compiler<'_> {
         }
         let kind = match forward.protocol {
             Protocol::Tcp => ListenerKind::Tcp,
+            Protocol::Udp => ListenerKind::Udp,
         };
         for (i, &addr) in forward.listen.iter().enumerate() {
             let taken = listeners
@@ -105,7 +161,7 @@ impl Compiler<'_> {
                     "`balance` has no effect on a single origin",
                 );
             }
-            let id = self.tcp_origin(address, address_at, None);
+            let id = self.forward_origin(forward.protocol, address, address_at, None);
             return id.map(Target::Origin);
         }
 
@@ -128,7 +184,7 @@ impl Compiler<'_> {
             Some(cadence.probe(greeting.into(), StatusSet::default()))
         });
         let members = self.members(list.into_iter(), &to, |c, address, at| {
-            c.tcp_origin(address, at, probe.clone())
+            c.forward_origin(forward.protocol, address, at, probe.clone())
         })?;
         let others = match &members {
             MembersPlan::Static(members) => members.len() - 1,
@@ -163,8 +219,9 @@ impl Compiler<'_> {
         })
     }
 
-    fn tcp_origin(
+    fn forward_origin(
         &mut self,
+        protocol: Protocol,
         address: &str,
         at: &Where,
         probe: Option<ProbePlan>,
@@ -184,7 +241,10 @@ impl Compiler<'_> {
             port: parsed.port,
             addr: parsed.addr,
             tls: None,
-            protocol: OriginProtocol::Tcp,
+            protocol: match protocol {
+                Protocol::Tcp => OriginProtocol::Tcp,
+                Protocol::Udp => OriginProtocol::Udp,
+            },
             idle: DEFAULT_IDLE,
             probe: None,
         };
@@ -268,6 +328,30 @@ mod tests {
     }
 
     #[test]
+    fn the_same_port_can_be_forwarded_over_tcp_and_over_udp() {
+        let (plan, warnings) = compiled(
+            r#"{"name":"dns","listen":["0.0.0.0:53"],"to":["10.0.0.1:53","10.0.0.2:53"]},
+               {"name":"dns-udp","protocol":"udp","listen":["0.0.0.0:53"],
+                "to":["10.0.0.1:53","10.0.0.2:53"]}"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let at = "0.0.0.0:53".parse().unwrap();
+        let (_, udp) = plan.udp_at(at).unwrap();
+        assert_eq!(&*plan.tcp_at(at).unwrap().name, "dns");
+        assert_eq!(&*udp.name, "dns-udp");
+        assert_eq!(
+            (udp.idle, udp.max_sessions),
+            (Duration::from_secs(60), 10_000)
+        );
+        assert_eq!(
+            plan.origins.len(),
+            4,
+            "each protocol has origins of its own"
+        );
+    }
+
+    #[test]
     fn mistakes_are_named_at_their_pointer() {
         let one = |more: &str| format!(r#"{{"name":"f","listen":["0.0.0.0:1"],{more}}}"#);
         let cases = [
@@ -279,6 +363,30 @@ mod tests {
             (
                 one(r#""to":["a:1","b:1"],"balance":{"hash":"{path}"}"#),
                 "/forwards/0/balance/hash: a forward knows only the client's address",
+            ),
+            (
+                one(r#""to":"a:1","maxSessions":5"#),
+                "/forwards/0/maxSessions: only a `udp` forward has sessions",
+            ),
+            (
+                one(r#""protocol":"udp","to":"a:1","maxSessions":0"#),
+                "/forwards/0/maxSessions: with 0 sessions",
+            ),
+            (
+                one(r#""protocol":"udp","to":"a:1","proxyProtocol":"v2""#),
+                "/forwards/0/proxyProtocol: a `udp` forward cannot tell",
+            ),
+            (
+                one(r#""protocol":"udp","to":["a:1","b:1"],"health":{"active":{}}"#),
+                "/forwards/0/health/active: a `udp` forward has no active check",
+            ),
+            (
+                one(r#""protocol":"udp","to":"a:1","timeouts":{"dial":"1s"}"#),
+                "/forwards/0/timeouts/dial: a `udp` forward makes no connections",
+            ),
+            (
+                one(r#""protocol":"udp","to":"a:1","timeouts":{"idle":"900ms"}"#),
+                "/forwards/0/timeouts/idle: 900ms is shorter than 1s",
             ),
             (
                 one(r#""to":["a:1","b:1"],"health":{"active":{"interval":"1ms"}}"#),

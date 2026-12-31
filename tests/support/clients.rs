@@ -30,7 +30,7 @@ pub fn reserve_udp() -> Reserved {
     }
 }
 
-fn reusable_udp(addr: SocketAddr) -> io::Result<socket2::Socket> {
+pub fn reusable_udp(addr: SocketAddr) -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;

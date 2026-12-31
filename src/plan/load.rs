@@ -155,7 +155,7 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
     };
     Ok(crate::CheckReport {
         sites: if fragment { 0 } else { sites.len() },
-        forwards: plan.tcp.len(),
+        forwards: plan.forwards().count(),
         steps: sites
             .iter()
             .map(|s| {

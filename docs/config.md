@@ -48,7 +48,7 @@ routes = [{ proxy = "http://127.0.0.1:3000" }]
 ```
 
 `upstreamer example --list` names the other examples: HTTPS with certificates upstreamer issues
-itself, load balancing with health checks, plain TCP forwards, a response cache, an app behind a login, basic auth, a
+itself, load balancing with health checks, TCP and UDP forwards, a response cache, an app behind a login, basic auth, a
 rate-limited API, metrics, the client address behind Cloudflare, and Kubernetes discovery. They
 are in [`examples/`](../examples), and `check` passes on each.
 
@@ -86,7 +86,7 @@ limiting work, one without `metrics` counts nothing, and a proxy step with one o
 | `cache` | see below | the store of the steps with `proxy.cache`, see [Response cache](#response-cache) |
 | `acme` | none | settings shared by sites that get their certificate from in-process ACME, see [Certificates](#certificates) |
 | `sites` | none | the list of sites |
-| `forwards` | none | plain TCP connections to pass on, see [Forwards](#forwards) |
+| `forwards` | none | plain TCP connections and UDP datagrams to pass on, see [Forwards](#forwards) |
 
 Each of `listen.http` and `listen.https` has its own default, so `listen.http = [...]` alone is
 valid. The defaults are wildcard addresses, so startup never waits for an interface to have an
@@ -529,7 +529,8 @@ that name the same URL have two origins, each with its own connections and healt
 ## Forwards
 
 A forward passes plain TCP connections on to an origin without reading them: a database, SSH,
-a mail server, or TLS that the origin answers itself.
+a mail server, or TLS that the origin answers itself. With `protocol = "udp"` it passes datagrams
+on, for DNS, a VPN or a game server, see [UDP](#udp).
 
 ```toml
 [[forwards]]
@@ -541,7 +542,7 @@ to = ["10.0.0.5:5432", "10.0.0.6:5432"]
 | key | default | meaning |
 |---|---|---|
 | `name` | required | names the forward in the log and in the metrics. Two forwards cannot share one |
-| `protocol` | `"tcp"` | what is passed on |
+| `protocol` | `"tcp"` | what is passed on: `"tcp"` or `"udp"` |
 | `listen` | required | the [addresses](#value-formats) the forward is served on. An address belongs to the sites or to one forward |
 | `to` | required | the origin as `"host:port"`, or a list of origins. A member of the list can be `{ address = "host:port", weight = 2 }`, with the [weights](#weights-and-policies) of a proxy step |
 | `balance` | `"roundRobin"` | which origin of the list gets a new connection, see below |
@@ -585,6 +586,49 @@ An origin in two forwards has one check, so two different ones are an error.
 A reload keeps open connections with the origin they have, even when their forward is gone from
 the config. An [upgrade](#upgrading-without-a-restart-linux) moves them to the new process. A stop
 waits for them until `timeouts.shutdown` and then cuts them.
+
+### UDP
+
+```toml
+[[forwards]]
+name = "wireguard"
+protocol = "udp"
+listen = ["0.0.0.0:51820", "[::]:51820"]
+to = "10.0.0.8:51820"
+```
+
+UDP has no connections, so a client is known by its address and port. Its first datagram opens a
+**session**: a socket of its own to one origin, which hears nobody else. The client's datagrams go
+out through it, and what the origin sends back goes to the client, from the address the client had
+sent to. Datagrams keep their bounds. As everywhere with UDP, some can be lost when a machine or a
+socket is full.
+
+The keys are the ones above, but for these:
+
+| key | default | meaning |
+|---|---|---|
+| `timeouts.idle` | `60s` | how long neither side may send anything before the session ends, at least `1s`. The client's next datagram opens another, which may go to another origin |
+| `maxSessions` | `10000` | the most sessions the forward has at once. While it has that many, datagrams of new clients are dropped and counted, and a warning says so |
+| `timeouts.dial`, `proxyProtocol`, `health.active` | | not for UDP, which has no connections to accept |
+
+A session takes a local port, of which Linux has about 28,000 for all sessions together
+(`net.ipv4.ip_local_port_range`). A DNS client asks from a new port each time, so a forward for DNS
+does well with a short `timeouts.idle`, such as `"5s"`.
+
+`balance` picks the origin of a new session, and counts sessions where it counts connections. When
+an origin's machine says that nothing listens on the port, the session goes to the next origin with
+what the client has sent so far, up to 64 datagrams or 64 KiB. That is a failure for
+`health.passive` too. An origin that says nothing at all keeps its sessions, since silence is an
+answer in some protocols. A session that has had an answer, or none for five seconds, stays with
+its origin, and ends if that one refuses.
+
+A reload keeps the sessions with the origins they have, and ends those of a forward whose name or
+address is gone from the config. In an [upgrade](#upgrading-without-a-restart-linux) no datagram is
+lost, but sessions do not move: the new process opens its own, so an origin hears from the client on
+another port, and the old process passes on answers until a session has been quiet for two seconds.
+A client keeps its origin over an upgrade with `balance = { hash = "{remote_host}" }`, or when there
+is only one. After SIGTERM, too, answers are passed on until a session has been quiet for two
+seconds.
 
 ## Response cache
 
@@ -1489,6 +1533,7 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_forward_connections_open` | gauge | `forward` |
 | `upstreamer_forward_connections_total` | counter | `forward`, `result` (`connected`, `failed`) |
 | `upstreamer_forward_bytes_total` | counter | `forward`, `to` (`origin`, `client`) |
+| `upstreamer_forward_lost_datagrams_total` | counter | `forward` |
 | `upstreamer_tls_handshakes_total` | counter | `listener`, `result` (`full`, `resumed`, `failed`) |
 | `upstreamer_discovery_endpoints`, `upstreamer_discovery_synced` | gauge | `source` |
 | `upstreamer_config_generation` | gauge | |

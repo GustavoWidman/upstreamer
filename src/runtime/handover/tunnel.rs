@@ -152,7 +152,7 @@ impl<'a> Account<'a> {
         out.put(&[match self.listener.kind {
             ListenerKind::Http => HTTP,
             ListenerKind::Https => HTTPS,
-            ListenerKind::Quic | ListenerKind::Tcp => {
+            ListenerKind::Quic | ListenerKind::Tcp | ListenerKind::Udp => {
                 return Err(Malformed::Invalid("listener"));
             }
         }]);
