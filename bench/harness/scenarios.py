@@ -83,6 +83,7 @@ SMALL = 1024
 MEDIUM = 64 << 10
 LARGE = 1 << 20
 STATIC_FILE = "small.html"
+IDLE = 10_000
 
 
 @dataclass(frozen=True)
@@ -288,7 +289,7 @@ SCENARIOS = {
             Protocol.H1,
             "/bytes/2",
             2,
-            connections=10_000,
+            connections=IDLE,
             idle=True,
         ),
     )
@@ -439,12 +440,13 @@ def _tcp(name: str, description: str, nbytes: int, connections: int, **load) -> 
 
 
 def _udp(
-    name: str, description: str, message: int, streams: int = 1, answers: int = 0, answer: int = 0, arrivals: int = 0
+    name: str, description: str, message: int, streams: int = 1, answers: int = 0, answer: int = 0,
+    connections: int = UDP_CLIENTS, **load,
 ) -> Scenario:
     """Messages of `message` bytes, `streams` at once from each client."""
     return Scenario(
-        name, 1, description, Endpoint.H1, Protocol.H1, "", answers * answer or message, UDP_CLIENTS, streams,
-        request_bytes=message, loadgen=FORWARD_LOAD, forward=Forward.UDP, answers=answers, arrivals=arrivals,
+        name, 1, description, Endpoint.H1, Protocol.H1, "", answers * answer or message, connections, streams,
+        request_bytes=message, loadgen=FORWARD_LOAD, forward=Forward.UDP, answers=answers, **load,
     )
 
 
@@ -469,6 +471,15 @@ FORWARD_SCENARIOS = (
     _udp(
         "udp-clients", f"UDP forward, {UDP_ARRIVALS:,} new clients a second, one datagram of 64 bytes each way", 64,
         arrivals=UDP_ARRIVALS,
+    ),
+    _tcp(
+        "idle-tcp", "TCP forward, 10k connections, one request each, then idle; proxy memory with the kernel's for it", 2,
+        IDLE, idle=True,
+    ),
+    _udp(
+        "idle-udp",
+        "UDP forward, 10k clients, one datagram of 64 bytes each way, then idle; proxy memory with the kernel's for it", 64,
+        connections=IDLE, idle=True,
     ),
 )
 SCENARIOS |= {s.name: s for s in FORWARD_SCENARIOS}

@@ -12,6 +12,7 @@ def _argv(ctx: Context) -> list[str]:
 
 
 FORWARDS_ONLY = "forwards TCP and UDP and speaks no HTTP"
+MIXES_CLIENTS = "takes datagrams of clients that arrive together for one client's, and answers only that one"
 
 SERVER = Server(
     name="socat",
@@ -19,7 +20,7 @@ SERVER = Server(
     capabilities=FORWARDS,
     not_applicable=dict.fromkeys(ALL - FORWARDS, FORWARDS_ONLY),
     feature_na={Feature.CACHE: FORWARDS_ONLY},
-    scenario_na={"udp-clients": "takes datagrams of clients that arrive together for one client's, and answers only that one"},
+    scenario_na=dict.fromkeys(("udp-clients", "idle-udp"), MIXES_CLIENTS),
     template=None,
     argv=_argv,
     forward_tuning=(
