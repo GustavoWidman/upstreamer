@@ -138,6 +138,11 @@ NOISE: dict[tuple[str, str], float] = {
     ("large-upload", "instructions"): 4487,
     ("large-upload", "bytes"): 658,
     ("large-upload", "syscalls"): 13.7,
+    ("h1-origin-h2", "instructions"): 45,
+    ("large-response-origin-h2", "instructions"): 6086,
+    ("large-response-origin-h2", "allocations"): 8.83,
+    ("large-response-origin-h2", "bytes"): 320477,
+    ("large-response-origin-h2", "syscalls"): 4.69,
 }
 
 
