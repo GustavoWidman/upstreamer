@@ -8,11 +8,17 @@
 //!                     [--warmup S] [--drain S] [--cpus 1,2,3 | --threads N]
 //!                     [--sources A.B.C.D-E | --sources A,B,...] [--max-sessions N]
 //!                     [--lag-limit-us N] [--stall-us N] --out RESULT.json
+//! bench-client idle   --protocol h2|h3|ws --target ADDR:PORT [--sni NAME] [--path P]
+//!                     [--connections N] [--concurrency N] [--hold S] [--timeout S]
+//! bench-client ws     --target ADDR:PORT [--sni NAME] [--path P] [--connections N] [--bytes N]
+//!                     [--cpus 1,2,3 | --threads N] [--timeout S] --duration S
 //! bench-client sink   --listen ADDR:PORT --cert PEM --key PEM [--threads N]
 //! ```
 //!
 //! `trace` draws a trace from a seed and the inputs (trace.rs); `replay` sends it open loop to
-//! a server and writes the result as JSON (replay.rs); `sink` answers `/bytes/<n>` over
+//! a server and writes the result as JSON (replay.rs); `idle` opens connections, leaves them alone
+//! and checks that they still answer (idle.rs); `ws` sends messages over WebSockets and waits for
+//! each to come back (ws.rs); `sink` answers `/bytes/<n>` over
 //! HTTP/1.1 and HTTP/2 on TLS and over HTTP/3 on QUIC, the far end of a `direct` run that
 //! measures the client's own ceiling (sink.rs).
 
@@ -21,12 +27,14 @@ mod h1;
 mod h2c;
 mod h3;
 mod headers;
+mod idle;
 mod replay;
 mod sink;
 mod stall;
 mod stats;
 mod sys;
 mod trace;
+mod ws;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -107,6 +115,14 @@ fn sources(spec: &str) -> Vec<IpAddr> {
     out
 }
 
+fn target(f: &HashMap<String, String>) -> SocketAddr {
+    let spec: String = need(f, "target");
+    spec.to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .unwrap_or_else(|| die(format!("--target {spec}: not an address")))
+}
+
 fn cmd_trace(args: &[String]) {
     let f = flags(
         args,
@@ -165,12 +181,7 @@ fn cmd_replay(args: &[String]) {
     );
     let trace_path: String = need(&f, "trace");
     let trace = trace::Trace::read(std::path::Path::new(&trace_path)).unwrap_or_else(|e| die(e));
-    let target_spec: String = need(&f, "target");
-    let target: SocketAddr = target_spec
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-        .unwrap_or_else(|| die(format!("--target {target_spec}: not an address")));
+    let target = target(&f);
     let sni: String = get(&f, "sni").unwrap_or_else(|| "localhost".into());
     let cpus = f.get("cpus").map(|c| cpus(c)).unwrap_or_default();
     let threads = if cpus.is_empty() {
@@ -213,6 +224,72 @@ fn cmd_replay(args: &[String]) {
     );
 }
 
+fn cmd_idle(args: &[String]) {
+    let f = flags(
+        args,
+        &[
+            "protocol",
+            "target",
+            "sni",
+            "path",
+            "connections",
+            "concurrency",
+            "hold",
+            "timeout",
+        ],
+    );
+    let kind = idle::Kind::parse(&need::<String>(&f, "protocol")).unwrap_or_else(|e| die(e));
+    sys::raise_open_files();
+    let seconds = |name, default| Duration::from_secs_f64(get(&f, name).unwrap_or(default));
+    let result = idle::run(idle::Config {
+        target: target(&f),
+        kind,
+        sni: get(&f, "sni").unwrap_or_else(|| "localhost".into()),
+        path: get(&f, "path").unwrap_or_else(|| "/bytes/2".into()),
+        connections: get(&f, "connections").unwrap_or(10_000),
+        concurrency: get(&f, "concurrency").unwrap_or(256),
+        hold: seconds("hold", 10.0),
+        timeout: seconds("timeout", 30.0),
+    });
+    println!("BENCH_IDLE_RESULT {result}");
+}
+
+fn cmd_ws(args: &[String]) {
+    let f = flags(
+        args,
+        &[
+            "target",
+            "sni",
+            "path",
+            "connections",
+            "bytes",
+            "cpus",
+            "threads",
+            "timeout",
+            "duration",
+        ],
+    );
+    let cpus = f.get("cpus").map(|c| cpus(c)).unwrap_or_default();
+    let connections: usize = get(&f, "connections").unwrap_or(256);
+    let threads = if cpus.is_empty() {
+        get(&f, "threads").unwrap_or(1)
+    } else {
+        cpus.len()
+    };
+    let result = ws::run(ws::Config {
+        target: target(&f),
+        sni: get(&f, "sni").unwrap_or_else(|| "localhost".into()),
+        path: get(&f, "path").unwrap_or_else(|| "/echo".into()),
+        connections,
+        bytes: get(&f, "bytes").unwrap_or(1024),
+        duration: Duration::from_secs_f64(need(&f, "duration")),
+        threads: threads.clamp(1, connections.max(1)),
+        cpus,
+        timeout: Duration::from_secs_f64(get(&f, "timeout").unwrap_or(10.0)),
+    });
+    println!("BENCH_MESSAGES {result}");
+}
+
 fn cmd_sink(args: &[String]) {
     let f = flags(args, &["listen", "cert", "key", "threads", "cpus"]);
     let listen: SocketAddr = need(&f, "listen");
@@ -239,9 +316,11 @@ fn main() {
         Some("inputs") => print!("{}", trace::DEFAULT_INPUTS),
         Some("trace") => cmd_trace(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
+        Some("idle") => cmd_idle(&args[1..]),
+        Some("ws") => cmd_ws(&args[1..]),
         Some("sink") => cmd_sink(&args[1..]),
         _ => die(
-            "usage: bench-client inputs | trace ... | replay ... | sink ... (see the source's header)",
+            "usage: bench-client inputs | trace ... | replay ... | idle ... | ws ... | sink ... (see the source's header)",
         ),
     }
 }
