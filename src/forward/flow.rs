@@ -83,7 +83,10 @@ impl Flow {
             match self.stage {
                 Stage::Open => {}
                 Stage::Ended => {
-                    to.finish();
+                    // With both directions at their end, closing the connections tells as much.
+                    if back != Stage::Closed {
+                        to.finish();
+                    }
                     self.stage = Stage::Closed;
                     return Poll::Ready(Ok(()));
                 }
@@ -159,7 +162,7 @@ impl Flow {
         to: &Polled,
         core: &Core,
     ) -> Poll<io::Result<usize>> {
-        ready!(from.poll_received(cx))?;
+        let finished = ready!(from.poll_received(cx))?;
         if self.bulk
             && let Some(mut pipe) = core.pipes.take()
         {
@@ -178,7 +181,7 @@ impl Flow {
         let read = from.poll_recv(cx, &mut buf);
         if let Poll::Ready(Ok(n @ 1..)) = read {
             self.bulk = n >= LARGE;
-            let sent = match to.try_write(&buf) {
+            let sent = match to.try_send(&buf, finished) {
                 Ok(sent) => sent,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
