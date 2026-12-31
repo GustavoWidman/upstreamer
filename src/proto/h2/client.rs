@@ -16,8 +16,9 @@ use std::task::{Poll, Waker};
 use tokio::sync::Notify;
 
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
-// The replies to an origin that reads none of them stop here. Requests stop at `OUT_HIGH`: an
-// origin that waits for its own output to be read must not find this side waiting for the same.
+// The heads of requests and the replies to an origin that reads none of them stop here. Bodies stop
+// at `OUT_HIGH`: an origin that waits for its own output to be read must not find this side waiting
+// for the same.
 const OUT_FULL: usize = 4 * OUT_HIGH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +180,7 @@ impl Client {
     }
 
     pub fn has_room(&self) -> bool {
-        self.phase == Phase::Open && self.open.len() < self.max_streams
+        self.phase == Phase::Open && self.open.len() < self.max_streams && !self.congested()
     }
 
     pub fn is_open(&self) -> bool {
@@ -200,6 +201,11 @@ impl Client {
 
     pub fn congested(&self) -> bool {
         self.out.len() >= OUT_FULL
+    }
+
+    /// Whether the origin leaves unread only what nobody waits for any more.
+    pub fn abandoned(&self) -> bool {
+        self.open.is_empty() && self.out.len() >= OUT_HIGH
     }
 
     pub fn finished(&self) -> bool {

@@ -243,6 +243,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
                 if flushed && engine.finished() {
                     return Poll::Ready(End::Done);
                 }
+                if engine.abandoned() {
+                    return Poll::Ready(End::Gone);
+                }
                 if !more || engine.congested() {
                     return Poll::Pending;
                 }
@@ -321,5 +324,58 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Driver<'_, IO> {
             engine.out.advance(n);
         }
         Pin::new(&mut self.io).poll_flush(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::client::put_line;
+    use super::super::engine::OUT_HIGH;
+    use super::super::tests::settings;
+    use super::*;
+    use crate::msg::Status;
+    use crate::runtime::testing;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_connection_full_of_requests_nobody_waits_for_is_closed() {
+        let core = testing::core(&testing::generation(1, &[testing::free_addr()]));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (io, mut origin) = tokio::io::duplex(1024);
+            let conn = Connection::start(core, io, 16 * 1024, Rc::default(), ());
+            origin.write_all(&settings(&[])).await.unwrap();
+            assert!(conn.started().await);
+
+            let mut lines = Vec::new();
+            put_line(&mut lines, b"cookie", false, |out| out.resize(4096, b'c'));
+            let expect = Expect {
+                max_head: 16 * 1024,
+                max_fields: 100,
+                early_hints: false,
+                head_only: false,
+            };
+            let mut waiting = Vec::new();
+            while conn.has_room() {
+                waiting.push(conn.open(true, &lines, true, expect, ResponseHead::new(Status::OK)));
+            }
+            let last = waiting.pop();
+            drop(waiting);
+            let answer = last.as_ref().unwrap().head();
+            let waited = tokio::time::timeout(Duration::from_millis(50), answer).await;
+            assert!(waited.is_err() && conn.is_open());
+
+            drop(last);
+            let mut taken = Vec::new();
+            let closed = origin.read_to_end(&mut taken);
+            tokio::time::timeout(Duration::from_secs(10), closed)
+                .await
+                .expect("the connection closes")
+                .unwrap();
+            assert!(taken.len() < OUT_HIGH && !conn.is_open());
+        });
     }
 }
