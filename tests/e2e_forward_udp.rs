@@ -251,29 +251,27 @@ fn an_origin_that_is_back_gets_the_next_datagram() {
 
 #[test]
 fn an_origin_that_stops_leaves_its_clients_to_the_others() {
-    let (first, second) = (socket(), Echo::start());
+    let sockets = [socket(), socket()];
+    let handles = sockets.each_ref().map(|s| s.try_clone().unwrap());
+    let origins = sockets.map(Echo::on);
+    // Every session of a hashed client asks the same origin first.
     let forwarding = Forwarding::with(
-        json!([
-            { "address": first.local_addr().unwrap().to_string(), "weight": 100 },
-            { "address": second.addr.to_string(), "weight": 1 },
-        ]),
-        json!({ "health": { "passive": { "maxFails": 1 } } }),
+        json!(origins.each_ref().map(|origin| origin.addr)),
+        json!({ "balance": { "hash": "{remote_host}" }, "health": { "passive": { "maxFails": 1 } } }),
     );
     let client = forwarding.client();
-    let mut buf = [0; 16];
-    client.send(b"one").unwrap();
-    let (n, session) = first.recv_from(&mut buf).unwrap();
-    first.send_to(&buf[..n], session).unwrap();
-    assert_eq!(read(&client), b"one");
+    says(&client, b"one");
     forwarding.has_open(1);
+    let chosen = usize::from(origins[1].answered() == 1);
 
-    first.connect(first.local_addr().unwrap()).unwrap();
+    let stopped = &handles[chosen];
+    stopped.connect(origins[chosen].addr).unwrap();
     client.send(b"lost").unwrap();
     forwarding.has_open(0);
     for _ in 0..5 {
         says(&client, b"two");
     }
-    assert_eq!(second.peers(), 1);
+    assert_eq!(origins[1 - chosen].peers(), 1);
 }
 
 #[test]
