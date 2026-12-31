@@ -28,23 +28,25 @@
       test = file: run (import file args);
     in
     {
-      checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-        vm-acme = test ./acme.nix;
-        vm-acme-inprocess = test ./acme-inprocess.nix;
-        vm-proxy = test ./proxy.nix;
-        vm-heimdall = test ./heimdall.nix;
-        vm-forward-auth = test ./forward-auth.nix;
-        vm-upgrade = test ./upgrade.nix;
-        vm-upgrade-failures = run (import ./upgrade.nix (args // { failures = true; }));
-        vm-cache = test ./cache.nix;
-        vm-bench-net = run (import ./bench-net.nix (args // { bench = self'.packages.bench-net; }));
-        vm-bench-client = run (import ./bench-client.nix (args // { bench = self'.packages.bench-net; }));
-      }
-      // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-        vm-epitaph = import ./epitaph.nix {
-          inherit pkgs lib epitaph;
-          package = self'.legacyPackages.plain.epitaph;
+      checks =
+        lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          vm-acme = test ./acme.nix;
+          vm-acme-inprocess = test ./acme-inprocess.nix;
+          vm-proxy = test ./proxy.nix;
+          vm-heimdall = test ./heimdall.nix;
+          vm-forward-auth = test ./forward-auth.nix;
+          vm-upgrade = test ./upgrade.nix;
+          vm-upgrade-failures = run (import ./upgrade.nix (args // { failures = true; }));
+          vm-cache = test ./cache.nix;
+          vm-bench-net = run (import ./bench-net.nix (args // { bench = self'.packages.bench-net; }));
+          vm-bench-client = run (import ./bench-client.nix (args // { bench = self'.packages.bench-net; }));
+        }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          vm-epitaph = import ./epitaph.nix {
+            inherit pkgs lib;
+            package = self'.legacyPackages.plain.epitaph;
+            machine = import ../epitaph-machine.nix { inherit pkgs epitaph; };
+          };
         };
-      };
     };
 }

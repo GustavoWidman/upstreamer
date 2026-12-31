@@ -2,16 +2,9 @@
   pkgs,
   lib,
   package,
-  epitaph,
+  machine,
 }:
 let
-  inherit ((lib.importTOML "${epitaph}/Cargo.toml").workspace.package) version;
-  # The name has the version, so a new release is not taken for the one whose hash is still here.
-  release = pkgs.fetchurl {
-    name = "epitaph-${version}-x86_64.tar.gz";
-    url = "https://github.com/GustavoWidman/epitaph-os/releases/download/v${version}/epitaph-x86_64.tar.gz";
-    hash = "sha256-PEdMXK/1YG2qZRtjfkdQbgYdt46zgGciOXbvFBOGEyE=";
-  };
   config = {
     version = 1;
     sites = [
@@ -64,14 +57,13 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
   {
     requiredSystemFeatures = [ "kvm" ];
     nativeBuildInputs = [
-      pkgs.cpio
+      machine
       pkgs.curl
       pkgs.nghttp2
-      pkgs.qemu_test
     ];
   }
   ''
-    mkdir -p root/{bin,dev,etc,proc,tmp,www} esp/EFI/{BOOT,epitaph}
+    mkdir -p root/{bin,dev,etc,proc,tmp,www}
     cp ${pkgs.pkgsStatic.busybox}/bin/busybox root/bin/
     for tool in sh mount ip; do ln -s busybox root/bin/$tool; done
     cp ${lib.getExe package} root/bin/upstreamer
@@ -80,22 +72,11 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
     for size in 1024 65536 8388608; do
       head -c $size /dev/urandom > root/www/$size
     done
-    mkdir kernel
-    tar -xzf ${release} -C kernel
-    cp kernel/loader.efi esp/EFI/BOOT/BOOTX64.EFI
-    cp kernel/kernel.elf esp/EFI/epitaph/kernel-x86_64.elf
-    (cd root && find . | cpio --quiet -o -H newc -R +0:+0) > esp/EFI/epitaph/initramfs-x86_64.cpio
-    cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd vars.fd
-    chmod u+w vars.fd
 
     touch console
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 1024 -display none -vga none \
-      -drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd \
-      -drive if=pflash,format=raw,file=vars.fd \
-      -drive if=virtio,format=raw,file=fat:rw:esp \
+    epitaph-machine root -smp 2 -m 1024 \
       -netdev user,id=net,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp:127.0.0.1:8090-:8090 \
-      -device virtio-net-pci,netdev=net \
-      -serial file:console -no-reboot &
+      -device virtio-net-pci,netdev=net > console &
     qemu=$!
     trap 'kill $qemu || true' EXIT
     fail() {

@@ -967,8 +967,8 @@ The flake is built from these files:
   standard library and the `epitaph` crate of the flake's `epitaph` input. `Cargo.toml` names
   the input's commit too, and an evaluation fails while the two differ. To raise it, put the tag
   of the new release in `flake.nix` and its commit in `Cargo.toml`, run `nix flake lock` and
-  `cargo update -p epitaph`, the latter in `fuzz/` too, and put the hash of the
-  release's kernel in `nix/tests/epitaph.nix`.
+  `cargo update -p epitaph`, the latter in `fuzz/` too, and put the hashes of the
+  release's kernels in `nix/epitaph-machine.nix`.
   Its `portable` package is the program a release carries: static on Linux, with nothing but
   macOS's own libraries on a Mac.
 - `nix/shell.nix` is the dev shell.
