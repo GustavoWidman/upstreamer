@@ -40,6 +40,11 @@
 "\x0f\x0d\x011"
 "\x0f\x0d\x015"
 "\x0f\x11\x03a=1"
+# Field blocks of a response: a status by static index and as a literal, an interim one.
+"\x88"
+"\x89"
+"\x08\x03200"
+"\x08\x03103"
 "\x00\x02te\x08trailers"
 "\x40\x82\x94\xe7\x01b"
 ":method"

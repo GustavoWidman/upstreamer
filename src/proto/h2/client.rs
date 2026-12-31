@@ -906,5 +906,8 @@ pub(crate) fn lines(mut lines: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], boo
     })
 }
 
+#[cfg(any(test, feature = "internals"))]
+pub(super) mod harness;
+
 #[cfg(test)]
 mod tests;

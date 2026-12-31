@@ -514,3 +514,60 @@ fn a_response_has_no_more_trailers_than_header_fields() {
         assert_eq!(fields.map(|fields| fields.live().count()), kept);
     }
 }
+
+mod any_origin {
+    use super::super::super::tests::{block, rst_stream};
+    use super::super::harness;
+    use super::{data, frame, settings, window_update};
+    use proptest::prelude::*;
+
+    fn a_frame() -> impl Strategy<Value = Vec<u8>> {
+        let stream = prop_oneof![60 => (0u32..4).prop_map(|n| 2 * n + 1), 1 => 0u32..20];
+        let block = prop_oneof![
+            4 => Just(block(&[(":status", "200")])),
+            1 => Just(block(&[(":status", "200"), ("content-length", "900")])),
+            1 => Just(block(&[(":status", "204")])),
+            1 => Just(block(&[(":status", "103"), ("link", "</a>")])),
+            2 => Just(block(&[("x-end", "yes")])),
+            2 => (3usize..7).prop_map(|n| block(&vec![("x-end", "yes"); n])),
+            1 => proptest::collection::vec(any::<u8>(), 0..24),
+        ];
+        let increment = prop_oneof![Just(1u32), Just(70_000), Just(1 << 20)];
+        let window = prop_oneof![Just(0u32), Just(1), Just(65_535), Just(1 << 20)];
+        prop_oneof![
+            6 => (stream.clone(), block, any::<bool>()).prop_map(|(stream, block, end)| {
+                let ends = if end { frame::END_STREAM } else { 0 };
+                frame(frame::HEADERS, frame::END_HEADERS | ends, stream, &block)
+            }),
+            6 => (stream.clone(), 0usize..4, any::<bool>())
+                .prop_map(|(stream, len, end)| data(stream, len * 300, end)),
+            2 => (stream.clone(), increment.clone()).prop_map(|(on, by)| window_update(on, by)),
+            2 => increment.prop_map(|by| window_update(0, by)),
+            1 => stream.clone().prop_map(rst_stream),
+            1 => window.prop_map(|size| settings(&[(4, size)])),
+            1 => (0u32..5).prop_map(|streams| settings(&[(3, streams)])),
+            1 => (0u32..5000).prop_map(|size| settings(&[(1, size)])),
+            1 => stream.prop_map(|last| {
+                frame(frame::GOAWAY, 0, 0, &[last.to_be_bytes(), [0; 4]].concat())
+            }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        #[test]
+        fn frames_in_any_order_leave_no_request_waiting_and_none_past_its_limits(
+            frames in proptest::collection::vec(a_frame(), 0..40),
+            cut in 1usize..200,
+            options in 0u8..32,
+        ) {
+            let mut input = vec![options];
+            for read in frames.concat().chunks(cut) {
+                input.push(read.len() as u8);
+                input.extend_from_slice(read);
+            }
+            harness::origin_input(&input);
+        }
+    }
+}

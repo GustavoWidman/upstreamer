@@ -184,7 +184,7 @@ Each row names the attack, the advisory that made it known, and the tests that h
 | h2c smuggling: an HTTP/1.1 Upgrade to h2c that an origin takes | defense | covered | see §3.1 above |
 | Request smuggling to an HTTP/1.1 origin: a name an origin could read as Content-Length or Transfer-Encoding (`transfer_encoding`), which would end the forwarded request elsewhere than the proxy does | defense | covered | answered 400, and nothing goes upstream: `conformance_proxy::a_name_an_origin_can_read_as_a_framing_field_is_refused_over_every_protocol`, `lib::proto::head::tests::a_name_an_origin_can_read_as_a_framing_field_is_answered_400` |
 
-The fuzz targets `h2_frames`, `h2_hpack` and `h2_conn` (`fuzz/fuzz_targets/`) feed the frame reader, the HPACK decoder and the engine arbitrary input.
+The fuzz targets `h2_frames`, `h2_hpack` and `h2_conn` (`fuzz/fuzz_targets/`) feed the frame reader, the HPACK decoder and the engine arbitrary input. `h2_origin` does the same as an origin, to the engine that [sends it requests](#as-a-client).
 
 ## RFC 7541: HPACK
 
@@ -235,7 +235,7 @@ cargo test --test conformance_h2 --test h2spec --test e2e_h2 --lib proto::h2
 
 ## As a client
 
-What RFC 9113 requires of upstreamer towards an origin of a proxy step with `http2`. The code is `src/proto/h2/client.rs` and `origin.rs`. Tests are in `tests/e2e_http2.rs`, or in `src/proto/h2/client/tests.rs` where they start with `lib::`.
+What RFC 9113 requires of upstreamer towards an origin of a proxy step with `http2`. The code is `src/proto/h2/client.rs` and `origin.rs`. Tests are in `tests/e2e_http2.rs`, or in `src/proto/h2/client/tests.rs` where they start with `lib::`. The fuzz target `h2_origin` and `lib::proto::h2::client::tests::any_origin` answer requests with frames in any order.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
