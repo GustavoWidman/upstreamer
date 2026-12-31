@@ -59,9 +59,7 @@ impl Datagrams {
 
     /// Opens a socket that sends to `addr` and hears from it alone.
     pub fn connected(addr: SocketAddr, buffer: usize) -> io::Result<Datagrams> {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        sock.set_nonblocking(true)?;
+        let sock = super::nonblocking(addr, socket2::Type::DGRAM)?;
         // Best effort: the kernel caps the sizes at net.core.rmem_max and wmem_max.
         let _ = sock.set_recv_buffer_size(buffer);
         let _ = sock.set_send_buffer_size(buffer);
