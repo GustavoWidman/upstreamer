@@ -653,7 +653,7 @@ and the benchmarks page then has a table of what they got.
 `bench full` runs the whole benchmark and writes the report: netcheck of each
 path, calibration of the cells without a ladder, the mix cells, then the
 micro-scenarios closed loop on `lan` with three repetitions, the cache scenarios
-the same way and idle-tls on `lan`. `--micro-paths loopback` runs the
+the same way and the idle scenarios on `lan`. `--micro-paths loopback` runs the
 micro-scenarios on loopback instead, for tables comparable with earlier results.
 `bench run` keeps its own defaults.
 
@@ -667,12 +667,12 @@ the `fleet` profile with every server, before calibration:
 | mix ladders | 261 | 17.56 h | 39.49 h |
 | micro-scenarios, closed loop | 729 | 4.25 h | 4.25 h |
 | cache scenarios, closed loop | 243 | 2.09 h | 2.09 h |
-| idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 2.64 h | 5.11 h |
-| **total** | 1296 | **29.01 h** | **56.23 h** |
+| idle scenarios | 72 | 0.80 h | 0.80 h |
+| re-queued runs (up to 10%) | | 2.68 h | 5.16 h |
+| **total** | 1335 | **29.49 h** | **56.71 h** |
 
 With `--paths lan,inet`, the paths of the benchmarks page, `desktop-nixos` needs
-no calibration and the total is 18.08 h, or 27.69 h at worst.
+no calibration and the total is 18.56 h, or 28.16 h at worst.
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs,
 each with half of the path's longest drain ([Runs](#runs)). The worst case runs
@@ -810,6 +810,8 @@ front of a database, a DNS server or a game server.
 | `udp-large` | 64 clients, 16 datagrams of 1,400 bytes each way at a time | bench-forward |
 | `udp-download` | 64 clients, each datagram of 64 bytes answered with 43 of 1,400 bytes | bench-forward |
 | `udp-clients` | 5,000 new clients a second, one datagram of 64 bytes each way | bench-forward |
+| `idle-tcp` | 10,000 connections, one request each, held idle; proxy memory | `harness.idle_client` |
+| `idle-udp` | 10,000 clients, one datagram of 64 bytes each way, held idle; proxy memory | `harness.idle_client` |
 
 Over TCP the bytes are HTTP/1.1 without TLS, so the origin, its counters and the
 checks are those of `h1`, and `tcp-small` against `h1` is what reading the
@@ -838,6 +840,14 @@ each session and has 28,000 of them: at full speed the servers that keep session
 for a second would run out. So the number is the proxy's CPU time for each client,
 and less is better.
 
+`idle-tcp` and `idle-udp` measure what the proxy and the kernel hold for it, read
+from its cgroup: `anon`, `kernel` and `sock` of `memory.stat`. Most of an idle
+forward's memory is the kernel's, two sockets for each connection or client, and a
+proxy that moves bytes with `splice` may keep pipes there too, which the PSS of
+`idle-tls` does not count. At the end the client asks on every TCP connection for
+an answer that closes it, so the origin closes first and no closed connection
+holds one of the proxy's ports in the next run.
+
 | Server | TCP | UDP |
 |---|---|---|
 | upstreamer | `[[forwards]]` | `[[forwards]]` with `protocol = "udp"` |
@@ -853,10 +863,10 @@ traefik and sozu lose some of every burst: they have no setting for the size of
 their receive buffer, and the kernel's default holds less than 64 clients send at
 once.
 
-socat takes part in these scenarios only, and not in `udp-clients`. Its new
-clients share one socket until it has forked a process for the first of them, and
-that process keeps what the others sent meanwhile, so clients that arrive together
-get no answer or another's.
+socat takes part in these scenarios only, and not in `udp-clients` or `idle-udp`.
+Its new clients share one socket until it has forked a process for the first of
+them, and that process keeps what the others sent meanwhile, so clients that
+arrive together get no answer or another's.
 
 caddy forwards TCP and UDP with a third-party plugin, and ferron, h2o and httpd
 forward HTTP only.
@@ -1072,8 +1082,8 @@ A run is valid only without these:
   plus 1% of the requests and what got lost over UDP,
   upload bytes missing at the origin, requests at the origin over another protocol
   than the scenario's, or (static) requests reaching the origin.
-  For `idle-tls`: fewer than 10,000 connections answered. One closed during the
-  hold counts under `errors`.
+  For the idle scenarios: fewer than 10,000 connections or clients answered. One
+  that closed during the hold counts under `errors`.
 - `cache_missed`: in a cache scenario, the origin saw more than one in a
   thousand of the window's requests.
 - `loadgen_saturated`: the load generator's vCPUs were under 10% idle, in a closed loop and
