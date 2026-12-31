@@ -483,6 +483,68 @@ let
           ];
         };
       };
+      forwards = {
+        module.imports = [
+          plain
+          {
+            services.upstreamer = {
+              openFirewall = false;
+              forwards = {
+                postgres = {
+                  listen = [
+                    "0.0.0.0:5432"
+                    "[::]:5432"
+                  ];
+                  to = [
+                    "10.0.0.5:5432"
+                    {
+                      address = "10.0.0.6:5432";
+                      weight = 2;
+                    }
+                  ];
+                  balance = "leastConnections";
+                };
+                ssh = {
+                  listen = [ "0.0.0.0:2222" ];
+                  to = "10.0.0.7:22";
+                  openFirewall = true;
+                };
+              };
+            };
+          }
+        ];
+        get = c: { inherit (settings c) forwards; } // ports c;
+        want = {
+          forwards = [
+            {
+              name = "postgres";
+              listen = [
+                "0.0.0.0:5432"
+                "[::]:5432"
+              ];
+              to = [
+                "10.0.0.5:5432"
+                {
+                  address = "10.0.0.6:5432";
+                  weight = 2;
+                }
+              ];
+              balance = "leastConnections";
+            }
+            {
+              name = "ssh";
+              listen = [ "0.0.0.0:2222" ];
+              to = "10.0.0.7:22";
+            }
+          ];
+          tcp = [ 2222 ];
+          expectTcp = [
+            80
+            2222
+            5432
+          ];
+        };
+      };
       metrics-off = {
         module = plain;
         get = c: { site = siteNamed "_metrics" c; } // ports c;
