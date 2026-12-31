@@ -232,12 +232,6 @@ impl Polled {
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.get_ref().as_fd()
     }
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        socket2::SockRef::from(self.fd.get_ref())
-            .local_addr()?
-            .as_socket()
-            .ok_or_else(|| io::ErrorKind::Unsupported.into())
-    }
     /// Ready once there is something to read, the end of the stream included. It says whether the
     /// peer has finished sending, so that all there is up to the end can be read at once.
     pub fn poll_received(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
@@ -252,51 +246,6 @@ impl Polled {
         // SAFETY: the kernel initialised `n` bytes of the spare capacity.
         unsafe { buf.set_len(buf.len() + n) };
         Poll::Ready(Ok(n))
-    }
-    pub fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.poll_writev(cx, &[IoSlice::new(buf)])
-    }
-    /// Ends the handshake of a connection that has nothing to send yet.
-    pub fn acknowledge(&self) {
-        #[cfg(any(target_os = "linux", target_os = "epitaph"))]
-        quick_ack(&socket2::SockRef::from(self.fd.get_ref()), true);
-    }
-    /// Tells the peer that nothing more is sent. It fails only once the connection is gone, which
-    /// reading finds out too.
-    pub fn finish(&self) {
-        let _ = socket2::SockRef::from(self.fd.get_ref()).shutdown(std::net::Shutdown::Write);
-    }
-    /// Whether the connection has failed, or ended both ways.
-    pub fn is_gone(&self) -> bool {
-        socket2::SockRef::from(self.fd.get_ref())
-            .peer_addr()
-            .is_err()
-    }
-    /// Lets the kernel find out that the peer has vanished while the connection is quiet.
-    pub fn keep_alive(&self) {
-        let _ = socket2::SockRef::from(self.fd.get_ref()).set_tcp_keepalive(&listen::keepalive());
-    }
-    /// Waits until the peer has received what was sent to it. It gives up on a connection that is
-    /// gone, and on a peer that has taken nothing for 10 seconds.
-    pub async fn delivered(&self) {
-        const PATIENCE: Duration = Duration::from_secs(10);
-        const LONGEST: Duration = Duration::from_millis(100);
-        let mut left = unsent(self.fd()).unwrap_or(0);
-        let (mut wait, mut stalled) = (Duration::from_millis(1), Duration::ZERO);
-        while left > 0 && stalled < PATIENCE && !self.is_gone() {
-            tokio::time::sleep(wait).await;
-            stalled += wait;
-            wait = LONGEST.min(wait * 2);
-            let now = unsent(self.fd()).unwrap_or(0);
-            if now < left {
-                stalled = Duration::ZERO;
-            }
-            left = now;
-        }
-    }
-    /// Closes the connection with a reset, which loses what the peer has not received yet.
-    pub fn reset(self) {
-        let _ = socket2::SockRef::from(self.fd.get_ref()).set_linger(Some(Duration::ZERO));
     }
     /// Whether a read may have stopped short at an urgent byte. Linux tells of one along with what
     /// is readable, so asking takes no system call. Elsewhere only another read can tell.
@@ -373,6 +322,68 @@ impl Polled {
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => Ok(()),
             other => other,
         }
+    }
+}
+
+/// What a connection is told and asked in the same way whether or not a queue serves it.
+impl Socket {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        socket2::SockRef::from(&self.fd())
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_writev(cx, &[IoSlice::new(buf)])
+    }
+
+    /// Ends the handshake of a connection that has nothing to send yet.
+    pub fn acknowledge(&self) {
+        #[cfg(any(target_os = "linux", target_os = "epitaph"))]
+        quick_ack(&socket2::SockRef::from(&self.fd()), true);
+    }
+
+    /// Tells the peer that nothing more is sent. It fails only once the connection is gone, which
+    /// reading finds out too.
+    pub fn finish(&self) {
+        let _ = self.shutdown_write();
+    }
+
+    /// Whether the connection has failed, or ended both ways.
+    pub fn is_gone(&self) -> bool {
+        socket2::SockRef::from(&self.fd()).peer_addr().is_err()
+    }
+
+    /// Lets the kernel find out that the peer has vanished while the connection is quiet.
+    pub fn keep_alive(&self) {
+        let _ = socket2::SockRef::from(&self.fd()).set_tcp_keepalive(&listen::keepalive());
+    }
+
+    /// Waits until the peer has received what was sent to it. It gives up on a connection that is
+    /// gone, and on a peer that has taken nothing for 10 seconds.
+    pub async fn delivered(&self) {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        const LONGEST: Duration = Duration::from_millis(100);
+        #[cfg(target_os = "epitaph")]
+        self.send_now();
+        let mut left = unsent(self.fd()).unwrap_or(0);
+        let (mut wait, mut stalled) = (Duration::from_millis(1), Duration::ZERO);
+        while left > 0 && stalled < PATIENCE && !self.is_gone() {
+            tokio::time::sleep(wait).await;
+            stalled += wait;
+            wait = LONGEST.min(wait * 2);
+            let now = unsent(self.fd()).unwrap_or(0);
+            if now < left {
+                stalled = Duration::ZERO;
+            }
+            left = now;
+        }
+    }
+
+    /// Closes the connection with a reset, which loses what the peer has not received yet.
+    pub fn reset(self) {
+        let _ = socket2::SockRef::from(&self.fd()).set_linger(Some(Duration::ZERO));
     }
 }
 

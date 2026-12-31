@@ -20,7 +20,7 @@ use crate::net::buf::BufPool;
 use crate::net::listen::{self, Inherited, Listener, SocketKind};
 use crate::net::quic::Endpoint;
 use crate::net::splice::Pipes;
-use crate::net::{Polled, Socket, Transport};
+use crate::net::{Socket, Transport};
 use crate::plan::{ListenerKey, ListenerKind, Plan, RegexId, ServerParams};
 use crate::proxy::pool::Pools;
 use crate::tls::{self, CertStore, TicketKeys};
@@ -1163,7 +1163,7 @@ async fn accepted<S>(
 async fn forward_loop(core: Rc<Core>, listener: Listener) {
     let key = listener.key;
     loop {
-        let (sock, remote) = accepted(&core, &listener, Polled::from_fd).await;
+        let (sock, remote) = accepted(&core, &listener, Socket::from_fd).await;
         let conn = core.track(key);
         tokio::task::spawn_local(crate::forward::tcp::serve(conn, sock, remote));
         next_turn().await;

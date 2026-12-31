@@ -1,6 +1,6 @@
 //! Moves bytes from one socket to another inside the kernel, through a pipe.
 
-use super::Polled;
+use super::Socket;
 use bytes::BytesMut;
 use std::io;
 use std::task::{Context, Poll};
@@ -141,7 +141,7 @@ mod linux {
         })
     }
 
-    impl Polled {
+    impl Socket {
         /// Moves received bytes into the empty `pipe` and says how many. After 0 only a read can
         /// tell why: nothing has come, the stream has ended, or an urgent byte is next, which
         /// `splice` never passes.
@@ -243,7 +243,7 @@ mod none {
         false
     }
 
-    impl Polled {
+    impl Socket {
         pub fn fill(&self, pipe: &mut Pipe) -> io::Result<usize> {
             match *pipe {}
         }

@@ -709,17 +709,37 @@ impl Queued {
     }
 
     pub async fn arrived(&self) -> io::Result<bool> {
-        poll_fn(|cx| {
-            self.served.with(|core, handle| {
-                let slot = core.slot(handle);
-                ready!(slot.poll_news(cx));
-                Poll::Ready(match slot.inbox.is_empty() {
-                    true => slot.end().map(|()| false),
-                    false => Ok(true),
-                })
+        poll_fn(|cx| self.poll_arrived(cx)).await
+    }
+
+    fn poll_arrived(&self, cx: &Context<'_>) -> Poll<io::Result<bool>> {
+        self.served.with(|core, handle| {
+            let slot = core.slot(handle);
+            ready!(slot.poll_news(cx));
+            Poll::Ready(match slot.inbox.is_empty() {
+                true => slot.end().map(|()| false),
+                false => Ok(true),
             })
         })
-        .await
+    }
+
+    /// Sends on what has arrived for `from`, once there is room for it. Says how much that was, and
+    /// how it went. Nothing is left to send once the stream has ended.
+    pub fn poll_pass_on(
+        &self,
+        cx: &Context<'_>,
+        from: &Queued,
+    ) -> Poll<io::Result<(usize, io::Result<()>)>> {
+        if !ready!(from.poll_arrived(cx))? {
+            return Poll::Ready(Ok((0, Ok(()))));
+        }
+        let room = ready!(self.served.poll_room(cx));
+        let lent = from.lent().expect("it has arrived");
+        let len = lent.len();
+        if room.is_ok() {
+            self.give(lent);
+        }
+        Poll::Ready(Ok((len, room)))
     }
 
     pub fn lent(&self) -> Option<Lent> {
@@ -935,6 +955,46 @@ impl Socket {
         }
     }
 
+    pub fn poll_received(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        match self {
+            Socket::Polled(polled) => polled.poll_received(cx),
+            Socket::Queued(queued) => queued.served.with(|core, handle| {
+                let slot = core.slot(handle);
+                ready!(slot.poll_news(cx));
+                Poll::Ready(Ok(slot.has_ended))
+            }),
+        }
+    }
+
+    pub fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut BytesMut) -> Poll<io::Result<usize>> {
+        match self {
+            Socket::Polled(polled) => polled.poll_recv(cx, buf),
+            Socket::Queued(queued) => {
+                let count = ready!(queued.poll_read(cx, buf.spare_capacity_mut()))?;
+                // SAFETY: `count` bytes of the spare capacity were written.
+                unsafe { buf.set_len(buf.len() + count) };
+                Poll::Ready(Ok(count))
+            }
+        }
+    }
+
+    pub fn try_send(&self, buf: &[u8], more: bool) -> io::Result<usize> {
+        match self {
+            Socket::Polled(polled) => polled.try_send(buf, more),
+            Socket::Queued(queued) => queued.try_write(buf),
+        }
+    }
+
+    /// Hands the kernel what was sent so far, so that it can say how much of it is on its way.
+    pub(super) fn send_now(&self) {
+        if let Socket::Queued(queued) = self {
+            queued.served.with(|core, _| {
+                core.turn();
+                core.schedule();
+            });
+        }
+    }
+
     pub(super) fn shutdown_write(&self) -> io::Result<()> {
         match self {
             Socket::Polled(polled) => polled.shutdown_write(),
@@ -951,7 +1011,9 @@ impl Socket {
         }
     }
 
-    fn leave_queue(&mut self, received: &mut BytesMut) -> io::Result<()> {
+    /// Makes the connection one that the reactor watches, for another process to take over. What
+    /// arrived so far goes to `received`.
+    pub fn leave_queue(&mut self, received: &mut BytesMut) -> io::Result<()> {
         let Socket::Queued(queued) = self else {
             return Ok(());
         };
@@ -972,7 +1034,9 @@ impl Socket {
                     break;
                 }
             }
-        });
+            // The socket would only say that the stream has ended.
+            core.slot(handle).end()
+        })?;
         *self = Socket::Polled(polled);
         CORE.with_borrow_mut(|core| core.as_mut().map(Core::turn));
         Ok(())
@@ -1301,6 +1365,19 @@ mod tests {
                 writer.join().unwrap();
                 assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
             }
+        });
+    }
+
+    #[test]
+    fn a_connection_that_failed_says_so_when_it_leaves_the_queue() {
+        on_a_core(async {
+            let (mut sock, peer) = pair().await;
+            SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            let left = sock.leave_queue(&mut BytesMut::new());
+            assert_eq!(left.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
         });
     }
 

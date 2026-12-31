@@ -1,4 +1,4 @@
-use crate::net::Polled;
+use crate::net::Socket;
 use crate::net::buf::LARGE;
 use crate::net::splice::{self, Pipe};
 use crate::proxy::timer::Deadline;
@@ -70,8 +70,8 @@ impl Flow {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        from: &Polled,
-        to: &Polled,
+        from: &Socket,
+        to: &Socket,
         core: &Core,
         taken: &Cell<u64>,
         back: Stage,
@@ -117,7 +117,7 @@ impl Flow {
     fn poll_deliver(
         &mut self,
         cx: &mut Context<'_>,
-        to: &Polled,
+        to: &Socket,
         core: &Core,
     ) -> Poll<io::Result<()>> {
         if let Some(pipe) = &mut self.pipe {
@@ -159,10 +159,18 @@ impl Flow {
     fn poll_take(
         &mut self,
         cx: &mut Context<'_>,
-        from: &Polled,
-        to: &Polled,
+        from: &Socket,
+        to: &Socket,
         core: &Core,
     ) -> Poll<io::Result<usize>> {
+        #[cfg(target_os = "epitaph")]
+        if let (Some(from), Some(to)) = (from.queued(), to.queued()) {
+            let (n, sent) = ready!(to.poll_pass_on(cx, from))?;
+            if let Err(error) = sent {
+                self.give_up(&error);
+            }
+            return Poll::Ready(Ok(n));
+        }
         let finished = ready!(from.poll_received(cx))?;
         if self.bulk
             && let Some(mut pipe) = core.pipes.take()
@@ -215,8 +223,8 @@ impl Flow {
 
 /// A client's connection and the origin's, with what is on its way between them.
 pub(crate) struct Link {
-    pub client: Polled,
-    pub origin: Polled,
+    pub client: Socket,
+    pub origin: Socket,
     pub to_origin: Flow,
     pub to_client: Flow,
     /// Whether the origin knows that the connection is open.
@@ -239,7 +247,7 @@ pub(crate) enum End<P> {
 }
 
 impl Link {
-    pub fn new(client: Polled, origin: Polled, to_origin: Flow, idle: Option<Idle>) -> Link {
+    pub fn new(client: Socket, origin: Socket, to_origin: Flow, idle: Option<Idle>) -> Link {
         let mut watch = Deadline::default();
         watch.set(idle.map(|idle| idle.left));
         Link {
@@ -325,7 +333,7 @@ impl Link {
             while check.poll_expired(cx).is_ready() {
                 if !std::mem::replace(&mut lasts, true) {
                     origin.keep_alive();
-                } else if finished.is_some_and(Polled::is_gone) {
+                } else if finished.is_some_and(Socket::is_gone) {
                     return Poll::Ready(End::Broken);
                 }
                 check.set(finished.map(|_| CHECK));
@@ -335,10 +343,17 @@ impl Link {
         .await
     }
 
+    /// Takes both connections off the core's queue. What had arrived is held.
+    #[cfg(target_os = "epitaph")]
+    pub fn leave_queue(&mut self) -> io::Result<()> {
+        self.client.leave_queue(&mut self.to_origin.held)?;
+        self.origin.leave_queue(&mut self.to_client.held)
+    }
+
     /// Closes both connections after a failure, once each end has what was sent to it. An end that
     /// was not told that nothing more comes is reset, as a direct connection would have been.
     pub async fn abort(self) {
-        let close = async |sock: Polled, flow: Flow| {
+        let close = async |sock: Socket, flow: Flow| {
             sock.delivered().await;
             if flow.stage != Stage::Closed {
                 sock.reset();
@@ -363,12 +378,12 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio::time::Instant;
 
-    async fn pair() -> (Polled, TcpStream) {
+    async fn pair() -> (Socket, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap());
         let (ours, peer) = tokio::join!(listener.accept(), peer);
         let ours = ours.unwrap().0.into_std().unwrap();
-        (Polled::from_fd(ours.into()).unwrap(), peer.unwrap())
+        (Socket::from_fd(ours.into()).unwrap(), peer.unwrap())
     }
 
     #[tokio::test(start_paused = true)]
@@ -396,7 +411,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (client, _client_peer) = pair().await;
             let started = Instant::now();
-            let origin = Polled::connect(listener.local_addr().unwrap());
+            let origin = Socket::connect(listener.local_addr().unwrap());
             let mut link = Link::new(client, origin.await.unwrap(), Flow::default(), None);
             let bytes = Bytes::default();
             let never = pin!(None::<Pending<()>>);
