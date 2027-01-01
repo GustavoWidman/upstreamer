@@ -1,3 +1,4 @@
+mod arrivals;
 pub(crate) mod control;
 pub(crate) mod handover;
 #[cfg(any(test, feature = "internals"))]
@@ -26,6 +27,7 @@ use crate::plan::{ListenerKey, ListenerKind, Plan, RegexId, ServerParams};
 use crate::proxy::pool::Pools;
 use crate::tls::{self, CertStore, TicketKeys};
 use crate::upstream::Upstreams;
+use arrivals::{Arrival, Arrivals, Seat, Since};
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::SocketAddr;
@@ -362,6 +364,8 @@ pub(crate) struct Core {
     pub keep_alive: Cell<bool>,
     pub closing_idle: Cell<bool>,
     idle_close_started: Notify,
+    arrivals: Arrivals,
+    receiving: RefCell<Option<JoinHandle<()>>>,
     conns: Cell<usize>,
     rested: Cell<usize>,
     conns_closed: Notify,
@@ -372,11 +376,11 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    fn new(index: usize, generation: &Generation) -> Rc<Core> {
+    fn new(arrivals: Arrivals, generation: &Generation) -> Rc<Core> {
         let retired = Rc::default();
         Rc::new_cyclic(|this| Core {
             this: this.clone(),
-            index,
+            index: arrivals.index(),
             snapshot: RefCell::new(CoreSnapshot::new(generation, None, &retired)),
             regex: RefCell::new(RegexCaches::for_plan(&generation.plan)),
             catalog: RefCell::default(),
@@ -400,6 +404,8 @@ impl Core {
             keep_alive: Cell::new(true),
             closing_idle: Cell::new(false),
             idle_close_started: Notify::new(),
+            arrivals,
+            receiving: RefCell::default(),
             conns: Cell::new(0),
             conns_closed: Notify::new(),
             tunnels: handover::moving::Outbound::default(),
@@ -436,7 +442,9 @@ impl Core {
         if let Some(cache) = new.cache.as_ref().filter(is_new) {
             tokio::task::spawn_local(keep(cache.clone()));
         }
-        self.sync_listeners(&new).await
+        let failures = self.sync_listeners(&new).await;
+        self.arrivals.installed(new.plan.generation);
+        failures
     }
     async fn sync_listeners(self: &Rc<Self>, snap: &CoreSnapshot) -> Vec<BindFailure> {
         let hold = self.hold.get();
@@ -555,11 +563,45 @@ impl Core {
         Ok(())
     }
     fn accept_on(self: &Rc<Self>, listener: Listener) -> JoinHandle<()> {
+        tokio::task::spawn_local(accept_loop(self.clone(), listener))
+    }
+    /// Serves a connection that is to stay on this core.
+    fn take(self: &Rc<Self>, arrival: Arrival) {
+        let Arrival { key, sock, remote } = arrival;
+        let since = Some(self.arrivals.arrived());
+        self.opened(key);
         let core = self.clone();
-        match listener.key.kind {
-            ListenerKind::Tcp => tokio::task::spawn_local(forward_loop(core, listener)),
-            _ => tokio::task::spawn_local(accept_loop(core, listener)),
-        }
+        let scheme = match key.kind {
+            ListenerKind::Tcp => {
+                let conn = ConnGuard { core, key, since };
+                let Some(sock) = self.registered(sock, remote) else {
+                    return;
+                };
+                tokio::task::spawn_local(crate::forward::tcp::serve(conn, sock, remote));
+                return;
+            }
+            ListenerKind::Https => Scheme::Https,
+            _ => Scheme::Http,
+        };
+        let info = ConnInfo {
+            remote,
+            scheme,
+            proto: Proto::H1,
+            listener: key,
+        };
+        let conn = Accepted { core, info, since };
+        let Some(sock) = self.registered(sock, remote) else {
+            return;
+        };
+        match scheme {
+            Scheme::Http => tokio::task::spawn_local(cleartext(conn, sock)),
+            Scheme::Https => tokio::task::spawn_local(tls(conn, sock)),
+        };
+    }
+    fn registered(&self, sock: OwnedFd, remote: SocketAddr) -> Option<Socket> {
+        let sock = Socket::from_fd(sock);
+        sock.inspect_err(|e| warning!("core {}: a connection of {remote}: {e}", self.index))
+            .ok()
     }
     async fn pause(self: &Rc<Self>) {
         self.keep_alive.set(false);
@@ -656,13 +698,16 @@ impl Core {
         ConnGuard {
             core: self.clone(),
             key,
+            since: None,
         }
     }
+    #[cfg(any(test, feature = "internals"))]
     pub(crate) fn accept(self: &Rc<Self>, info: ConnInfo) -> Accepted {
         self.opened(info.listener);
         Accepted {
             core: self.clone(),
             info,
+            since: None,
         }
     }
     pub(crate) fn opened(&self, key: ListenerKey) {
@@ -691,6 +736,10 @@ impl Core {
             table.leave(self);
         }
         close(listeners).await;
+        let receiving = self.receiving.take();
+        if let Some(receiving) = receiving {
+            let _ = receiving.await;
+        }
         for table in tables {
             table.rest(self);
         }
@@ -795,22 +844,30 @@ async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) 
 pub(crate) struct ConnGuard {
     pub core: Rc<Core>,
     pub key: ListenerKey,
+    since: Option<Since>,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.core.closed(self.key);
+        if let Some(since) = self.since {
+            self.core.arrivals.left(since);
+        }
     }
 }
 
 pub(crate) struct Accepted {
     pub core: Rc<Core>,
     pub info: ConnInfo,
+    since: Option<Since>,
 }
 
 impl Drop for Accepted {
     fn drop(&mut self) {
         self.core.closed(self.info.listener);
+        if let Some(since) = self.since {
+            self.core.arrivals.left(since);
+        }
     }
 }
 
@@ -847,14 +904,15 @@ pub(crate) fn spawn_workers_with(
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let mut workers = Vec::with_capacity(cpus.len());
     let mut failure = None;
-    for (index, &cpu) in cpus.iter().enumerate() {
+    let seats = arrivals::seats(cpus.len(), initial.plan.generation);
+    for (seat, &cpu) in seats.into_iter().zip(cpus) {
         let (tx, rx) = mpsc::unbounded_channel();
         let initial = initial.clone();
         let ready = ready_tx.clone();
         let inherited = shares.next().unwrap_or_default();
         let spawned = std::thread::Builder::new()
-            .name(format!("upstreamer-core-{index}"))
-            .spawn(move || worker_main(index, cpu, rx, initial, inherited, hold, ready));
+            .name(format!("upstreamer-core-{}", seat.index()))
+            .spawn(move || worker_main(seat, cpu, rx, initial, inherited, hold, ready));
         match spawned {
             Ok(thread) => workers.push(Worker { thread, tx }),
             Err(e) => {
@@ -930,7 +988,7 @@ pub(crate) fn join(workers: Vec<Worker>) {
 }
 
 fn worker_main(
-    index: usize,
+    seat: Seat,
     cpu: usize,
     rx: mpsc::UnboundedReceiver<ToCore>,
     initial: Arc<Generation>,
@@ -938,6 +996,7 @@ fn worker_main(
     hold: Hold,
     ready: std::sync::mpsc::Sender<Result<(), StartError>>,
 ) {
+    let index = seat.index();
     if let Err(e) = pin(cpu) {
         warning!("core {index}: cannot pin to cpu {cpu}: {e}");
     }
@@ -959,7 +1018,8 @@ fn worker_main(
         local.spawn_local(crate::net::queue::drive());
     }
     local.block_on(&runtime, async move {
-        let core = Core::new(index, &initial);
+        let (arrivals, inbox) = seat.take();
+        let core = Core::new(arrivals, &initial);
         // The thread's own pools exist from the start: their first use registers their
         // destructors, which allocates, and the tick that trims them must not be that use.
         crate::net::trim_pools();
@@ -986,6 +1046,8 @@ fn worker_main(
         if let Some(cache) = &core.snapshot().cache {
             tokio::task::spawn_local(keep(cache.clone()));
         }
+        let receiving = tokio::task::spawn_local(receive(core.clone(), inbox));
+        core.receiving.replace(Some(receiving));
         let ended = Rc::new(Ended::default());
         tokio::task::spawn_local(control(core, rx, ended.clone()));
         ended.wait().await;
@@ -1116,6 +1178,7 @@ async fn tick(core: Rc<Core>) {
     loop {
         every.tick().await;
         core.clock.tick();
+        core.arrivals.tick();
         core.release_unused();
         core.access.flush();
         let dropped = core.access.take_dropped();
@@ -1150,55 +1213,47 @@ async fn next_turn() {
     tokio::task::yield_now().await;
 }
 
-async fn accepted<S>(
-    core: &Core,
-    listener: &Listener,
-    wrap: fn(OwnedFd) -> io::Result<S>,
-) -> (S, SocketAddr) {
-    let addr = listener.key.addr;
+async fn accepted(core: &Core, listener: &Listener) -> Arrival {
+    let key = listener.key;
     loop {
-        match listener.accept(wrap).await {
-            Ok(accepted) => return accepted,
+        match listener.accept(Ok).await {
+            Ok((sock, remote)) => return Arrival { key, sock, remote },
             Err(e) if out_of_resources(&e) => {
                 if core.upstreams.shed() {
                     continue;
                 }
-                warning!("core {}: accept on {addr}: {e}", core.index);
+                warning!("core {}: accept on {}: {e}", core.index, key.addr);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(e) => debug!("core {}: accept on {addr}: {e}", core.index),
+            Err(e) => debug!("core {}: accept on {}: {e}", core.index, key.addr),
         }
     }
 }
 
-async fn forward_loop(core: Rc<Core>, listener: Listener) {
-    let key = listener.key;
+async fn accept_loop(core: Rc<Core>, listener: Listener) {
     loop {
-        let (sock, remote) = accepted(&core, &listener, Socket::from_fd).await;
-        let conn = core.track(key);
-        tokio::task::spawn_local(crate::forward::tcp::serve(conn, sock, remote));
+        let arrival = accepted(&core, &listener).await;
+        if let Some(arrival) = core.arrivals.deal(arrival) {
+            core.take(arrival);
+        }
         next_turn().await;
     }
 }
 
-async fn accept_loop(core: Rc<Core>, listener: Listener) {
-    let key = listener.key;
+/// Serves what other cores give this one, until it drains and has served what they gave before.
+async fn receive(core: Rc<Core>, mut inbox: mpsc::UnboundedReceiver<Arrival>) {
     loop {
-        let (sock, remote) = accepted(&core, &listener, Socket::from_fd).await;
-        let info = ConnInfo {
-            remote,
-            scheme: match key.kind {
-                ListenerKind::Https => Scheme::Https,
-                _ => Scheme::Http,
-            },
-            proto: Proto::H1,
-            listener: key,
+        if core.draining.get() {
+            inbox.close();
+        }
+        let next = tokio::select! {
+            next = inbox.recv() => next,
+            () = core.until_drain(), if !core.draining.get() => continue,
         };
-        let conn = core.accept(info);
-        match info.scheme {
-            Scheme::Http => tokio::task::spawn_local(cleartext(conn, sock)),
-            Scheme::Https => tokio::task::spawn_local(tls(conn, sock)),
+        let Some(arrival) = next else {
+            return;
         };
+        core.take(arrival);
         next_turn().await;
     }
 }
@@ -1402,7 +1457,7 @@ pub(crate) mod testing {
     }
 
     pub fn core(generation: &Generation) -> Rc<Core> {
-        Core::new(0, generation)
+        Core::new(Arrivals::alone(generation.plan.generation), generation)
     }
 
     pub fn generation(generation: u64, addrs: &[SocketAddr]) -> Arc<Generation> {
@@ -1609,6 +1664,25 @@ mod tests {
             );
         }
         assert_eq!(per_core.iter().sum::<u64>(), 400);
+    }
+
+    #[test]
+    fn open_connections_are_even_over_the_cores() {
+        let cpu = allowed_cpus()[0];
+        let addr = free_addr();
+        let workers = spawn_workers(&[cpu, cpu], generation(1, &[addr])).unwrap();
+        let open: Vec<_> = (0..101)
+            .map(|_| {
+                let mut conn = connect(addr);
+                assert_eq!(get(&mut conn).unwrap(), 1);
+                conn
+            })
+            .collect();
+        let [first, second] = [0, 1].map(|core| served(addr.port(), core).requests);
+        assert_eq!(first + second, 101);
+        assert!(first.abs_diff(second) <= 5, "{first} and {second}");
+        drop(open);
+        stop(workers, Instant::now());
     }
 
     #[cfg(any(target_os = "linux", target_os = "epitaph"))]
@@ -2233,7 +2307,7 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
-            let core = Core::new(0, &first);
+            let core = Core::new(Arrivals::alone(1), &first);
             assert!(core.install(&first).await.is_empty());
             core.regex.borrow_mut().get(&first.plan, RegexId(0));
             let caches = core.regex.borrow().caches.as_ptr();
