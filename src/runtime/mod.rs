@@ -2,6 +2,7 @@ pub(crate) mod control;
 pub(crate) mod handover;
 #[cfg(any(test, feature = "internals"))]
 pub mod harness;
+mod image;
 pub(crate) mod reload;
 pub(crate) mod slots;
 

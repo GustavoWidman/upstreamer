@@ -135,6 +135,7 @@ command line.
 | `src/descriptors.rs` | the limit on open files, and the kernel's table of them grown before it is needed |
 | `src/runtime/mod.rs` | cores, generations, snapshots |
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
+| `src/runtime/image.rs` | on Linux, unmaps the program's code and constants after a start or a reload, so that only what serves comes back |
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
 | `src/runtime/handover/channel.rs` | the channel a tunnel is sent on, a Unix stream socket between a core of each process: one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
 | `src/runtime/handover/moving.rs` | tunnels that move during a handover, on the core that sends one and on the core that takes it |
