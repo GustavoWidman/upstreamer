@@ -28,7 +28,7 @@ let
           cert = "missing.pem";
           key = "missing.key";
           redirectHttp = false;
-          http3 = false;
+          http3 = true;
         };
         routes = [ { proxy = "http://127.0.0.1:8000"; } ];
       }
@@ -38,6 +38,12 @@ let
         name = "tcp";
         listen = [ "0.0.0.0:8090" ];
         to = "127.0.0.1:8000";
+      }
+      {
+        name = "udp";
+        protocol = "udp";
+        listen = [ "0.0.0.0:8091" ];
+        to = "127.0.0.1:8443";
       }
     ];
   };
@@ -58,8 +64,9 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
     requiredSystemFeatures = [ "kvm" ];
     nativeBuildInputs = [
       machine
-      pkgs.curl
-      pkgs.nghttp2
+      # Without the development files, whose h2load speaks no HTTP/3.
+      (lib.getBin pkgs.curl)
+      (pkgs.nghttp2.override { enableHttp3 = true; })
     ];
   }
   ''
@@ -75,7 +82,7 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
 
     touch console
     epitaph-machine root -smp 2 -m 1024 \
-      -netdev user,id=net,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp:127.0.0.1:8090-:8090 \
+      -netdev user,id=net,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8443-:8443,hostfwd=tcp:127.0.0.1:8090-:8090,hostfwd=udp:127.0.0.1:8091-:8091 \
       -device virtio-net-pci,netdev=net > console &
     qemu=$!
     trap 'kill $qemu || true' EXIT
@@ -117,6 +124,10 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
     load 10000 -c16 -m8 https://localhost:8443/1024
     load 20000 -c32 --h1 http://127.0.0.1:8090/1024
     load 50 -c4 --h1 http://127.0.0.1:8090/8388608
+    # The forward for UDP leads to the HTTP/3 site.
+    h3() { load "$@" --sni=localhost -H ':authority: localhost' --alpn-list=h3; }
+    h3 10000 -c8 -m4 https://127.0.0.1:8091/1024
+    h3 20 -c2 https://127.0.0.1:8091/8388608
     ! grep -i panic console || fail "the kernel or upstreamer panicked"
     cp console $out
   ''
