@@ -43,9 +43,17 @@ const FIRST_STREAMS: u32 = 100;
 /// that a client opens to see that unknown ones are ignored (section 6.2.3).
 const UNIDIRECTIONAL_STREAMS: u32 = 8;
 
+/// The bytes a connection may send before the first acknowledgement: 32 datagrams, as quic-go and
+/// QUICHE allow. RFC 9002 section 7.2 recommends ten, and the median page then takes a round
+/// trip more.
+const FIRST_WINDOW: u64 = 32 * 1200;
+
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
+    let mut congestion = quinn_proto::congestion::CubicConfig::default();
+    congestion.initial_window(FIRST_WINDOW);
     let mut transport = quinn_proto::TransportConfig::default();
     transport
+        .congestion_controller_factory(Arc::new(congestion))
         .max_concurrent_bidi_streams(server.max_h3_streams.min(FIRST_STREAMS).into())
         .max_concurrent_uni_streams(UNIDIRECTIONAL_STREAMS.into())
         .max_idle_timeout(quinn_proto::IdleTimeout::try_from(server.keep_alive).ok())

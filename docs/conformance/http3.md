@@ -1,6 +1,6 @@
 # HTTP/3 conformance
 
-This page lists what RFC 9114 (HTTP/3), RFC 9204 (QPACK), RFC 9000 and RFC 9001 (QUIC and its TLS), RFC 7838 (`Alt-Svc`), RFC 8470 (early data) and RFC 9218 (priorities) require of upstreamer as an HTTP/3 server, and what shows it holds.
+This page lists what RFC 9114 (HTTP/3), RFC 9204 (QPACK), RFC 9000, RFC 9001 and RFC 9002 (QUIC, its TLS and its congestion control), RFC 7838 (`Alt-Svc`), RFC 8470 (early data) and RFC 9218 (priorities) require of upstreamer as an HTTP/3 server, and what shows it holds.
 
 upstreamer serves HTTP/3 with quinn-proto 0.11 (QUIC, without IO), rustls (TLS 1.3), a driver of its own that reads, sends and keeps the timers (`src/net/quic.rs`), and an HTTP/3 layer of its own on the streams. quinn-proto builds from the commit of quinn's 0.11.x branch `Cargo.toml` names. The HTTP/3 layer is `src/proto/h3`:
 
@@ -128,9 +128,9 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 | §4.5.4, §4.5.6 a field line that came with the 'N' bit set is forwarded as a literal with it set | MUST | covered | in heads and trailers, whether it came over QPACK or as a never-indexed literal of HPACK. `lib::proto::qpack::tests::a_field_that_no_table_may_hold_is_a_literal_that_says_so`, `lib::proto::h3::tests::a_response_head_passes_on_its_end_to_end_fields`, `lib::proto::h3::harness::tests::a_trailer_that_no_table_may_hold_stays_one_in_a_response` |
 | §4.4.3 "An encoder that receives an Increment field equal to zero ... MUST treat this as a connection error of type QPACK_DECODER_STREAM_ERROR." | MUST | covered | any instruction but a Stream Cancellation closes the connection with QPACK_DECODER_STREAM_ERROR. Same test; h3spec: "MUST send QPACK_DECODER_STREAM_ERROR if Insert Count Increment is 0". |
 
-## RFC 9000 and RFC 9001: QUIC as upstreamer configures it
+## RFC 9000, RFC 9001 and RFC 9002: QUIC as upstreamer configures it
 
-Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams` (128 unless configured) or 100, whichever is less. Once more than 50 requests are open at the same time, the client is allowed all of `limits.maxStreams`. `initial_max_streams_uni` is 8: the control stream, QPACK's two, and room for streams of unknown types (RFC 9114 §6.2.3). `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The rest are quinn's defaults.
+Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams` (128 unless configured) or 100, whichever is less. Once more than 50 requests are open at the same time, the client is allowed all of `limits.maxStreams`. `initial_max_streams_uni` is 8: the control stream, QPACK's two, and room for streams of unknown types (RFC 9114 §6.2.3). `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The first congestion window is 32 datagrams. The rest are quinn's defaults.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
@@ -149,6 +149,7 @@ Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPO
 | §10.3 "An endpoint MAY send a Stateless Reset in response to receiving a packet that it cannot associate with an active connection." | MAY | covered | `a_packet_of_a_connection_the_proxy_closed_draws_a_stateless_reset` (tests/e2e_h3.rs): a client that missed the close ends its connection on the reset. A reset needs the connection ID to be one this process issued, so a packet of a connection from before a restart draws none, and its client waits for its idle timeout. |
 | §10.3.1 "servers MUST NOT generate a stateless reset if a connection with the corresponding connection ID could be active on any endpoint using the same static key" | MUST | untested | each core's endpoint draws its own reset key (`Endpoint::new`, `src/net/quic.rs`) and answers no packet whose connection ID it did not issue (`CoreCids::validate`, `src/net/quic/steer.rs`). A packet of another core's connection goes to that core, so the reset for an ID comes from the one endpoint that would have its connection. |
 | §14.3 path MTU discovery above the 1200 bytes of §14.1; §14.4, RFC 8899 §4.3 a path that stops carrying the size found | SHOULD | covered | quinn's discovery with its defaults: it probes up to 1452 bytes and falls back to 1200 when datagrams above that are lost in a row. `the_datagram_size_follows_what_the_path_carries` (tests/e2e_h3.rs): a megabyte each way once the path carries 1300 bytes at most. |
+| RFC 9002 §7.2 "Endpoints SHOULD use an initial congestion window of ten times the maximum datagram size (max_datagram_size), while limiting the window to the larger of 14,720 bytes or twice the maximum datagram size." | SHOULD | deviation | a connection starts with 32 datagrams of 1,200 bytes, as with quic-go and QUICHE. At a 40 ms round trip the mean page visit takes 158 ms and not 193, and over 2 to 50 Mbit/s with small buffers no page takes longer. `a_connection_starts_with_a_window_of_32_datagrams` (`src/net/quic/tests.rs`) |
 
 ## 0-RTT: RFC 9001 §4.6, RFC 8470
 
