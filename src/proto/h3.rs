@@ -48,6 +48,10 @@ const UNIDIRECTIONAL_STREAMS: u32 = 8;
 /// trip more.
 const FIRST_WINDOW: u64 = 32 * 1200;
 
+/// The request bodies a connection may have waiting for their origins, as over HTTP/2. quinn sets
+/// no bound of its own past the 1.25 MB of each stream.
+const UPLOADS: u32 = 4 << 20;
+
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
     let mut congestion = quinn_proto::congestion::CubicConfig::default();
     congestion.initial_window(FIRST_WINDOW);
@@ -56,6 +60,7 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConf
         .congestion_controller_factory(Arc::new(congestion))
         .max_concurrent_bidi_streams(server.max_h3_streams.min(FIRST_STREAMS).into())
         .max_concurrent_uni_streams(UNIDIRECTIONAL_STREAMS.into())
+        .receive_window(UPLOADS.into())
         .max_idle_timeout(quinn_proto::IdleTimeout::try_from(server.keep_alive).ok())
         // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
         // otherwise advertise max_datagram_frame_size and buffer what a client sends.
