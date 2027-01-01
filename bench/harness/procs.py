@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -314,12 +315,16 @@ class Finished:
 
 
 def run_pinned(
-    argv: list[str], cpus: tuple[int, ...], log: Path, cwd: Path | None = None
+    argv: list[str], cpus: tuple[int, ...], log: Path, cwd: Path | None = None,
+    ready: tuple[str, Callable[[], object]] | None = None,
 ) -> Finished:
     """Run a short-lived process (a load generator) pinned to `cpus`.
 
     CPU time comes from wait4's rusage, which covers every thread of the
     process, so no cgroup is needed for a single-process tool.
+
+    With `ready`, a line and a function, the process prepares itself, prints the line and waits for
+    one on its standard input. The function runs in between, and time and CPU time count from there.
     """
     with log.open("ab") as out:
         start = time.monotonic()
@@ -327,14 +332,38 @@ def run_pinned(
             ["taskset", "-c", cpulist(cpus), *argv],
             stdout=out,
             stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if ready else subprocess.DEVNULL,
             cwd=cwd,
         )
+        prepared = 0.0
+        if ready:
+            with proc.stdin:
+                line, begin = ready
+                if _says(proc.pid, log, line):
+                    begin()
+                    prepared = _cpu_seconds(proc.pid)
+                    start = time.monotonic()
+                    proc.stdin.write(b"\n")
         _, status, usage = os.wait4(proc.pid, 0)
         proc.returncode = os.waitstatus_to_exitcode(status)
         return Finished(
             proc.returncode,
-            usage.ru_utime + usage.ru_stime,
+            usage.ru_utime + usage.ru_stime - prepared,
             time.monotonic() - start,
             usage.ru_maxrss * 1024,
         )
+
+
+def _says(pid: int, log: Path, line: str) -> bool:
+    """Wait until the process has printed `line`, or has ended without."""
+    while line.encode() not in log.read_bytes():
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def _cpu_seconds(pid: int) -> float:
+    """The CPU time a running process has used, all of its threads together."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")

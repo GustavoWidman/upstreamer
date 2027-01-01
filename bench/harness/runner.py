@@ -42,6 +42,7 @@ from .scenarios import (
     STATIC_FILE,
     Endpoint,
     Feature,
+    Protocol,
     Scenario,
 )
 from .schedule import IDLE_RUN_S, micro_s
@@ -244,8 +245,8 @@ def probe(
     if scenario.loadgen == FORWARD_LOAD:
         argv = loadgen.forward_argv(scenario, host, port, 1, 0.1, clients=1, arrivals=100)
         return probe_load(scenario, FORWARD_LOAD, argv, workdir, net)
-    if scenario.websocket:
-        argv = loadgen.messages_argv(scenario, host, port, tuple(os.sched_getaffinity(0))[:1], 0.1, connections=1)
+    if scenario.client_load and scenario.protocol is Protocol.H1:
+        argv = loadgen.client_argv(scenario, host, port, tuple(os.sched_getaffinity(0))[:1], 0.1, connections=1)
         return probe_load(scenario, CLIENT_LOAD, argv, workdir, net)
     slow = probe_transfer_s(scenario, net)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
@@ -648,26 +649,31 @@ class Runner:
             run_pinned(warm.command, lg_cpus, warm.output, cwd=run_dir)
         assert self.origin
         main = loadgen.plan(sc, lg_cpus, spec.duration_s, run_dir, "measure", spec.rate, port, **where)
-        net_before = self.net.counters()
-        o_before = self.origin.stats()
-        o_cpu0 = self.origin.scope.cpu_seconds()
-        p_cpu0 = scope.cpu_seconds() if scope else 0.0
-        snap0 = CpuSnapshot.take()
+
+        def read() -> tuple:
+            return (self.net.counters(), self.origin.stats(), self.origin.scope.cpu_seconds(),
+                    scope.cpu_seconds() if scope else 0.0, CpuSnapshot.take())
+
+        before = [] if sc.opens_first else [read()]
+        ready = (loadgen.LOAD_READY, lambda: before.append(read())) if sc.opens_first else None
         scraper = Scraper(spec.server, run_dir, self.net) if Feature.METRICS in sc.features else None
         if scope:
             with MemorySampler(scope) as mem:
                 if scraper:
                     scraper.start()
-                fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir)
+                fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir, ready=ready)
         else:
             mem = None
-            fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir)
+            fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir, ready=ready)
         if scraper:
             scraper.stop()
         snap1 = CpuSnapshot.take()
         p_cpu1 = scope.cpu_seconds() if scope else 0.0
         o_cpu1 = self.origin.scope.cpu_seconds()
         o_after = self.origin.stats()
+        if not before:
+            raise RuntimeError(f"the load ended before it began: {main.output.read_text(errors='replace')[-2000:]}")
+        net_before, o_before, o_cpu0, p_cpu0, snap0 = before[0]
         net_window, net_flags = self.net.window(net_before, self.net.counters())
         result = main.parse()
         window = snap1.at - snap0.at

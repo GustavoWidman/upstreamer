@@ -1,24 +1,15 @@
-//! WebSocket over TLS (RFC 6455): a client whose messages come back as they are, and the closed
-//! loop of many of them. bench-origin's `/echo` is the far end.
-//!
-//! The load prints `BENCH_MESSAGES {json}`. Every echo is compared with what was sent, whose first
-//! bytes count the connection's messages, so an answer to another one is no answer.
+//! WebSocket over TLS (RFC 6455): a client whose messages come back as they are. bench-origin's
+//! `/echo` is the far end.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
 
 use base64::Engine;
 use boring::ssl::SslConnector;
-use hdrhistogram::Histogram;
-use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::dist::mix;
-use crate::replay::tls_connector;
 use crate::sys;
-use crate::trace::Protocol;
 
 pub type Failure = &'static str;
 
@@ -84,12 +75,30 @@ fn write_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: [u8; 4]) {
     out.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
 }
 
+pub type Tls = tokio_boring::SslStream<BufReader<TcpStream>>;
+
 pub struct WebSocket {
-    io: tokio_boring::SslStream<BufReader<TcpStream>>,
+    io: Tls,
     /// What was read and not yet used.
     read: Vec<u8>,
     out: Vec<u8>,
     masks: u64,
+}
+
+/// A connection to `target` with TLS and HTTP/1.1.
+pub async fn connect(target: SocketAddr, tls: &SslConnector, sni: &str) -> Result<Tls, Failure> {
+    let sock = sys::socket(target, None, socket2::Type::STREAM).map_err(|_| "socket")?;
+    let tcp = tokio::net::TcpSocket::from_std_stream(sock.into())
+        .connect(target)
+        .await
+        .map_err(|_| "connect")?;
+    tcp.set_nodelay(true).map_err(|_| "socket")?;
+    let mut configured = tls.configure().map_err(|_| "handshake")?;
+    configured.set_verify_hostname(false);
+    let tcp = BufReader::with_capacity(READ_BUFFER, tcp);
+    tokio_boring::connect(configured, sni, tcp)
+        .await
+        .map_err(|_| "handshake")
 }
 
 impl WebSocket {
@@ -99,24 +108,13 @@ impl WebSocket {
         sni: &str,
         path: &str,
     ) -> Result<Self, Failure> {
-        let sock = sys::socket(target, None, socket2::Type::STREAM).map_err(|_| "socket")?;
-        let tcp = tokio::net::TcpSocket::from_std_stream(sock.into())
-            .connect(target)
-            .await
-            .map_err(|_| "connect")?;
-        tcp.set_nodelay(true).map_err(|_| "socket")?;
-        let port = tcp.local_addr().map_err(|_| "socket")?.port();
-        let mut configured = tls.configure().map_err(|_| "handshake")?;
-        configured.set_verify_hostname(false);
-        let tcp = BufReader::with_capacity(READ_BUFFER, tcp);
-        let io = tokio_boring::connect(configured, sni, tcp)
-            .await
-            .map_err(|_| "handshake")?;
+        let io = connect(target, tls, sni).await?;
+        let local = io.get_ref().get_ref().local_addr();
         let mut ws = Self {
             io,
             read: Vec::new(),
             out: Vec::new(),
-            masks: mix(port.into()),
+            masks: mix(local.map_err(|_| "socket")?.port().into()),
         };
         ws.upgrade(&format!("{sni}:{}", target.port()), path)
             .await?;
@@ -220,157 +218,6 @@ impl WebSocket {
 fn accept_of(key: &str) -> String {
     let digest = boring::sha::sha1(format!("{key}{GUID}").as_bytes());
     base64::engine::general_purpose::STANDARD.encode(digest)
-}
-
-pub struct Config {
-    pub target: SocketAddr,
-    pub sni: String,
-    pub path: String,
-    pub connections: usize,
-    pub bytes: usize,
-    pub duration: Duration,
-    pub cpus: Vec<usize>,
-    pub threads: usize,
-    pub timeout: Duration,
-}
-
-struct Tally {
-    echoes: u64,
-    wrong: u64,
-    connect_errors: u64,
-    errors: u64,
-    /// In nanoseconds.
-    latency: Histogram<u64>,
-}
-
-impl Tally {
-    fn new() -> Self {
-        Self {
-            echoes: 0,
-            wrong: 0,
-            connect_errors: 0,
-            errors: 0,
-            latency: Histogram::new_with_bounds(100, 60_000_000_000, 3).expect("histogram"),
-        }
-    }
-}
-
-/// Sends one message after the other until the end of the window.
-async fn converse(mut ws: WebSocket, cfg: Arc<Config>, start: Instant) -> Tally {
-    let mut tally = Tally::new();
-    let mut message = vec![b'x'; cfg.bytes];
-    let end = start + cfg.duration;
-    let mut sent = Instant::now();
-    for count in 0u64.. {
-        let n = message.len().min(8);
-        message[..n].copy_from_slice(&count.to_le_bytes()[..n]);
-        match tokio::time::timeout(cfg.timeout, ws.echo(&message)).await {
-            Ok(Ok(same)) => {
-                let now = Instant::now();
-                if now >= end {
-                    break;
-                }
-                tally.echoes += u64::from(same);
-                tally.wrong += u64::from(!same);
-                tally
-                    .latency
-                    .saturating_record((now - sent).as_nanos() as u64);
-                sent = now;
-            }
-            Ok(Err(_)) | Err(_) => {
-                tally.errors += 1;
-                break;
-            }
-        }
-    }
-    tally
-}
-
-fn run_thread(cfg: Arc<Config>, index: usize, ready: Arc<Barrier>) -> Tally {
-    if let Some(&cpu) = cfg.cpus.get(index) {
-        sys::pin(cpu).expect("pin to CPU");
-    }
-    let mine = cfg.connections / cfg.threads + usize::from(index < cfg.connections % cfg.threads);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async {
-        let tls = tls_connector(Protocol::H1);
-        let mut total = Tally::new();
-        let mut opening = tokio::task::JoinSet::new();
-        for _ in 0..mine {
-            let (cfg, tls) = (cfg.clone(), tls.clone());
-            opening.spawn_local(async move {
-                let open = WebSocket::open(cfg.target, &tls, &cfg.sni, &cfg.path);
-                tokio::time::timeout(cfg.timeout, open)
-                    .await
-                    .unwrap_or(Err("timeout"))
-            });
-        }
-        let mut open = Vec::new();
-        while let Some(opened) = opening.join_next().await {
-            match opened.expect("task") {
-                Ok(ws) => open.push(ws),
-                Err(why) => {
-                    if total.connect_errors == 0 {
-                        eprintln!("bench-client: a connection did not open: {why}");
-                    }
-                    total.connect_errors += 1;
-                }
-            }
-        }
-        ready.wait();
-        let start = Instant::now();
-        let mut talks = tokio::task::JoinSet::new();
-        for ws in open {
-            talks.spawn_local(converse(ws, cfg.clone(), start));
-        }
-        while let Some(tally) = talks.join_next().await {
-            add(&mut total, tally.expect("task"));
-        }
-        total
-    })
-}
-
-fn add(total: &mut Tally, one: Tally) {
-    total.echoes += one.echoes;
-    total.wrong += one.wrong;
-    total.connect_errors += one.connect_errors;
-    total.errors += one.errors;
-    total.latency.add(one.latency).expect("same bounds");
-}
-
-pub fn run(cfg: Config) -> Value {
-    let ready = Arc::new(Barrier::new(cfg.threads));
-    let cfg = Arc::new(cfg);
-    let threads: Vec<_> = (0..cfg.threads)
-        .map(|i| {
-            let (cfg, ready) = (cfg.clone(), ready.clone());
-            std::thread::spawn(move || run_thread(cfg, i, ready))
-        })
-        .collect();
-    let mut total = Tally::new();
-    for thread in threads {
-        add(&mut total, thread.join().expect("thread"));
-    }
-    let ms = |ns: f64| ns / 1e6;
-    let at = |q| ms(total.latency.value_at_quantile(q) as f64);
-    let bytes = total.echoes * cfg.bytes as u64;
-    json!({
-        "answered": total.echoes,
-        "duration_s": cfg.duration.as_secs_f64(),
-        "body_bytes": bytes,
-        "wrong": total.wrong,
-        "connect_errors": total.connect_errors,
-        "errors": total.errors,
-        "p50_ms": at(0.5),
-        "p99_ms": at(0.99),
-        "p999_ms": at(0.999),
-        "max_ms": ms(total.latency.max() as f64),
-        "mean_ms": ms(total.latency.mean()),
-    })
 }
 
 #[cfg(test)]

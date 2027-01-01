@@ -783,11 +783,11 @@ those of [the compressed page](#cache-scenarios). sozu does not compress.
 
 `ws` is the load of `h1-tls` with messages in place of requests, in messages per
 second: what a proxy does for a connection once it has passed the upgrade on.
-`bench-client ws` sends them, one thread per CPU of the load generator, and the
-origin's `/echo` returns each. The client masks a message as RFC 6455 asks, so the
-echo has other bytes than what went out, and compares every echo with its message,
-which carries a count. The origin counts messages as requests, and both counts must
-agree. `idle-ws` holds what `idle-tcp` does, a connection to the client and one to the
+`bench-client load` sends them, one thread per CPU of the load generator, and the
+origin's `/echo` returns each. It opens every connection before the window
+starts. The client masks a message as RFC 6455 asks, so the echo has other bytes
+than what went out, and compares every echo with its message, which carries a
+count. The origin counts messages as requests, and both counts must agree. `idle-ws` holds what `idle-tcp` does, a connection to the client and one to the
 origin each, so its number has the kernel's memory in it too. httpd keeps a thread for
 every WebSocket, so there it runs with enough of them.
 

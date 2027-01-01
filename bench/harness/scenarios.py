@@ -141,7 +141,12 @@ class Scenario:
     @property
     def client_load(self) -> bool:
         """Whether bench-client makes the load."""
-        return self.websocket or (self.idle and self.protocol is not Protocol.H1)
+        return self.loadgen == CLIENT_LOAD or self.websocket or (self.idle and self.protocol is not Protocol.H1)
+
+    @property
+    def opens_first(self) -> bool:
+        """Whether the load opens its connections before it is measured."""
+        return self.client_load and not self.idle
 
     @property
     def with_kernel_memory(self) -> bool:
