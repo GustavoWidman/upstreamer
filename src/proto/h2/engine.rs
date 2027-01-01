@@ -24,6 +24,8 @@ pub(super) const DEFAULT_WINDOW: i64 = 65_535;
 pub(super) const MAX_WINDOW: i64 = (1 << 31) - 1;
 const INLINE_DATA: usize = 2048;
 pub(super) const SHARE_MIN: usize = 8192;
+/// How many frames may go out ahead of the stream that has waited longest.
+const AHEAD: u8 = 16;
 const LINGER: usize = 8;
 const MAX_DRAIN: usize = 64 * 1024;
 const RECENT: usize = 16;
@@ -208,6 +210,9 @@ struct Stream {
     recv_end: bool,
     send_end: bool,
     queued: bool,
+    /// What is left of its body. One of unknown length counts as a frame at first, and as
+    /// endless after that.
+    left: u64,
     stalled_at: Option<i64>,
     answered: bool,
     drained: usize,
@@ -296,13 +301,60 @@ pub(super) struct Engine {
     peer_window: i64,
     recv_window: i64,
     recv_unacked: u32,
-    waiting: VecDeque<u32>,
+    turns: Turns,
     stalled: u32,
 
     shutdown: Shutdown,
     peer_left: bool,
     budget: Budget,
     now: i64,
+}
+
+/// The streams with a body that waits to go out, a frame at a time: the one with the least left
+/// goes first, so that no short body waits for the long ones. So that these keep moving too, the
+/// stream that has waited longest goes after `AHEAD` others.
+#[derive(Default)]
+struct Turns {
+    /// Slots and what they have left, in the order they came.
+    waiting: VecDeque<(u32, u64)>,
+    /// The frames that went out since the first of `waiting` waits.
+    ahead: u8,
+}
+
+impl Turns {
+    #[inline]
+    fn next(&self) -> Option<(u32, u64)> {
+        // Most streams never wait for another.
+        match self.waiting.is_empty() {
+            true => None,
+            false => self.pick(),
+        }
+    }
+
+    #[inline(never)]
+    fn pick(&self) -> Option<(u32, u64)> {
+        match self.ahead < AHEAD {
+            true => self.waiting.iter().min_by_key(|&&(_, left)| left),
+            false => self.waiting.front(),
+        }
+        .copied()
+    }
+
+    fn is_next(&self, slot: u32, left: u64) -> bool {
+        self.next()
+            .is_none_or(|(next, least)| next == slot || (self.ahead < AHEAD && left < least))
+    }
+
+    fn sent(&mut self, slot: u32) {
+        self.ahead = match self.waiting.front() {
+            Some(&(first, _)) if first != slot => self.ahead + 1,
+            _ => 0,
+        };
+    }
+
+    fn remove(&mut self, slot: u32) {
+        self.waiting.retain(|&(waiting, _)| waiting != slot);
+    }
 }
 
 impl Engine {
@@ -345,7 +397,7 @@ impl Engine {
             peer_window: DEFAULT_WINDOW,
             recv_window: CONNECTION_WINDOW.into(),
             recv_unacked: 0,
-            waiting: VecDeque::new(),
+            turns: Turns::default(),
             stalled: 0,
             shutdown: Shutdown::No,
             peer_left: false,
@@ -497,7 +549,7 @@ impl Engine {
             self.stalled -= 1;
         }
         if std::mem::take(&mut stream.queued) {
-            self.waiting.retain(|&waiting| waiting != slot);
+            self.turns.remove(slot);
         }
         if let Ok(at) = self.open.binary_search_by_key(&id, |&(id, _)| id) {
             self.open.remove(at);
@@ -784,6 +836,7 @@ impl Engine {
                 recv_end: false,
                 send_end: false,
                 queued: false,
+                left: 0,
                 stalled_at: None,
                 answered: false,
                 drained: 0,
@@ -1028,11 +1081,20 @@ impl Engine {
         self.send_window > 0 && self.out.len() < OUT_HIGH
     }
 
+    /// Whether streams wait for their turn to send.
+    pub fn in_turn(&self) -> bool {
+        !self.turns.waiting.is_empty()
+    }
+
+    /// Whether a stream that waited has its turn and can send.
+    pub fn granted(&self) -> bool {
+        self.has_capacity() && self.turns.next().is_some()
+    }
+
     fn grant(&mut self) {
         if self.has_capacity()
-            && let Some(slot) = self.waiting.pop_front()
+            && let Some((slot, _)) = self.turns.next()
         {
-            self.streams[slot as usize].queued = false;
             self.ready.mark(slot);
         }
     }
@@ -1056,6 +1118,7 @@ impl Engine {
             return;
         }
         stream.send_end = end_stream;
+        stream.left = length.unwrap_or(frame::MAX_FRAME as u64 - 1);
         let out = &mut self.out.buf;
         let start = out.len();
         out.extend_from_slice(&[0; frame::HEADER_LEN]);
@@ -1110,15 +1173,15 @@ impl Engine {
         true
     }
 
+    /// Queues what may go out of `data` now, and says whether that was all of it. Beside other
+    /// streams it is a frame at a time.
     pub fn send_data(&mut self, slot: u32, data: &mut Bytes, end_stream: bool) -> bool {
         let stream = &mut self.streams[slot as usize];
         if stream.id == 0 {
             data.clear();
             return true;
         }
-        if std::mem::take(&mut stream.queued) {
-            self.waiting.retain(|&waiting| waiting != slot);
-        }
+        let mut turn = self.turns.is_next(slot, stream.left);
         let mut sent = false;
         let done = loop {
             if data.is_empty() {
@@ -1129,8 +1192,12 @@ impl Engine {
                 break true;
             }
             let room = stream.send_window.min(self.send_window);
-            if room <= 0 || self.out.len() >= OUT_HIGH {
+            if room <= 0 || self.out.len() >= OUT_HIGH || !turn {
                 break false;
+            }
+            self.turns.sent(slot);
+            if std::mem::take(&mut stream.queued) {
+                self.turns.remove(slot);
             }
             let n = data.len().min(frame::MAX_FRAME).min(room as usize);
             let piece = data.split_to(n);
@@ -1138,7 +1205,9 @@ impl Engine {
             self.out.data(stream.id, piece, last);
             stream.send_window -= n as i64;
             self.send_window -= n as i64;
+            stream.left = stream.left.checked_sub(n as u64).unwrap_or(u64::MAX);
             sent = true;
+            turn = self.active == 1;
             if last {
                 stream.send_end = true;
                 break true;
@@ -1153,8 +1222,11 @@ impl Engine {
                 stream.stalled_at = Some(self.now);
                 self.stalled += 1;
             }
-            if stream.send_window > 0 && !std::mem::replace(&mut stream.queued, true) {
-                self.waiting.push_back(slot);
+            let waits = stream.send_window > 0;
+            match (std::mem::replace(&mut stream.queued, waits), waits) {
+                (false, true) => self.turns.waiting.push_back((slot, stream.left)),
+                (true, false) => self.turns.remove(slot),
+                _ => {}
             }
         }
         self.grant();
