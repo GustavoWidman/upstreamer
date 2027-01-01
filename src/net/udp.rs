@@ -146,11 +146,24 @@ impl Datagrams {
     /// datagrams.
     pub fn send<'a>(
         &self,
-        messages: impl Iterator<Item = (&'a [u8], usize)>,
+        mut messages: impl Iterator<Item = (&'a [u8], usize)>,
         to: Option<&Address>,
     ) -> Sent {
+        let single = match messages.size_hint() {
+            (1, Some(1)) => messages.next(),
+            _ => None,
+        };
+        let mut sent = Sent::default();
+        if let Some((datagram, size)) = single
+            && datagram.len() == size
+        {
+            match self.send_one(datagram, to) {
+                Ok(()) => return sent,
+                Err(e) => sent.refused = e.kind() == io::ErrorKind::ConnectionRefused,
+            }
+        }
         let mut out = Runs::default();
-        for (bytes, size) in messages {
+        for (bytes, size) in single.into_iter().chain(messages) {
             if self.runs.get() {
                 out.push(bytes, size, true);
             } else {
@@ -159,15 +172,14 @@ impl Datagrams {
                 }
             }
         }
-        let mut sent = Sent::default();
         self.send_all(&out, to, &mut sent);
         sent
     }
 
-    /// Sends one datagram, or nothing when that takes more than a plain call.
-    fn send_one(&self, datagram: &[u8], to: Option<&Address>) -> bool {
+    /// Sends one datagram, unless that takes more than a plain call.
+    fn send_one(&self, datagram: &[u8], to: Option<&Address>) -> io::Result<()> {
         let (name, len) = match to {
-            Some(to) if to.source.is_some() => return false,
+            Some(to) if to.source.is_some() => return Err(io::ErrorKind::Unsupported.into()),
             Some(to) => ((&raw const to.name).cast(), to.len),
             None => (std::ptr::null(), 0),
         };
@@ -182,7 +194,10 @@ impl Datagrams {
                 len,
             )
         };
-        sent >= 0
+        match sent {
+            0.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 
     fn send_all(&self, out: &Runs, to: Option<&Address>, sent: &mut Sent) {
@@ -517,12 +532,6 @@ impl Batch {
         socket: &Datagrams,
         to: Option<&Address>,
     ) -> Sent {
-        if let [Received { len, size, .. }] = self.messages[messages.clone()]
-            && len == size
-            && socket.send_one(self.bytes(messages.start), to)
-        {
-            return Sent::default();
-        }
         socket.send(messages.map(|i| self.message(i)), to)
     }
 }
