@@ -55,6 +55,9 @@ let
           "routes": [{ "proxy": $h2 }] },
         { "name": "tls-to-h2", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18445"],
           "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } },
+        { "name": "tls-to-tls", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18447"],
+          "routes": [{ "proxy": { "to": "https://localhost:18443", "tlsSkipVerify": true } }],
+          "tls": { $tls, "http3": false } },
         { "name": "logged", "hosts": ["*"], "listen": ["127.0.0.1:18083"],
           "routes": [{ "proxy": "http://127.0.0.1:18080" }], "accessLog": "$PWD/access.log" },
         { "name": "encoded", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18446"],
@@ -113,6 +116,10 @@ let
     load 200000 -c16 -m8 --sni=localhost https://127.0.0.1:18445/bytes/1024
     load 2500 -c16 --h1 --sni=localhost https://127.0.0.1:18445/bytes/1048576
     load 2500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18445/bytes/2
+
+    # And with TLS to the origin.
+    load 50000 -c64 --h1 --sni=localhost https://127.0.0.1:18447/bytes/1024
+    load 2500 -c16 --h1 --sni=localhost https://127.0.0.1:18447/bytes/1048576
 
     # A line in the access log for every request.
     load 100000 -c64 --h1 -H "user-agent: $browser" -H 'referer: https://localhost/index.html' \
