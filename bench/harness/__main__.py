@@ -263,7 +263,8 @@ def cmd_serve(a: argparse.Namespace) -> None:
 def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) -> str | None:
     """Beyond the probe: its requests reached the origin over the scenario's protocol, a balanced
     scenario reaches both origin addresses (over 64 requests, or 4 requests with each of 16 client
-    keys when the scenario sends keys), and a metrics scenario's endpoint answers a scrape."""
+    keys when the scenario sends keys), a log holds its requests (over 4,096, as some servers write
+    their lines in blocks), and a metrics scenario's endpoint answers a scrape."""
     if sc.reaches_origin:
         after = runner.origin.stats()
         seen = {k: after[k] - before_probe[k] for k in ("requests", "http2_requests", "tls_requests")}
@@ -292,8 +293,12 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path, before_probe: dict) 
             return f"balance: requests per origin address {split}"
     if sc.logged:
         spec = RunSpec(server, sc, runner.origin.profile, "closed", None, 0, 0, 0)
+        argv = [tool("h2load").exe("h2load"), "-c", "16", "-T", "5", "-n", "4096", *loadgen_flags(sc),
+                *h2load_target(sc, runner.target(server), server.port_override)]
         try:
-            runner.check_log(spec, run_dir, seen["requests"])
+            subprocess.run(runner.net.argv("client", argv), capture_output=True, timeout=30, cwd=run_dir)
+            requests = runner.origin.stats()["requests"] - before_probe["requests"]
+            runner.check_log(spec, run_dir, requests, cut=2 * sc.in_flight)
         except (OSError, RuntimeError) as e:
             return f"access log: {e}"
     if Feature.METRICS in sc.features:
