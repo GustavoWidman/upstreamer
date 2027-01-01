@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 pub(super) struct Conn {
@@ -26,12 +26,51 @@ pub(super) struct State {
     connected: bool,
     handshake: Option<Waker>,
     accept_bi: Option<Waker>,
-    accept_uni: Option<Waker>,
+    /// The one task that reads the client's unidirectional streams, and whether one of them opened
+    /// or has more to read since that task last asked.
+    unidirectional: Option<Waker>,
+    unidirectional_news: bool,
     open_uni: Option<Waker>,
     delivered: Option<Waker>,
     own_streams: usize,
-    readers: FxHashMap<StreamId, Waker>,
-    writers: FxHashMap<StreamId, Waker>,
+    readers: Waiting,
+    writers: Waiting,
+}
+
+/// The tasks that wait for a stream. Most connections have one stream at a time, which needs no
+/// table.
+#[derive(Default)]
+struct Waiting {
+    first: Option<(StreamId, Waker)>,
+    others: FxHashMap<StreamId, Waker>,
+}
+
+impl Waiting {
+    fn insert(&mut self, id: StreamId, waker: &Waker) {
+        match &mut self.first {
+            Some((first, waiting)) if *first == id => waiting.clone_from(waker),
+            None if !self.others.contains_key(&id) => self.first = Some((id, waker.clone())),
+            _ => {
+                let waiting = self.others.entry(id);
+                let waiting = waiting.or_insert_with(|| waker.clone());
+                waiting.clone_from(waker);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: StreamId) -> Option<Waker> {
+        match self.first.take_if(|(first, _)| *first == id) {
+            Some((_, waker)) => Some(waker),
+            None => self.others.remove(&id),
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Waker> {
+        let first = self.first.take().map(|(_, waker)| waker);
+        first
+            .into_iter()
+            .chain(self.others.drain().map(|(_, waker)| waker))
+    }
 }
 
 impl State {
@@ -40,7 +79,7 @@ impl State {
         let waiting = [
             &mut self.handshake,
             &mut self.accept_bi,
-            &mut self.accept_uni,
+            &mut self.unidirectional,
             &mut self.open_uni,
             &mut self.delivered,
         ];
@@ -48,8 +87,13 @@ impl State {
         waiting
             .into_iter()
             .filter_map(Option::take)
-            .chain(streams.map(|(_, waker)| waker))
+            .chain(streams)
             .collect()
+    }
+
+    fn news(&mut self) -> Option<Waker> {
+        self.unidirectional_news = true;
+        self.unidirectional.take()
     }
 
     fn undelivered(&mut self) -> bool {
@@ -117,11 +161,14 @@ impl Conn {
                     None
                 }
                 Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => state.accept_bi.take(),
-                Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => state.accept_uni.take(),
+                Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => state.news(),
                 Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => state.open_uni.take(),
-                Event::Stream(StreamEvent::Readable { id }) => state.readers.remove(&id),
+                Event::Stream(StreamEvent::Readable { id }) => match id.dir() {
+                    Dir::Uni => state.news(),
+                    Dir::Bi => state.readers.remove(id),
+                },
                 Event::Stream(StreamEvent::Writable { id } | StreamEvent::Stopped { id, .. }) => {
-                    state.writers.remove(&id)
+                    state.writers.remove(id)
                 }
                 Event::Stream(StreamEvent::Available { dir: Dir::Bi })
                 | Event::Stream(StreamEvent::Finished { .. })
@@ -179,12 +226,13 @@ impl Connection {
                 connected: false,
                 handshake: None,
                 accept_bi: None,
-                accept_uni: None,
+                unidirectional: None,
+                unidirectional_news: true,
                 open_uni: None,
                 delivered: None,
                 own_streams: 0,
-                readers: FxHashMap::default(),
-                writers: FxHashMap::default(),
+                readers: Waiting::default(),
+                writers: Waiting::default(),
             }),
         });
         endpoint.state.borrow_mut().conns.insert(&conn);
@@ -256,15 +304,43 @@ impl Connection {
         .await
     }
 
-    pub(crate) async fn accept_bi(&self) -> Result<(SendStream, RecvStream), Gone> {
-        let id = poll_fn(|cx| self.poll_accept(Dir::Bi, |state| &mut state.accept_bi, cx)).await?;
-        Ok((SendStream::new(self, id), RecvStream::new(self, id)))
+    /// Lets the client have `count` requests open at once.
+    pub(crate) fn allow_requests(&self, count: u32) {
+        let mut state = self.0.state.borrow_mut();
+        state
+            .proto
+            .set_max_concurrent_streams(Dir::Bi, count.into());
+        drop(state);
+        self.0.wake();
     }
 
-    pub(crate) async fn accept_uni(&self) -> Result<RecvStream, Gone> {
-        let id =
-            poll_fn(|cx| self.poll_accept(Dir::Uni, |state| &mut state.accept_uni, cx)).await?;
-        Ok(RecvStream::new(self, id))
+    #[cfg(test)]
+    pub(super) async fn accept_bi(&self) -> Result<(SendStream, RecvStream), Gone> {
+        poll_fn(|cx| self.poll_accept_bi(cx)).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn accept_uni(&self) -> Result<RecvStream, Gone> {
+        poll_fn(|cx| self.poll_accept_uni(cx)).await
+    }
+
+    pub(crate) fn poll_accept_bi(
+        &self,
+        cx: &Context,
+    ) -> Poll<Result<(SendStream, RecvStream), Gone>> {
+        let id = ready!(self.poll_accept(Dir::Bi, |state| &mut state.accept_bi, cx))?;
+        Poll::Ready(Ok((SendStream::new(self, id), RecvStream::new(self, id))))
+    }
+
+    pub(crate) fn poll_accept_uni(&self, cx: &Context) -> Poll<Result<RecvStream, Gone>> {
+        let id = ready!(self.poll_accept(Dir::Uni, |state| &mut state.unidirectional, cx))?;
+        Poll::Ready(Ok(RecvStream::new(self, id)))
+    }
+
+    /// Whether the client opened a unidirectional stream, or one has more to read, since the last
+    /// call.
+    pub(crate) fn unidirectional_news(&self) -> bool {
+        std::mem::take(&mut self.0.state.borrow_mut().unidirectional_news)
     }
 
     fn poll_accept(
@@ -309,10 +385,7 @@ impl SendStream {
             if state.error.is_some() || !matches!(state.proto.send_stream(id).stopped(), Ok(None)) {
                 return Poll::Ready(());
             }
-            let waiting = state.writers.get(&id);
-            if !waiting.is_some_and(|waker| waker.will_wake(cx.waker())) {
-                state.writers.insert(id, cx.waker().clone());
-            }
+            state.writers.insert(id, cx.waker());
             Poll::Pending
         })
     }
@@ -328,7 +401,7 @@ impl SendStream {
             match state.proto.send_stream(self.id).write_chunks(chunks) {
                 Ok(_) => Poll::Ready(Ok(())),
                 Err(WriteError::Blocked) => {
-                    state.writers.insert(self.id, cx.waker().clone());
+                    state.writers.insert(self.id, cx.waker());
                     Poll::Pending
                 }
                 Err(WriteError::Stopped(_) | WriteError::ClosedStream) => Poll::Ready(Err(Gone)),
@@ -389,7 +462,7 @@ impl SendStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        self.conn.0.state.borrow_mut().writers.remove(&self.id);
+        self.conn.0.state.borrow_mut().writers.remove(self.id);
         if !self.ended {
             let _ = self.finish();
         }
@@ -417,13 +490,14 @@ impl RecvStream {
         }
     }
 
-    /// With room past the first chunk the read sees the end of the stream, too, so a message
-    /// in one chunk takes one read.
-    pub(crate) async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
+    #[cfg(test)]
+    pub(super) async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
         poll_fn(|cx| self.poll_read(cx)).await
     }
 
-    fn poll_read(&mut self, cx: &Context) -> Poll<Result<Option<[Bytes; 2]>, Gone>> {
+    /// With room past the first chunk the read sees the end of the stream, too, so a message
+    /// in one chunk takes one read.
+    pub(crate) fn poll_read(&mut self, cx: &Context) -> Poll<Result<Option<[Bytes; 2]>, Gone>> {
         let mut read = [Bytes::new(), Bytes::new()];
         let mut filled = 0;
         let mut state = self.conn.0.state.borrow_mut();
@@ -453,8 +527,9 @@ impl RecvStream {
             Some(End::Finished) => Poll::Ready(Ok(None)),
             Some(End::Broken) => Poll::Ready(Err(Gone)),
             None if state.error.is_some() => Poll::Ready(Err(Gone)),
+            None if self.id.dir() == Dir::Uni => wait(&mut state.unidirectional, cx),
             None => {
-                state.readers.insert(self.id, cx.waker().clone());
+                state.readers.insert(self.id, cx.waker());
                 Poll::Pending
             }
         }
@@ -479,7 +554,7 @@ impl RecvStream {
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
-        self.conn.0.state.borrow_mut().readers.remove(&self.id);
+        self.conn.0.state.borrow_mut().readers.remove(self.id);
         self.stop(VarInt::from_u32(0));
     }
 }

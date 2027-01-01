@@ -10,8 +10,8 @@ use bytes::Bytes;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use tokio::sync::Notify;
 
 const SERVER: ServerParams = ServerParams {
     header_timeout: Duration::from_secs(3),
@@ -85,14 +85,14 @@ struct Recv {
 }
 
 impl RecvStream for Recv {
-    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
+    fn poll_read(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<[Bytes; 2]>, Gone>> {
         if let Some(read) = self.reads.pop_front() {
-            return Ok(Some([read, self.reads.pop_front().unwrap_or_default()]));
+            return Poll::Ready(Ok(Some([read, self.reads.pop_front().unwrap_or_default()])));
         }
         match self.end {
-            End::Fin => Ok(None),
-            End::Open => std::future::pending().await,
-            End::Reset => Err(Gone),
+            End::Fin => Poll::Ready(Ok(None)),
+            End::Open => Poll::Pending,
+            End::Reset => Poll::Ready(Err(Gone)),
         }
     }
 
@@ -133,20 +133,23 @@ struct Client {
     bidi: RefCell<VecDeque<(Send, Recv)>>,
     seen: Rc<Seen>,
     closed: Cell<bool>,
-    closing: Notify,
+    accepting: RefCell<Option<Waker>>,
 }
 
 impl Client {
-    async fn accept<T>(&self, streams: &RefCell<VecDeque<T>>) -> Result<T, Gone> {
+    fn poll_accept<T>(
+        &self,
+        streams: &RefCell<VecDeque<T>>,
+        cx: &Context<'_>,
+    ) -> Poll<Result<T, Gone>> {
         if self.closed.get() {
-            return Err(Gone);
+            return Poll::Ready(Err(Gone));
         }
-        let next = streams.borrow_mut().pop_front();
-        match next {
-            Some(stream) => Ok(stream),
+        match streams.borrow_mut().pop_front() {
+            Some(stream) => Poll::Ready(Ok(stream)),
             None => {
-                self.closing.notified().await;
-                Err(Gone)
+                *self.accepting.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
             }
         }
     }
@@ -156,12 +159,16 @@ impl Quic for Client {
     type RecvStream = Recv;
     type SendStream = Send;
 
-    async fn accept_bi(&self) -> Result<(Send, Recv), Gone> {
-        self.accept(&self.bidi).await
+    fn poll_accept_bi(&self, cx: &mut Context<'_>) -> Poll<Result<(Send, Recv), Gone>> {
+        self.poll_accept(&self.bidi, cx)
     }
 
-    async fn accept_uni(&self) -> Result<Recv, Gone> {
-        self.accept(&self.uni).await
+    fn poll_accept_uni(&self, cx: &mut Context<'_>) -> Poll<Result<Recv, Gone>> {
+        self.poll_accept(&self.uni, cx)
+    }
+
+    fn unidirectional_news(&self) -> bool {
+        true
     }
 
     async fn open_uni(&self) -> Result<Send, Gone> {
@@ -176,7 +183,7 @@ impl Quic for Client {
     fn close(&self, code: Code) {
         if !self.closed.replace(true) {
             self.seen.did(Did::Closed(code));
-            self.closing.notify_waiters();
+            self.accepting.take().into_iter().for_each(Waker::wake);
         }
     }
 
@@ -208,7 +215,7 @@ fn streams(mut data: &[u8], seen: &Rc<Seen>) -> Client {
         bidi: RefCell::default(),
         seen: seen.clone(),
         closed: Cell::new(false),
-        closing: Notify::new(),
+        accepting: RefCell::default(),
     };
     for (name, reads, end) in opened {
         let uni = name & 0x80 != 0;
@@ -968,7 +975,7 @@ mod tests {
                         held.push(conn.accept().await.unwrap());
                     }
                     conn.goaway();
-                    tokio::task::yield_now().await;
+                    let _ = tokio::time::timeout(Duration::ZERO, conn.accept()).await;
                 }));
             });
             let control = on(&seen, Id::ServerUni(0));

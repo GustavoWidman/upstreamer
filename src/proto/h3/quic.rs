@@ -1,6 +1,8 @@
 use crate::net::quic;
 pub(crate) use crate::net::quic::Gone;
 use bytes::Bytes;
+use std::future::poll_fn;
+use std::task::{Context, Poll, ready};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Code {
@@ -28,8 +30,11 @@ impl From<Code> for quinn_proto::VarInt {
     }
 }
 
+pub(super) type Read<T> = Poll<Result<Option<T>, Gone>>;
+pub(super) type Accepted<T> = Poll<Result<T, Gone>>;
+
 pub(crate) trait RecvStream {
-    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone>;
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Read<[Bytes; 2]>;
     fn stop(&mut self, code: Code);
 }
 
@@ -47,16 +52,22 @@ pub(crate) trait SendStream {
 pub(crate) trait Quic: 'static {
     type RecvStream: RecvStream + 'static;
     type SendStream: SendStream + 'static;
-    async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Gone>;
-    async fn accept_uni(&self) -> Result<Self::RecvStream, Gone>;
+    fn poll_accept_bi(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Accepted<(Self::SendStream, Self::RecvStream)>;
+    fn poll_accept_uni(&self, cx: &mut Context<'_>) -> Accepted<Self::RecvStream>;
+    /// Whether the client opened a unidirectional stream, or one has more to read, since the last
+    /// call.
+    fn unidirectional_news(&self) -> bool;
     async fn open_uni(&self) -> Result<Self::SendStream, Gone>;
     fn close(&self, code: Code);
     fn is_closed(&self) -> bool;
 }
 
 impl RecvStream for quic::RecvStream {
-    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
-        quic::RecvStream::read(self).await
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Read<[Bytes; 2]> {
+        quic::RecvStream::poll_read(self, cx)
     }
 
     fn stop(&mut self, code: Code) {
@@ -90,12 +101,19 @@ impl Quic for quic::Connection {
     type RecvStream = quic::RecvStream;
     type SendStream = quic::SendStream;
 
-    async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Gone> {
-        quic::Connection::accept_bi(self).await
+    fn poll_accept_bi(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Accepted<(Self::SendStream, Self::RecvStream)> {
+        quic::Connection::poll_accept_bi(self, cx)
     }
 
-    async fn accept_uni(&self) -> Result<Self::RecvStream, Gone> {
-        quic::Connection::accept_uni(self).await
+    fn poll_accept_uni(&self, cx: &mut Context<'_>) -> Accepted<Self::RecvStream> {
+        quic::Connection::poll_accept_uni(self, cx)
+    }
+
+    fn unidirectional_news(&self) -> bool {
+        quic::Connection::unidirectional_news(self)
     }
 
     async fn open_uni(&self) -> Result<Self::SendStream, Gone> {
@@ -130,13 +148,17 @@ impl<R: RecvStream> Receiving<R> {
     }
 
     pub async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
+        poll_fn(|cx| self.poll_read(cx)).await
+    }
+
+    pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Read<Bytes> {
         if self.over {
-            return Err(Gone);
+            return Poll::Ready(Err(Gone));
         }
         if !self.next.is_empty() {
-            return Ok(Some(std::mem::take(&mut self.next)));
+            return Poll::Ready(Ok(Some(std::mem::take(&mut self.next))));
         }
-        match self.recv.read().await {
+        Poll::Ready(match ready!(self.recv.poll_read(cx)) {
             Ok(Some([first, next])) => {
                 self.next = next;
                 Ok(Some(first))
@@ -145,7 +167,7 @@ impl<R: RecvStream> Receiving<R> {
                 self.over = true;
                 end.map(|_| None)
             }
-        }
+        })
     }
 
     pub fn stop(&mut self, code: Code) {

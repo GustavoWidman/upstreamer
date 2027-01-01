@@ -73,7 +73,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
-| §6.2 "the transport parameters sent by both clients and servers MUST allow the peer to create at least three unidirectional streams" | MUST | covered | quinn's default of 100. Every h3 client in the tests opens its control, encoder and decoder streams. h3spec opens them in each HTTP/3 case. |
+| §6.2 "the transport parameters sent by both clients and servers MUST allow the peer to create at least three unidirectional streams" | MUST | covered | `initial_max_streams_uni` is 8 (`src/proto/h3.rs`, `transport`). Every h3 client in the tests opens its control, encoder and decoder streams. h3spec opens them in each HTTP/3 case. |
 | §6.2 "Recipients of unknown stream types MUST either abort reading of the stream or discard incoming data" | MUST | covered | stopped with H3_STREAM_CREATION_ERROR: `a_unidirectional_stream_of_unknown_type_is_stopped_and_the_connection_goes_on` |
 | §6.2.1 a second control stream "MUST be treated as a connection error of type H3_STREAM_CREATION_ERROR" | MUST | covered | h3spec: "MUST send H3_STREAM_CREATION_ERROR if a second control stream is opened" |
 | §6.2.1 "If either control stream is closed at any point, this MUST be treated as a connection error of type H3_CLOSED_CRITICAL_STREAM." | MUST | covered | h3spec: "MUST send H3_CLOSED_CRITICAL_STREAM if a control stream is closed" |
@@ -130,7 +130,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 
 ## RFC 9000 and RFC 9001: QUIC as upstreamer configures it
 
-Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams`. `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The rest are quinn's defaults.
+Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams` or 100, whichever is less. Once more than 50 requests are open at the same time, the client is allowed all of `limits.maxStreams`. `initial_max_streams_uni` is 8: the control stream, QPACK's two, and room for streams of unknown types (RFC 9114 §6.2.3). `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The rest are quinn's defaults.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|

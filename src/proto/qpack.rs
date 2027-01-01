@@ -417,6 +417,10 @@ impl Instructions {
         }
     }
 
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
     pub fn take(&mut self, bytes: &[u8]) -> Result<(), Refused> {
         for &byte in bytes {
             let (value, more) = match self.partial.take() {
