@@ -620,15 +620,16 @@ async fn send_stream(
                 }
             }
         };
+        let last = chunk.is_none() || body.is_over();
         let data = chunk.as_deref().unwrap_or_default();
-        let mut slices = relay::framed(head, data, chunked, chunk.is_none(), &mut size);
+        let mut slices = relay::framed(head, data, chunked, last, &mut size);
         let len: usize = slices.iter().map(|s| s.len()).sum();
         if len > 0 {
             io.write_all_vectored(&mut slices).await?;
             *sent += (len - head.len()) as u64;
         }
         head = &[];
-        if chunk.is_none() {
+        if last {
             return Ok(());
         }
     }

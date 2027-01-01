@@ -452,7 +452,9 @@ has to look for the copies of a response that goes. `answer` finds the stored re
 it to `pipeline::finalize` with the body (`cache::Original`), because what the client takes is
 known only there. A body in one piece is compressed at once. A longer one is compressed by a
 background task of the core, which lets other tasks run between two pieces, while the response
-goes through a compressor of its own.
+goes through a compressor of its own. That one is flushed when the body keeps the client waiting,
+and every 128 KiB (`EncodedBody::next_chunk`): a page that is all there goes out as one chunk, and
+of a slow one the client can read all that has come.
 
 With `proxy.cache.slice` the leader of a key asks for one slice of a file, the one in which its
 client's range begins. If a 206 comes back with a part of a file under a strong ETag, a

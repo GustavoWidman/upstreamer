@@ -40,6 +40,15 @@ impl Body {
         }
     }
 
+    /// Whether the last chunk has been taken, as far as that is known without asking for another.
+    pub fn is_over(&self) -> bool {
+        match self {
+            Body::Empty => true,
+            Body::Encoded(encoded) => encoded.is_over(),
+            _ => false,
+        }
+    }
+
     pub async fn next_chunk(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
         match self {
             Body::Empty => Ok(None),
