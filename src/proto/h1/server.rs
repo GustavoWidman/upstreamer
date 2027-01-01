@@ -354,12 +354,6 @@ async fn tunnel(
         .await
         .is_ok()
     {
-        for buf in [&mut *buf, &mut upgrade.conn.buf] {
-            if buf.is_empty() {
-                core.bufs
-                    .put(std::mem::replace(buf, core.bufs.take_large()));
-            }
-        }
         let pooled = upgrade.conn.busy.is_some();
         let ends = relay::Ends {
             client: io,

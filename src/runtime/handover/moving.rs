@@ -64,7 +64,15 @@ pub(crate) async fn run<'a>(
     sent: &mut u64,
     account: impl FnOnce(u64) -> Option<Account<'a>>,
 ) -> bool {
-    let paused = relay::tunnel(ends.reborrow(), watch, idle, sent, core.tunnels.turn()).await;
+    let paused = relay::tunnel(
+        &core.bufs,
+        ends.reborrow(),
+        watch,
+        idle,
+        sent,
+        core.tunnels.turn(),
+    )
+    .await;
     let Ok(TunnelEnd::Paused(mut turn)) = paused else {
         return false;
     };
@@ -77,7 +85,7 @@ pub(crate) async fn run<'a>(
     }
     drop(turn);
     let never = std::future::pending::<()>();
-    let _ = relay::tunnel(ends, watch, idle, sent, never).await;
+    let _ = relay::tunnel(&core.bufs, ends, watch, idle, sent, never).await;
     false
 }
 
@@ -403,6 +411,7 @@ fn connected(fd: BorrowedFd<'_>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::buf::BufPool;
     use crate::runtime::testing;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -611,7 +620,8 @@ mod tests {
                     std::future::pending::<()>().await
                 };
                 let (mut sent, mut watch) = (0, Deadline::default());
-                let end = relay::tunnel(ends, &mut watch, None, &mut sent, pause);
+                let bufs = BufPool::default();
+                let end = relay::tunnel(&bufs, ends, &mut watch, None, &mut sent, pause);
                 matches!(end.await, Ok(TunnelEnd::Over))
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -633,6 +643,61 @@ mod tests {
             near.read_to_end(&mut rest).await.unwrap();
             assert_eq!(rest.len(), BACKLOG);
             assert!(tunnel.await.unwrap(), "delivered, the tunnel is over");
+        });
+    }
+
+    #[test]
+    fn a_tunnel_has_a_buffer_only_while_bytes_are_on_their_way() {
+        const MESSAGE: &[u8] = b"a message";
+        const BULK: usize = 1 << 20;
+        on_a_core(async {
+            let (client, mut near) = tcp().await;
+            let (origin, mut far) = tcp().await;
+            let bufs = Rc::new(BufPool::default());
+            let pool = bufs.clone();
+            tokio::task::spawn_local(async move {
+                let mut client = Transport::Plain(Socket::from_fd(client).unwrap());
+                let mut origin =
+                    UpstreamIo::Plain(Transport::Plain(Socket::from_fd(origin).unwrap()));
+                let (mut to_origin, mut to_client) = (pool.take(), pool.take());
+                let ends = Ends {
+                    client: &mut client,
+                    to_origin: &mut to_origin,
+                    origin: &mut origin,
+                    to_client: &mut to_client,
+                };
+                let (mut sent, mut watch) = (0, Deadline::default());
+                let never = std::future::pending::<()>();
+                relay::tunnel(&pool, ends, &mut watch, None, &mut sent, never).await
+            });
+            let in_time = Duration::from_secs(20);
+            let back = async |count: fn(&BufPool) -> usize, expected: usize| {
+                let back = async {
+                    while count(&bufs) != expected {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(in_time, back).await.is_ok()
+            };
+            assert!(
+                back(BufPool::spare_small, 2).await,
+                "a tunnel that waits gives up the buffers it began with"
+            );
+
+            let mut message = [0; MESSAGE.len()];
+            near.write_all(MESSAGE).await.unwrap();
+            far.read_exact(&mut message).await.unwrap();
+            assert_eq!(message, MESSAGE);
+            assert!(back(BufPool::spare_small, 2).await);
+            assert_eq!(bufs.spare_large(), 0, "a message takes a small buffer");
+
+            let (mut bulk, mut received) = (vec![b'x'; BULK], vec![0; BULK]);
+            bulk[BULK - 1] = b'y';
+            let (written, read) =
+                tokio::join!(far.write_all(&bulk), near.read_exact(&mut received));
+            written.unwrap();
+            read.unwrap();
+            assert!(received == bulk, "the bytes arrive as they were sent");
         });
     }
 
