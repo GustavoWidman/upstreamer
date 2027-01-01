@@ -2,13 +2,13 @@ use crate::cache::{Filling, Slices};
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
 use crate::msg::Fields;
-use crate::net::buf::{LARGE, Lender};
+use crate::net::buf::Lender;
 use crate::proto::h1::codec::Chunked;
 use crate::proto::h1::server::H1Body;
 use crate::proxy::http2::{Http2Body, Upload};
 use crate::proxy::{UpstreamBody, WATCH_CLIENT_AFTER, relay};
 use crate::runtime::Core;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::io;
 
 pub(crate) enum Body {
@@ -30,7 +30,7 @@ impl Body {
         match self {
             Body::Empty => Some(0),
             Body::Bytes(bytes) => Some(bytes.len() as u64),
-            Body::File(file) => Some(file.range.end - file.range.start),
+            Body::File(file) => Some(file.left()),
             Body::Upstream(upstream) => upstream.len(),
             Body::Http2(http2) => http2.len(),
             Body::Cached(bytes) => Some(bytes.len() as u64),
@@ -58,11 +58,11 @@ impl Body {
                 Ok((!bytes.is_empty()).then_some(bytes))
             }
             Body::File(file) => {
-                let chunk = read_file(file)?;
-                if chunk.is_none() {
+                if file.left() == 0 {
                     *self = Body::Empty;
+                    return Ok(None);
                 }
-                Ok(chunk)
+                Ok(Some(file.take(PIECE)?.freeze()))
             }
             Body::Upstream(upstream) => {
                 let next = upstream.next_chunk().await;
@@ -140,17 +140,6 @@ impl Body {
         }
         next
     }
-}
-
-fn read_file(file: &mut FileBody) -> io::Result<Option<Bytes>> {
-    let left = file.range.end - file.range.start;
-    if left == 0 {
-        return Ok(None);
-    }
-    let mut chunk = BytesMut::zeroed(left.min(LARGE as u64) as usize);
-    let n = file.read(&mut chunk)?;
-    chunk.truncate(n);
-    Ok(Some(chunk.freeze()))
 }
 
 pub(crate) enum RequestBody<'a> {

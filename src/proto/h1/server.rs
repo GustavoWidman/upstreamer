@@ -15,6 +15,7 @@ use crate::proxy::relay::{self, RelayEnd, Rewrite, Tracker};
 use crate::proxy::timer::Deadline;
 use crate::runtime::handover::moving;
 use crate::runtime::{Accepted, Core, CoreSnapshot};
+use crate::tls::record::MAX_PLAINTEXT;
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
@@ -476,7 +477,7 @@ async fn write_response(
             }
             written
         }
-        Body::File(file) => send_file(core, io, buf, out, file, sent).await,
+        Body::File(file) => send_file(io, out, file, sent).await,
         Body::Upstream(mut upstream) => {
             let rewrite = match (upstream.track.framing(), version) {
                 (Framing::Chunked, Version::Http10) => Rewrite::Unchunk,
@@ -560,27 +561,52 @@ fn head_only_framing(local: bool, head: &ResponseHead, body: &Body) -> OutFramin
 }
 
 async fn send_file(
-    core: &Core,
     io: &mut Transport,
-    buf: &mut BytesMut,
     head: &[u8],
     file: FileBody,
     sent: &mut u64,
 ) -> io::Result<()> {
     let sock = match io {
         Transport::Plain(sock) => sock,
-        Transport::Tls(_) => {
-            return send_stream(core, io, buf, head, &mut Body::File(file), false, sent).await;
-        }
+        Transport::Tls(_) => return send_sealed(io, head, file, sent).await,
     };
     sock.write_all_vectored(&mut [IoSlice::new(head)]).await?;
-    let len = file.range.end - file.range.start;
+    let len = file.left();
     let done = sock.sendfile(file.fd(), file.range.start, len, sent).await;
     if *sent == len {
         return Ok(());
     }
     file.blame(file.range.start + *sent);
     done.and(Err(io::ErrorKind::UnexpectedEof.into()))
+}
+
+/// Sends a file over TLS. It is read to where its records are sealed, so one buffer is enough.
+async fn send_sealed(
+    io: &mut Transport,
+    mut head: &[u8],
+    mut file: FileBody,
+    sent: &mut u64,
+) -> io::Result<()> {
+    // It goes along with the first bytes of the file if those fit into its record.
+    if file.left() == 0 || head.len() >= MAX_PLAINTEXT {
+        io.write_all_vectored(&mut [IoSlice::new(head)]).await?;
+        head = &[];
+    }
+    while file.left() > 0 {
+        let Some(mut records) = io.records() else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        let want = usize::try_from(file.left()).unwrap_or(usize::MAX);
+        let mut slots = records.slots(want.saturating_add(head.len()));
+        slots[0][..head.len()].copy_from_slice(head);
+        slots[0].advance(head.len());
+        let read = file.read(&mut slots)?;
+        drop(slots);
+        io.write_records(records, head.len() + read, false).await?;
+        *sent += read as u64;
+        head = &[];
+    }
+    Ok(())
 }
 
 async fn write(io: &mut Transport, bufs: &mut [IoSlice<'_>], last: bool) -> io::Result<()> {

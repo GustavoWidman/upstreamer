@@ -2,9 +2,10 @@ mod support;
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
+use support::clients::TlsStream;
 use support::{Client, Origin, Proxy, ok};
 
 fn fixtures() -> PathBuf {
@@ -527,6 +528,70 @@ fn a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole() {
         page,
         "the connection outlives a sendfile"
     );
+}
+
+/// The bytes of a file are read to where the TLS records are sealed, and the head goes into the
+/// first of them.
+#[test]
+fn a_file_arrives_whole_over_tls_at_every_length_and_with_every_head() {
+    const RECORD: usize = 16 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let blob = support::payload(1 << 20);
+    std::fs::write(dir.path().join("blob.bin"), &blob).unwrap();
+    std::fs::write(dir.path().join("empty.bin"), b"").unwrap();
+    let mut routes = Vec::new();
+    for long in [RECORD - 200, RECORD, RECORD + 200] {
+        routes.push(serde_json::json!({
+            "when": { "query": { "head": long.to_string() } },
+            "headers": { "X-Long": "x".repeat(long) },
+        }));
+    }
+    routes.push(serde_json::json!({ "files": { "root": dir.path() } }));
+    let port = support::Reserved::new();
+    let mut sites = support::site(routes.into());
+    sites[0]["hosts"] = serde_json::json!(["test.example"]);
+    sites[0]["tls"] = serde_json::json!({
+        "cert": "/nonexistent/fullchain.pem",
+        "key": "/nonexistent/key.pem",
+        "redirectHttp": false,
+        "http3": false,
+    });
+    let _proxy = Proxy::start_with(
+        sites,
+        serde_json::json!({ "listen": { "http": [], "https": [port.addr] } }),
+    );
+    let io = TlsStream::connect_blocking(port.addr, "test.example", &[b"http/1.1"]);
+    let mut io = std::io::BufReader::new(io);
+    let mut get = |target: &str, range: &str| {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: test.example\r\n{range}\r\n");
+        io.get_mut().write_all(request.as_bytes()).unwrap();
+        let (mut length, mut line) = (0, String::new());
+        while line != "\r\n" {
+            line.clear();
+            io.read_line(&mut line).unwrap();
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                length = value.trim_end().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        io.read_exact(&mut body).unwrap();
+        body
+    };
+
+    assert_eq!(get("/empty.bin", ""), b"");
+    assert!(get("/blob.bin", "") == blob);
+    let around = |at: usize| at - 1..=at + 1;
+    let lengths = [2, RECORD - 300, RECORD, 4 * RECORD - 300, 4 * RECORD].map(around);
+    for head in ["", "?head=16184", "?head=16384", "?head=16584"] {
+        for length in lengths.iter().cloned().flatten() {
+            let range = format!("Range: bytes=70-{}\r\n", 70 + length - 1);
+            let body = get(&format!("/blob.bin{head}"), &range);
+            assert!(
+                body == blob[70..70 + length],
+                "{length} bytes after {head:?}"
+            );
+        }
+    }
 }
 
 #[test]
