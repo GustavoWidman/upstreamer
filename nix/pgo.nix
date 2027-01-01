@@ -102,9 +102,11 @@ let
     load 4500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18443/bytes/2
     load 300000 -c16 -m8 --sni=localhost https://127.0.0.1:18443/bytes/1024
     load 1300000 -c16 -m8 --sni=localhost https://127.0.0.1:18444/small.html
+    load 40000 -c16 -m16 --sni=localhost https://127.0.0.1:18443/bytes/{4096,20000,65536}
     load 5000 -c16 --h1 --sni=localhost https://127.0.0.1:18444/large
     load 160000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1024
     load 5000 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1048576
+    load 20000 -c16 -m16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/{4096,20000,65536}
 
     # The same proxy with HTTP/2 to the origin, as services that speak gRPC are reached.
     load 100000 -c64 --h1 http://127.0.0.1:18082/bytes/1024
