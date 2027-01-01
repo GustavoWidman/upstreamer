@@ -1154,6 +1154,11 @@ impl Transport {
             Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
         }
     }
+    /// Bounds what the kernel takes ahead of what it can send, so that what is written next goes
+    /// out next.
+    pub fn bound_unsent(&self) {
+        bound_unsent(self.socket().fd());
+    }
     pub fn records(&mut self) -> Option<Records> {
         match self {
             Transport::Tls(tls) => tls.records(),
@@ -1305,6 +1310,16 @@ fn search_every_port(sock: &socket2::Socket) {
 fn quick_ack(sock: &socket2::Socket, on: bool) {
     let _ = listen::setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_QUICKACK, on.into());
 }
+
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
+fn bound_unsent(sock: BorrowedFd<'_>) {
+    const UNSENT: libc::c_int = 32 * 1024;
+    let sock = socket2::SockRef::from(&sock);
+    let _ = listen::setsockopt_int(&sock, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, UNSENT);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
+fn bound_unsent(_: BorrowedFd<'_>) {}
 
 #[cfg(test)]
 mod tests {
@@ -1505,6 +1520,21 @@ mod tests {
             let mut got = [0u8; 5];
             remote.read_exact(&mut got).unwrap();
             assert_eq!(&got, b"fghij");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_transport_bounds_what_the_kernel_holds_unsent() {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        runtime().block_on(async {
+            let io = Transport::Plain(Socket::connect(addr).await.unwrap());
+            io.bound_unsent();
+            let sock = io.socket().fd();
+            let sock = socket2::SockRef::from(&sock);
+            let unsent = listen::getsockopt_int(&sock, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT);
+            assert_eq!(unsent.unwrap(), 32 * 1024);
         });
     }
 
