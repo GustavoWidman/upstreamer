@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+/// The least the pool keeps ready for the next objects.
+const FIRST: usize = 2 << 20;
+
 pub(super) struct Pool {
     region: Region,
     segment: usize,
@@ -43,23 +46,48 @@ impl Pool {
         self.region.len() / 4
     }
 
+    /// The most an object may have to share a segment.
+    pub fn shared(&self) -> usize {
+        self.segment / 4
+    }
+
+    /// What the next segment takes: an eighth of what the pool holds, so a cache with little in
+    /// it takes little memory, and a full one has few segments to walk its index for.
+    fn next(&self, room: &Room) -> usize {
+        let held = self.region.len() - room.blank.total();
+        (held / 8 / GRAIN * GRAIN).clamp(FIRST.min(self.segment), self.segment)
+    }
+
     fn short(&self, room: &Room) -> bool {
         if room.cleared || room.stopped {
             return false;
         }
+        let next = self.next(room);
+        let sum = |own| {
+            let asked = room.asked.iter().filter(|&&a| (a > self.shared()) == own);
+            asked.sum::<usize>()
+        };
+        let wanted = next.max(sum(false).min(self.segment)) + sum(true);
+        let longest = room.asked.iter().copied().max().unwrap_or(0).max(next);
         let total = room.ready.total();
-        let sum = room.asked.iter().sum::<usize>();
-        let longest = room.asked.iter().copied().max().unwrap_or(0);
-        total < (self.segment + sum).min(self.spare())
-            || total < self.spare() && room.ready.longest() < longest.max(self.segment)
+        total < wanted.min(self.spare()) || total < self.spare() && room.ready.longest() < longest
     }
 
-    fn take(&self, least: usize, most: usize) -> Option<Range<usize>> {
+    fn take(&self, len: usize) -> Option<Range<usize>> {
         let mut room = self.room();
         if room.stopped || room.cleared {
             return None;
         }
-        let range = room.ready.take(least, most);
+        let least = len.next_multiple_of(GRAIN);
+        let most = match len > self.shared() {
+            true => least,
+            false => least.max(self.next(&room)),
+        };
+        let Room { ready, blank, .. } = &mut *room;
+        // Memory that is not ready yet costs the core a page fault for each of its pages, and less
+        // than asking the origin again for what was not stored.
+        let range = ready.take(least, most);
+        let range = range.or_else(|| blank.take(least, most));
         let short = self.short(&room);
         drop(room);
         if short {
@@ -89,7 +117,8 @@ impl Pool {
                 return Chore::Stop;
             }
             if self.short(&room) {
-                let Some(range) = room.blank.take(GRAIN, self.segment) else {
+                let next = self.next(&room);
+                let Some(range) = room.blank.take(GRAIN, next) else {
                     return Chore::Evict;
                 };
                 drop(room);
@@ -383,10 +412,6 @@ impl Segments {
         self.log.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn shared(&self) -> usize {
-        self.pool.segment / 4
-    }
-
     pub fn reserve(&self, len: usize, uri: u64) -> Option<Draft> {
         let mut log = self.log();
         let segment = |range: Range<usize>, sole| {
@@ -399,9 +424,8 @@ impl Segments {
             written: 0,
             len,
         };
-        if len > self.shared() {
-            let whole = len.next_multiple_of(GRAIN);
-            let sole = segment(self.pool.take(whole, whole)?, Some(uri));
+        if len > self.pool.shared() {
+            let sole = segment(self.pool.take(len)?, Some(uri));
             log.sealed.push_back(sole.clone());
             return Some(draft(&sole, 0));
         }
@@ -411,7 +435,7 @@ impl Segments {
             *used += len;
             return Some(draft(open, *used - len));
         }
-        let next = segment(self.pool.take(len.max(GRAIN), self.pool.segment)?, None);
+        let next = segment(self.pool.take(len.max(1))?, None);
         let first = draft(&next, 0);
         if let Some((full, _)) = log.open.replace((next, len)) {
             log.sealed.push_back(full);

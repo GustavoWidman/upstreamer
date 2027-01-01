@@ -457,10 +457,15 @@ request, such as a compressed copy's, goes only with `--all`, since nothing lead
 response is gone.
 
 The store has one thread of its own, which evicts and has memory ready before a core needs it. A
-core that finds none ready does not wait: the response goes to its client, is not stored, and is
-counted in `upstreamer_cache_no_room_total`. An evicted segment is free once the last body read
+core that finds none ready takes some that nothing was stored in yet. With none of that left it does
+not wait: the response goes to its client, is not stored, and is counted in
+`upstreamer_cache_no_room_total`. An evicted segment is free once the last body read
 from it has been sent. So enough clients that read very slowly leave the thread nothing to make
 ready until they are done. Hits go on.
+
+A segment is an eighth of what the store holds, from 2 MiB up to 1/32 of `cache.size`, and one more
+is ready behind the open one. So a store takes memory as it fills, and a full one has few segments:
+each eviction looks at the whole index.
 
 `Cache::carry` hands the store of a generation to the next one when the size is the same, or for a
 store on disk the path. The control thread shuts a store down when a reload replaces it, so its

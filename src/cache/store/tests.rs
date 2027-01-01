@@ -220,7 +220,7 @@ fn a_published_response_is_found_on_every_core(store: Kept) {
 
 fn a_body_of_any_length_comes_back_whole(store: Kept) {
     let local = Local::new(store.clone());
-    let quarter = store.segments.shared() - b"keyhead".len();
+    let quarter = store.segments.pool.shared() - b"keyhead".len();
     for (uri, len) in [0, 1, 1023, quarter, quarter + 1, SEGMENT, 3 * SEGMENT]
         .into_iter()
         .enumerate()
@@ -937,6 +937,36 @@ fn a_new_store_has_its_first_segment_ready() {
     for _ in 0..20 {
         let store = Store::<u32>::new(Store::<u32>::MIN_BUDGET, None).unwrap();
         assert!(store.segments.pool.free() >= MIB);
+    }
+}
+
+#[test]
+fn a_store_takes_memory_as_it_fills() {
+    let store = Store::<u32>::new(1024 * MIB, None).unwrap();
+    settle(&store);
+    assert!(store.stats().bytes <= 2 * MIB, "nothing is stored");
+    for (uri, mib) in (1..=64).enumerate() {
+        put(&store, uri as u64, &vec![1; MIB - 1024]);
+        settle(&store);
+        let held = store.stats().bytes;
+        assert!(
+            held <= mib * MIB * 2 + 4 * MIB,
+            "{held} bytes for {mib} MiB"
+        );
+    }
+    assert_eq!(store.stats().objects, 64);
+}
+
+#[test]
+fn a_body_longer_than_what_is_ready_is_waited_for() {
+    let store = Store::<u32>::new(1024 * MIB, None).unwrap();
+    settle(&store);
+    for (uri, mib) in [7, 20, 100].into_iter().enumerate() {
+        let body = vec![1; mib * MIB];
+        let mut guard = lead(&store, uri as u64);
+        assert!(guard.head(b"head", 0, Some(body.len())));
+        settle(&store);
+        assert!(guard.push(&body) && publish(guard, every));
     }
 }
 
