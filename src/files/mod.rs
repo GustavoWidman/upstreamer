@@ -8,12 +8,14 @@ use crate::exchange::{ASpan, Exchange};
 use crate::msg::{Known, Method, Status};
 use crate::pipeline::Response;
 use crate::plan::FilesPlan;
+use bytes::BytesMut;
 use catalog::{Catalog, Content, Data, FileEntry, Node, Want};
 use negotiate::{Conditional, RangeDecision, Validators};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IoSliceMut, Write};
 use std::ops::Range;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::ptr;
 use std::rc::Rc;
 
 pub(crate) struct FileBody {
@@ -34,8 +36,39 @@ impl FileBody {
         }
     }
 
-    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = read_at(self.fd(), buf, self.range.start);
+    /// How many bytes are left to read.
+    pub fn left(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    /// Fills `bufs` in turn with what comes next, which can be less than they take. They take no
+    /// more than what is left.
+    pub fn read(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        // SAFETY: an `IoSliceMut` is laid out as an `iovec` and is valid for writes.
+        unsafe { self.read_to(&*(ptr::from_mut(bufs) as *const [libc::iovec])) }
+    }
+
+    /// Takes what comes next, up to `most` bytes.
+    pub fn take(&mut self, most: usize) -> io::Result<BytesMut> {
+        let most = self.left().min(most as u64) as usize;
+        let mut bytes = BytesMut::with_capacity(most);
+        let part = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: most,
+        };
+        // SAFETY: the buffer has room for `most` bytes, and the kernel has written those it read.
+        unsafe {
+            let read = self.read_to(&[part])?;
+            bytes.set_len(read);
+        }
+        Ok(bytes)
+    }
+
+    /// # Safety
+    /// As for [`read_at`].
+    unsafe fn read_to(&mut self, parts: &[libc::iovec]) -> io::Result<usize> {
+        // SAFETY: the caller's parts.
+        let read = unsafe { read_at(self.fd(), parts, self.range.start) };
         let read = read.inspect_err(|e| self.failed(e))?;
         self.range.start += read as u64;
         Ok(read)
@@ -44,18 +77,25 @@ impl FileBody {
     pub fn blame(&self, at: u64) {
         if let Source::Stored(_) = self.source
             && at < self.range.end
-            && let Err(e) = read_at(self.fd(), &mut [0], at)
         {
-            self.failed(&e);
+            let mut byte = 0u8;
+            let part = libc::iovec {
+                iov_base: (&raw mut byte).cast(),
+                iov_len: 1,
+            };
+            // SAFETY: the part is the one byte.
+            if let Err(e) = unsafe { read_at(self.fd(), &[part], at) } {
+                self.failed(&e);
+            }
         }
     }
 
     #[cfg(any(test, feature = "internals"))]
     fn read_all(mut self) -> Vec<u8> {
-        let mut bytes = vec![0; (self.range.end - self.range.start) as usize];
-        let mut at = 0;
-        while at < bytes.len() {
-            at += self.read(&mut bytes[at..]).expect("the file has its range");
+        let mut bytes = Vec::new();
+        while self.left() > 0 {
+            let next = self.take(usize::MAX).expect("the file has its range");
+            bytes.extend_from_slice(&next);
         }
         bytes
     }
@@ -67,14 +107,14 @@ impl FileBody {
     }
 }
 
-fn read_at(file: BorrowedFd<'_>, buf: &mut [u8], at: u64) -> io::Result<usize> {
+/// Reads what the file has at `at` into `parts` in turn.
+///
+/// # Safety
+/// Each part has to be valid for writes.
+unsafe fn read_at(file: BorrowedFd<'_>, parts: &[libc::iovec], at: u64) -> io::Result<usize> {
     loop {
-        // SAFETY: `buf` is valid for writes of its length.
-        let read = unsafe {
-            let to = buf.as_mut_ptr().cast();
-            libc::pread(file.as_raw_fd(), to, buf.len(), at as libc::off_t)
-        };
-        match usize::try_from(read) {
+        // SAFETY: the caller's parts.
+        match usize::try_from(unsafe { sys_read_at(file.as_raw_fd(), parts, at as libc::off_t) }) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(read) => return Ok(read),
             Err(_) => {}
@@ -84,6 +124,35 @@ fn read_at(file: BorrowedFd<'_>, buf: &mut [u8], at: u64) -> io::Result<usize> {
             return Err(error);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+unsafe fn sys_read_at(file: RawFd, parts: &[libc::iovec], at: libc::off_t) -> libc::ssize_t {
+    // SAFETY: the caller's parts.
+    unsafe {
+        match parts {
+            [one] => libc::pread(file, one.iov_base, one.iov_len, at),
+            _ => libc::preadv(file, parts.as_ptr(), parts.len() as libc::c_int, at),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+unsafe fn sys_read_at(file: RawFd, parts: &[libc::iovec], at: libc::off_t) -> libc::ssize_t {
+    let mut done = 0;
+    for part in parts {
+        // SAFETY: the caller's part.
+        let read =
+            unsafe { libc::pread(file, part.iov_base, part.iov_len, at + done as libc::off_t) };
+        if read < 0 && done == 0 {
+            return read;
+        }
+        done += read.max(0);
+        if read < part.iov_len as libc::ssize_t {
+            break;
+        }
+    }
+    done
 }
 
 struct Options<'a> {
