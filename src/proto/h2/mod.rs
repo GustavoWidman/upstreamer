@@ -93,6 +93,7 @@ pub(crate) async fn serve(core: Rc<Core>, io: Transport, info: ConnInfo) {
         shutting_down: false,
         served: false,
         wrote: false,
+        unsent_bound: false,
     };
     let mut drain = pin!(core.until_drain());
     let end = poll_fn(|cx| driver.poll(cx, drain.as_mut())).await;
@@ -126,6 +127,7 @@ struct Driver<'a> {
     shutting_down: bool,
     served: bool,
     wrote: bool,
+    unsent_bound: bool,
 }
 
 struct Arrived {
@@ -205,6 +207,10 @@ impl<'a> Driver<'a> {
     /// Fills the output with a frame of each stream that waits, as far as there is room.
     #[inline(never)]
     fn take_turns(&mut self) {
+        // What the kernel holds already goes out ahead of a shorter answer that comes next.
+        if !std::mem::replace(&mut self.unsent_bound, true) {
+            self.io.bound_unsent();
+        }
         for _ in 1..OUT_HIGH / MAX_FRAME {
             if !self.conn.engine.borrow().granted() {
                 break;
