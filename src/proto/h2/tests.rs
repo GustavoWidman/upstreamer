@@ -2381,7 +2381,6 @@ mod any_client {
 
 mod driver {
     use crate::net::Socket;
-    use crate::proxy::tls::ClientStream;
     use crate::runtime::testing::{free_addr, plan_from, served};
     use crate::runtime::{Generation, TlsState, allowed_cpus, spawn_workers, stop};
     use crate::tls::{self, TicketKeys};
@@ -2421,9 +2420,7 @@ mod driver {
         config.alpn_protocols = vec![b"h2".to_vec()];
         let sock = Socket::connect(addr).await.unwrap();
         let name = "test.example".try_into().unwrap();
-        let io = ClientStream::connect(sock, Arc::new(config), name)
-            .await
-            .unwrap();
+        let (io, _) = tls::connect(sock, Arc::new(config), name).await.unwrap();
         let (send, conn) = ::h2::client::handshake(io).await.unwrap();
         tokio::spawn(conn);
         send

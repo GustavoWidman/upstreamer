@@ -7,6 +7,8 @@ use ring::aead::{
     AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
     UnboundKey,
 };
+use rustls::client::ClientConnectionData;
+use rustls::kernel::KernelConnection;
 use rustls::{
     AlertDescription, CipherSuite, ConnectionTrafficSecrets, Error, ExtractedSecrets,
     InvalidMessage, PeerMisbehaved, SupportedCipherSuite,
@@ -27,7 +29,11 @@ pub(crate) const MAX_RECORD: usize = HEADER + MAX_PLAINTEXT + 2048;
 const ALERT: u8 = 21;
 const HANDSHAKE: u8 = 22;
 const APPLICATION_DATA: u8 = 23;
+const HELLO_REQUEST: u8 = 0;
+const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
+/// The longest handshake message taken from an origin, as in rustls.
+const MAX_MESSAGE: usize = 0xffff;
 const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
 const WARNING: u8 = 1;
@@ -412,9 +418,36 @@ pub(crate) struct Session {
     seal_limit: u64,
     owe_key_update: bool,
     quiet: u8,
+    origin: Option<Box<Origin>>,
+}
+
+/// What a session keeps when the peer is the server: rustls's part that stores session tickets,
+/// and the start of a handshake message whose rest is in the next record.
+struct Origin {
+    tickets: KernelConnection<ClientConnectionData>,
+    part: Vec<u8>,
 }
 
 impl Session {
+    /// The session of a connection that this process opened. [`Session::new`] is for one that it
+    /// accepted.
+    pub fn with_origin(
+        extracted: ExtractedSecrets,
+        tickets: KernelConnection<ClientConnectionData>,
+        traffic: Option<Secrets>,
+    ) -> Result<Session, Error> {
+        let traffic = traffic.map(|Secrets { client, server }| Secrets {
+            client: server,
+            server: client,
+        });
+        let session = Session::new(extracted, tickets.negotiated_cipher_suite(), traffic)?;
+        let part = Vec::new();
+        Ok(Session {
+            origin: Some(Box::new(Origin { tickets, part })),
+            ..session
+        })
+    }
+
     pub fn new(
         extracted: ExtractedSecrets,
         suite: SupportedCipherSuite,
@@ -470,6 +503,7 @@ impl Session {
             seal_limit: seal_limit(suite),
             owe_key_update: false,
             quiet: 0,
+            origin: None,
         })
     }
 
@@ -553,6 +587,7 @@ impl Session {
             seal_limit: seal_limit(suite),
             owe_key_update: state.owe_key_update,
             quiet: state.quiet,
+            origin: None,
         })
     }
 
@@ -680,10 +715,13 @@ impl Session {
         }
         self.open.seq += 1;
         let opened = match typ {
+            HANDSHAKE => self.post_handshake(&buf[content])?,
+            _ if self.origin.as_ref().is_some_and(|o| !o.part.is_empty()) => {
+                return Err(unexpected("a record inside a handshake message"));
+            }
             APPLICATION_DATA if content.is_empty() => Opened::Nothing,
             APPLICATION_DATA => Opened::Data(content),
             ALERT => self.alert(&buf[content])?,
-            HANDSHAKE => self.post_handshake(&buf[content])?,
             _ => return Err(Error::InvalidMessage(InvalidMessage::InvalidContentType)),
         };
         if opened == Opened::Nothing {
@@ -713,17 +751,58 @@ impl Session {
     /// A client may send only a KeyUpdate after the TLS 1.3 handshake (no renegotiation in
     /// TLS 1.2). The record must hold exactly that message: keys change right after it.
     fn post_handshake(&mut self, message: &[u8]) -> Result<Opened, Error> {
+        if self.origin.is_some() {
+            self.hear_origin(message)?;
+            return Ok(Opened::Nothing);
+        }
         let &[KEY_UPDATE, 0, 0, 1, request] = message else {
             return Err(unexpected("handshake message after the handshake"));
         };
+        self.key_update(request)?;
+        Ok(Opened::Nothing)
+    }
+
+    fn key_update(&mut self, request: u8) -> Result<(), Error> {
         if self.framing != Framing::Tls13 || request > 1 {
             return Err(Error::InvalidMessage(InvalidMessage::InvalidKeyUpdate));
         }
         self.update(false)?;
-        if request == 1 {
-            self.owe_key_update = true;
+        self.owe_key_update |= request == 1;
+        Ok(())
+    }
+
+    /// An origin also sends session tickets, several to a record or one over many (RFC 8446
+    /// 5.1), and may ask for a renegotiation, which a client may ignore (RFC 5246 7.4.1.1).
+    #[cold]
+    fn hear_origin(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let Some(origin) = &mut self.origin else {
+            return Ok(());
+        };
+        let mut held = std::mem::take(&mut origin.part);
+        held.extend_from_slice(bytes);
+        let mut rest = &held[..];
+        while let &[typ, a, b, c, ref tail @ ..] = rest {
+            let len = u32::from_be_bytes([0, a, b, c]) as usize;
+            if len > MAX_MESSAGE {
+                return Err(Error::InvalidMessage(
+                    InvalidMessage::HandshakePayloadTooLarge,
+                ));
+            }
+            let Some((message, tail)) = tail.split_at_checked(len) else {
+                break;
+            };
+            rest = tail;
+            match (typ, message) {
+                (NEW_SESSION_TICKET, _) if self.framing == Framing::Tls13 => {
+                    origin.tickets.handle_new_session_ticket(message)?;
+                }
+                (HELLO_REQUEST, []) if self.framing != Framing::Tls13 => {}
+                (KEY_UPDATE, &[request]) if rest.is_empty() => return self.key_update(request),
+                _ => return Err(unexpected("handshake message after the handshake")),
+            }
         }
-        Ok(Opened::Nothing)
+        origin.part = rest.to_vec();
+        Ok(())
     }
 
     pub fn seal_into(
@@ -1103,6 +1182,17 @@ pub mod harness {
             traffic,
             client,
         }
+    }
+
+    /// Seals records of any type with the keys of one side of a connection.
+    #[cfg(test)]
+    pub(crate) fn sealer(
+        suite: SupportedCipherSuite,
+        sending: &(u64, ConnectionTrafficSecrets),
+    ) -> impl FnMut(u8, &[u8]) -> Vec<u8> + use<> {
+        let (framing, cipher, _) = layout(suite).unwrap();
+        let mut keys = Keys::extracted(cipher, sending).unwrap();
+        move |typ, plain| seal(framing, &mut keys, typ, plain, 0)
     }
 
     thread_local! {

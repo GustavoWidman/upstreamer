@@ -3,9 +3,8 @@ pub(crate) mod http2;
 pub(crate) mod pool;
 pub(crate) mod relay;
 pub(crate) mod timer;
-pub(crate) mod tls;
 
-pub(crate) use conn::{UpstreamConn, UpstreamIo};
+pub(crate) use conn::UpstreamConn;
 
 use crate::body::{Allowance, Body, RequestBody};
 use crate::exchange::{Exchange, Proto};
@@ -798,11 +797,11 @@ async fn connect(
     core: &Core,
     upstreams: &Upstreams,
     id: OriginId,
-) -> Result<UpstreamIo, ProxyError> {
+) -> Result<Transport, ProxyError> {
     let up = &upstreams.origin(id).spec;
     let (sock, addr) = reach(core, upstreams, id, Socket::connect).await?;
     let Some(tls) = &up.tls else {
-        return Ok(UpstreamIo::Plain(Transport::Plain(sock)));
+        return Ok(Transport::Plain(sock));
     };
     let name = match &tls.server_name {
         Some(name) => ServerName::try_from(name.to_string())
@@ -811,15 +810,15 @@ async fn connect(
     };
     let http2 = up.protocol == OriginProtocol::Http2;
     let config = core.upstreams.client_tls(tls.verify, http2);
-    let stream = tls::ClientStream::connect(sock, config, name)
+    let (stream, proto) = Box::pin(crate::tls::connect(sock, config, name))
         .await
         .map_err(ProxyError::Tls)?;
-    if http2 && !stream.chose_h2() {
+    if http2 && proto != Proto::H2 {
         return Err(ProxyError::Tls(io::Error::other(
             "it did not choose `h2` by ALPN",
         )));
     }
-    Ok(UpstreamIo::Tls(Box::new(stream)))
+    Ok(stream)
 }
 
 pub(crate) async fn reach<S>(

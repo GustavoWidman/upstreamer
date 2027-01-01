@@ -1196,6 +1196,25 @@ impl Transport {
             Transport::Tls(tls) => &tls.sock,
         }
     }
+    pub fn plain_socket(&mut self) -> Option<&mut Socket> {
+        match self {
+            Transport::Plain(sock) => Some(sock),
+            Transport::Tls(_) => None,
+        }
+    }
+    /// Whether an idle connection has an end or bytes, the start of a record among them, that
+    /// its next exchange would take for its own.
+    pub fn hung_up_or_readable(&self) -> bool {
+        let held = matches!(self, Transport::Tls(tls) if tls.peer_closed || tls.rx.is_some());
+        held || self.socket().hung_up_or_readable()
+    }
+    #[cfg(target_os = "epitaph")]
+    pub async fn read_head(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        match self {
+            Transport::Plain(sock) => sock.read_head(buf).await,
+            Transport::Tls(tls) => tls.read(buf).await,
+        }
+    }
     pub fn set_write_stall(&mut self, limit: Duration) {
         match self {
             Transport::Plain(sock) => sock.set_write_stall(limit),

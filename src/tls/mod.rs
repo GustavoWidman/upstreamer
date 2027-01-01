@@ -12,6 +12,7 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKe
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::{Buf, BytesMut};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -19,6 +20,7 @@ use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, Resol
 use rustls::server::{ServerConnectionData, UnbufferedServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncodeTlsData, InsufficientSizeError};
+use rustls::unbuffered::{UnbufferedConnectionCommon, UnbufferedStatus};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::collections::HashMap;
 use std::fmt;
@@ -556,7 +558,7 @@ pub(crate) fn client_config(verify: bool) -> Arc<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("aws-lc-rs supports TLS 1.2 and 1.3");
-    let config = if verify {
+    let mut config = if verify {
         builder
             .with_root_certificates(system_roots())
             .with_no_client_auth()
@@ -566,6 +568,8 @@ pub(crate) fn client_config(verify: bool) -> Arc<rustls::ClientConfig> {
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
             .with_no_client_auth()
     };
+    config.enable_secret_extraction = true;
+    config.key_log = Arc::new(schedule::Capture);
     Arc::new(config)
 }
 
@@ -642,8 +646,8 @@ impl ServerCertVerifier for AcceptAnyCert {
 
 #[derive(Debug)]
 pub(crate) enum TlsError {
-    Handshake(#[expect(dead_code, reason = "the debug log shows it")] rustls::Error),
-    Io(#[expect(dead_code, reason = "the debug log shows it")] std::io::Error),
+    Handshake(rustls::Error),
+    Io(std::io::Error),
     Timeout,
 }
 
@@ -659,51 +663,133 @@ impl From<std::io::Error> for TlsError {
     }
 }
 
+impl From<TlsError> for io::Error {
+    fn from(e: TlsError) -> io::Error {
+        match e {
+            TlsError::Handshake(e) => io::Error::new(io::ErrorKind::InvalidData, e),
+            TlsError::Io(e) => e,
+            TlsError::Timeout => io::ErrorKind::TimedOut.into(),
+        }
+    }
+}
+
 pub(crate) async fn accept_within(
-    mut sock: Socket,
+    sock: Socket,
     config: Arc<rustls::ServerConfig>,
     timeout: Duration,
 ) -> Result<(Transport, Proto), TlsError> {
-    let conn = UnbufferedServerConnection::new(config)?;
-    let handshake = async {
-        let mut rx = BytesMut::new();
-        let mut tx = BytesMut::new();
+    let mut conn = UnbufferedServerConnection::new(config)?;
+    let (done, traffic) = tokio::time::timeout(timeout, Shaken::hands(sock, &mut *conn))
+        .await
+        .map_err(|_| TlsError::Timeout)??;
+    let proto = match conn.alpn_protocol() {
+        Some(b"h2") => Proto::H2,
+        // A TLS-ALPN-01 validation ends with the handshake (RFC 8737 section 3).
+        Some(crate::acme::ALPN) => {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+        }
+        _ => Proto::H1,
+    };
+    let (extracted, kernel) = conn.dangerous_into_kernel_connection()?;
+    let suite = kernel.negotiated_cipher_suite();
+    let session = record::Session::new(extracted, suite, traffic)?;
+    Ok((done.stream(session), proto))
+}
+
+/// Opens a TLS session with an origin, on a connection that is up.
+pub(crate) async fn connect(
+    sock: Socket,
+    config: Arc<rustls::ClientConfig>,
+    name: ServerName<'static>,
+) -> io::Result<(Transport, Proto)> {
+    let connect = async {
+        let mut conn = UnbufferedClientConnection::new(config, name)?;
+        let (done, traffic) = Shaken::hands(sock, &mut *conn).await?;
+        let proto = match conn.alpn_protocol() {
+            Some(b"h2") => Proto::H2,
+            _ => Proto::H1,
+        };
+        let (extracted, kernel) = conn.dangerous_into_kernel_connection()?;
+        let session = record::Session::with_origin(extracted, kernel, traffic)?;
+        Ok::<_, TlsError>((done.stream(session), proto))
+    };
+    Ok(connect.await?)
+}
+
+/// A connection whose handshake is done, with what is received and not opened, and what is
+/// encoded and not sent.
+struct Shaken {
+    sock: Socket,
+    rx: BytesMut,
+    tx: BytesMut,
+}
+
+impl Shaken {
+    async fn hands<S: Side>(
+        mut sock: Socket,
+        conn: &mut UnbufferedConnectionCommon<S>,
+    ) -> Result<(Shaken, Option<schedule::Secrets>), TlsError> {
+        let (mut rx, mut tx) = (BytesMut::new(), BytesMut::new());
         match handshake(&mut sock, conn, &mut rx, &mut tx).await {
-            Ok(done) => Ok((done, rx, tx)),
+            Ok(traffic) => Ok((Shaken { sock, rx, tx }, traffic)),
             Err(e) => {
                 net::put_ciphertext(rx);
                 net::put_ciphertext(tx);
                 Err(e)
             }
         }
-    };
-    let ((conn, proto, traffic), rx, tx) = tokio::time::timeout(timeout, handshake)
-        .await
-        .map_err(|_| TlsError::Timeout)??;
-    let (extracted, kernel) = conn.dangerous_into_kernel_connection()?;
-    let session = record::Session::new(extracted, kernel.negotiated_cipher_suite(), traffic)?;
-    Ok((
-        Transport::Tls(Box::new(TlsStream::new(sock, session, rx, tx))),
-        proto,
-    ))
+    }
+
+    fn stream(self, session: record::Session) -> Transport {
+        Transport::Tls(Box::new(TlsStream::new(
+            self.sock, session, self.rx, self.tx,
+        )))
+    }
 }
 
-async fn handshake(
+/// The side of a handshake that this process has. rustls has the same method on both, without a
+/// trait for it.
+trait Side: Sized {
+    fn process<'c, 'i>(
+        conn: &'c mut UnbufferedConnectionCommon<Self>,
+        records: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self>;
+}
+
+impl Side for ServerConnectionData {
+    fn process<'c, 'i>(
+        conn: &'c mut UnbufferedConnectionCommon<Self>,
+        records: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self> {
+        conn.process_tls_records(records)
+    }
+}
+
+impl Side for ClientConnectionData {
+    fn process<'c, 'i>(
+        conn: &'c mut UnbufferedConnectionCommon<Self>,
+        records: &'i mut [u8],
+    ) -> UnbufferedStatus<'c, 'i, Self> {
+        conn.process_tls_records(records)
+    }
+}
+
+async fn handshake<S: Side>(
     sock: &mut Socket,
-    mut conn: UnbufferedServerConnection,
+    conn: &mut UnbufferedConnectionCommon<S>,
     rx: &mut BytesMut,
     tx: &mut BytesMut,
-) -> Result<(UnbufferedServerConnection, Proto, Option<schedule::Secrets>), TlsError> {
+) -> Result<Option<schedule::Secrets>, TlsError> {
     // The front of `rx` given to rustls. It grows one whole record at a time, only when rustls
-    // is blocked mid-handshake, so rustls never opens the application data that may follow the
-    // client's last flight: those records stay in `rx` for the record layer. A handshake
-    // message split across records stays in this region, joined in place by rustls, until the
-    // record that completes it is given.
+    // is blocked mid-handshake, so rustls never opens what may follow the peer's last flight:
+    // those records stay in `rx` for the record layer. A handshake message split across records
+    // stays in this region, joined in place by rustls, until the record that completes it is
+    // given.
     let mut fed = 0;
     let mut traffic = None;
     loop {
         REFUSED.set(None);
-        let status = conn.process_tls_records(&mut rx[..fed]);
+        let status = S::process(conn, &mut rx[..fed]);
         if let Some(secrets) = schedule::take() {
             traffic = Some(secrets);
         }
@@ -715,7 +801,7 @@ async fn handshake(
             }
             Ok(ConnectionState::TransmitTlsData(data)) => {
                 data.done();
-                Next::Transmit
+                Next::Process
             }
             Ok(ConnectionState::BlockedHandshake) => Next::Receive,
             Ok(ConnectionState::WriteTraffic(_)) => Next::Traffic,
@@ -729,7 +815,7 @@ async fn handshake(
                 rx.advance(discard);
                 match REFUSED.take() {
                     Some(refusal) => refuse(sock, refusal),
-                    None => send_alert(sock, &mut conn, tx),
+                    None => send_alert(sock, conn, tx),
                 }
                 return Err(e.into());
             }
@@ -738,25 +824,18 @@ async fn handshake(
         fed -= discard;
         match next {
             Next::Process => {}
-            Next::Transmit if !conn.is_handshaking() && conn.protocol_version() == TLS13 => {}
-            Next::Transmit => {
-                sock.write_all_vectored(&mut [IoSlice::new(tx)]).await?;
-                tx.clear();
-            }
             Next::Traffic if !conn.is_handshaking() => {
-                let proto = match conn.alpn_protocol() {
-                    Some(b"h2") => Proto::H2,
-                    // A TLS-ALPN-01 validation ends with the handshake (RFC 8737 section 3).
-                    Some(crate::acme::ALPN) => {
-                        return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
-                    }
-                    _ => Proto::H1,
-                };
-                return Ok((conn, proto, traffic));
+                // What ends a TLS 1.3 handshake leaves with the first data. A TLS 1.2 server's
+                // last flight (its Finished) is what lets the client send.
+                if conn.protocol_version() != TLS13 {
+                    send(sock, tx).await?;
+                }
+                return Ok(traffic);
             }
             Next::Receive | Next::Traffic => match record::record_len(&rx[fed..])? {
                 Some(len) => fed += len,
                 None => {
+                    send(sock, tx).await?;
                     wait(sock, rx, tx).await?;
                     if sock.read(rx).await? == 0 {
                         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -765,6 +844,14 @@ async fn handshake(
             },
         }
     }
+}
+
+async fn send(sock: &mut Socket, tx: &mut BytesMut) -> io::Result<()> {
+    if !tx.is_empty() {
+        sock.write_all_vectored(&mut [IoSlice::new(tx)]).await?;
+        tx.clear();
+    }
+    Ok(())
 }
 
 async fn wait(sock: &Socket, rx: &mut BytesMut, tx: &mut BytesMut) -> io::Result<()> {
@@ -785,21 +872,15 @@ async fn wait(sock: &Socket, rx: &mut BytesMut, tx: &mut BytesMut) -> io::Result
     Ok(())
 }
 
-/// A TLS 1.2 server's last flight (its Finished) is what lets the client send, so only TLS 1.3
-/// defers what follows the handshake.
 const TLS13: Option<rustls::ProtocolVersion> = Some(rustls::ProtocolVersion::TLSv1_3);
 
 enum Next {
     Process,
-    Transmit,
     Receive,
     Traffic,
 }
 
-fn encode(
-    data: &mut EncodeTlsData<'_, ServerConnectionData>,
-    tx: &mut BytesMut,
-) -> Result<(), rustls::Error> {
+fn encode<S>(data: &mut EncodeTlsData<'_, S>, tx: &mut BytesMut) -> Result<(), rustls::Error> {
     // An empty buffer gets the record's size back, so `tx` grows by that and no more.
     let room = match data.encode(&mut []) {
         Ok(_) => return Ok(()),
@@ -828,11 +909,10 @@ fn encode(
     }
 }
 
-fn send_alert(sock: &Socket, conn: &mut UnbufferedServerConnection, tx: &mut BytesMut) {
+fn send_alert<S: Side>(sock: &Socket, conn: &mut UnbufferedConnectionCommon<S>, tx: &mut BytesMut) {
     // With nothing left to write, rustls would read on, and `rx` is not given here.
     while conn.wants_write()
-        && let Ok(ConnectionState::EncodeTlsData(mut data)) =
-            conn.process_tls_records(&mut []).state
+        && let Ok(ConnectionState::EncodeTlsData(mut data)) = S::process(conn, &mut []).state
     {
         if encode(&mut data, tx).is_err() {
             break;
