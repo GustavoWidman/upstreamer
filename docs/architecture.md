@@ -126,6 +126,7 @@ command line.
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the keys and secrets that follow from the traffic secrets rustls derived |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/queue.rs` | connections on a queue of Epitaph's kernel, in builds for Epitaph only |
+| `src/net/queue/datagrams.rs` | the sockets of UDP forwards on that queue |
 | `src/net/splice.rs` | moving bytes between two sockets inside the kernel through a pipe, and a core's spare pipes (Linux) |
 | `src/net/udp.rs` | sockets whose datagrams go on to another socket: receiving and sending many with one call, runs of equal datagrams (Linux) |
 | `src/net/listen.rs` | per-core listening sockets |
@@ -401,6 +402,20 @@ that come then would wait while all of them closed their sockets at once.
   When the address is no longer served, sessions end at once: each holds the socket, and the kernel
   would go on giving it datagrams that nobody reads. Those of a forward end too when another takes
   its address. For the same reason, HTTP/3 connections end when a forward takes theirs.
+
+On Epitaph the sockets are on the core's queue (`net::queue::Datagrams`). The kernel lends what
+arrives in runs of up to 512 datagrams, whether or not they were sent as one, and a run goes to the
+other socket from where it lies: a send names the lent bytes and has a label of 64 bytes, which says
+who gets them and how long each datagram is. The socket to an origin goes there only once it has
+carried eight messages: to take one on costs more than the queue saves on a client that asks once.
+A loss or a refusal is told in a later turn than the
+send. A datagram of more than 65,472 bytes, which only fragments can carry, does not fit in what the
+kernel lends and is lost.
+
+The queue takes everything out of a socket that it serves, so it has to let go of one before another
+process reads it (`udp::Table::rest`). Once a core's receiving task is gone, the table closes the
+socket's place on the queue, passes on what the queue had told of by then, and sends late answers
+through the plain socket. What comes after that stays in the socket.
 
 ## Response cache
 
@@ -679,18 +694,19 @@ the runtime is one call however many connections had something to do in it.
   takes a turn at once, because its bytes belong to the caller.
 - A connection that sends faster than its peer reads is told so (`BEHIND`) and waits for
   `ROOM`, within the same stall limit as a polled socket.
-- The connections of TCP forwards are on the queue as those of requests are.
-- Listeners, UDP forwards, QUIC, connections that move to another process and everything on the
-  control thread use descriptors and the reactor. A connection that moves leaves the queue first. Turns go on until all
-  that arrived for it is in the program, and then its descriptor is an ordinary socket again.
+- The connections of TCP forwards are on the queue as those of requests are, and so are the
+  sockets of UDP forwards.
+- Listeners, QUIC, connections that move to another process and everything on the control thread
+  use descriptors and the reactor. A connection that moves leaves the queue first. Turns go on until
+  all that arrived for it is in the program, and then its descriptor is an ordinary socket again.
 - Clients that do not read must not keep the queue's memory from the others, which then receive
   nothing. When the kernel asks for turns and has nothing to say several times in a row, unread
   bytes move to memory of the program, those that wait longest first. They count as unread until a
   task reads them, so a connection never holds more than 512 KiB in both places.
 
 Each core asks the kernel for a queue once. A kernel that has none (Linux says `ENOSYS`), or has
-another revision of the calls, leaves the core with polled sockets. The first core logs which of
-the two is in use.
+another revision of the calls, leaves the core with polled sockets. One that has queues for
+connections only leaves it with polled sockets for UDP. The first core logs which is in use.
 
 ## Replacing the running program
 
