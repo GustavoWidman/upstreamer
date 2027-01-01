@@ -60,7 +60,8 @@ def _bold(server: str) -> str:
 
 def _sentence(title: str) -> str:
     """A chart's lowercase title as the page writes it."""
-    title = title.replace("http/", "HTTP/").replace("tls", "TLS").replace("tcp", "TCP").replace("udp", "UDP")
+    for name in ("HTTP/", "TLS", "TCP", "UDP", "WebSocket"):
+        title = title.replace(name.lower(), name)
     return title[0].upper() + title[1:]
 
 
@@ -226,7 +227,8 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
         g = groups.get(name)
         if g:
             single.append(_compared(_sentence(title), _results(g), less=name in charts.LESS))
-    loads, single = [r for r in loads if r], [r for r in single if r]
+    more = [_compared(_sentence(title), _results(groups[name]), less=name in charts.LESS) for name, title in charts.MORE if name in groups]
+    loads, single, more = ([r for r in rows if r] for rows in (loads, single, more))
     lines = []
     if loads:
         lines += ["## Page loads", "",
@@ -244,6 +246,16 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
                   "thing costs. Requests per second, except the last row, which is memory.", "",
                   *_figure("benchmarks", "requests per second of each server in eight tests, and its memory for 10,000 idle connections"),
                   *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", single)]
+    if more:
+        lines += ["## More tests", "",
+                  "The same for more of what a proxy is asked to do. Each of the 10,000 busy connections always waits for "
+                  "an answer; the other tests have 32 to 256 connections. A WebSocket message goes to the origin and "
+                  "back. Access logs are off in every other test. Requests or messages per second, except the last "
+                  "three rows, which are memory: of the proxy's processes alone for HTTP/2 and HTTP/3, as for idle TLS "
+                  "connections above, and with what the kernel keeps for its sockets for WebSockets.", "",
+                  *_figure("more", "requests or messages per second of each server in six more tests, and its memory for "
+                                   "10,000 idle HTTP/2 and HTTP/3 connections and WebSockets"),
+                  *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", more)]
     return lines
 
 

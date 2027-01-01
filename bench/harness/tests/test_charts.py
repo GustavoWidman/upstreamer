@@ -1,8 +1,9 @@
 import unittest
 import xml.etree.ElementTree as ET
 
-from harness import charts
+from harness import charts, docs
 from harness.report import summarize_mix
+from harness.scenarios import SCENARIOS
 from harness.tests.records import climb
 
 
@@ -31,6 +32,25 @@ class Charts(unittest.TestCase):
         texts = drawn(charts.micro_panels(summary, "lan", "fleet"))
         self.assertIn("http/3", texts)
         self.assertNotIn("caddy", texts)
+
+    def test_memory_is_better_when_less_in_every_figure(self):
+        drawn = [s for s, _ in (*charts.SCENARIOS, *charts.MORE, *charts.CACHE, *charts.FORWARDS)]
+        self.assertEqual(len(drawn), len(set(drawn)))
+        self.assertEqual({s.name for s in SCENARIOS.values() if s.idle}, {s for s in drawn if SCENARIOS[s].idle})
+        self.assertEqual({s for s in drawn if SCENARIOS[s].idle}, {s for s in charts.LESS if SCENARIOS[s].idle})
+
+    def test_the_page_has_a_figure_and_a_table_of_the_further_tests(self):
+        rates = {"upstreamer": 5e4, "nginx": 4e4}
+        memory = {"upstreamer": 200 * 2**20, "h2o": 100 * 2**20, "nginx": 300 * 2**20}
+        summary = {"groups": [group("h1-tls-10k", rates), group("ws", rates), group("idle-ws", memory)]}
+        page = "\n".join(docs.comparison_section(summary))
+        self.assertNotIn("## One thing at a time", page)
+        for want in ("## More tests", "img/more-light.svg", "| 10,000 busy TLS connections | 50,000 | 40,000 (nginx) | +25% |",
+                     "| WebSocket messages, there and back | 50,000 | 40,000 (nginx) | +25% |",
+                     "| 10,000 idle WebSockets | 200.0 MiB | 100.0 MiB (h2o) | +100% |"):
+            self.assertIn(want, page)
+        units = [unit for _, unit, _ in charts.micro_panels(summary, "lan", "fleet", charts.MORE)]
+        self.assertEqual(units, ["requests per second", "messages per second", charts.LESS["idle-ws"]])
 
     def test_the_cache_figure_has_room_for_the_longest_name(self):
         medians = {"upstreamer": 8e5, "upstreamer-disk": 8e5, "nginx": 4e5}
