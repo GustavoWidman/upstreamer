@@ -265,6 +265,10 @@ lead the cores back to even, and one of two would have nearly all of them at tim
 has accepted four more than another one in the last eight seconds, and still has them, gives it the
 next one (`runtime::arrivals`). Older connections mostly rest and do not count.
 
+A core accepts up to 16 connections in a row, or 4 that start with a TLS handshake, and then runs
+every other ready task once. So a core with more to do than it can keeps the rest in the listen
+queue, where they cost little, and many that come together do not wait for each other.
+
 The control thread is the main thread. It compiles plans, loads certificates and publishes a
 `runtime::Generation` to every core. A connection reads `Core::snapshot` once per request, so
 a reload applies to the next request of each connection, and a request in flight finishes

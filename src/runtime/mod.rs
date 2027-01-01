@@ -1230,11 +1230,25 @@ async fn accepted(core: &Core, listener: &Listener) -> Arrival {
     }
 }
 
+/// How many connections a core accepts before every other ready task has its turn.
+///
+/// If it is one, each of many that come together waits while all before it are served once more.
+/// If it is large, a core that gets more than it can serve has ever more of them unanswered. A TLS
+/// handshake takes a core as long as some twenty requests.
+const fn at_once(kind: ListenerKind) -> usize {
+    match kind {
+        ListenerKind::Https => 4,
+        _ => 16,
+    }
+}
+
 async fn accept_loop(core: Rc<Core>, listener: Listener) {
     loop {
-        let arrival = accepted(&core, &listener).await;
-        if let Some(arrival) = core.arrivals.deal(arrival) {
-            core.take(arrival);
+        for _ in 0..at_once(listener.key.kind) {
+            let arrival = accepted(&core, &listener).await;
+            if let Some(arrival) = core.arrivals.deal(arrival) {
+                core.take(arrival);
+            }
         }
         next_turn().await;
     }
@@ -1242,6 +1256,7 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
 
 /// Serves what other cores give this one, until it drains and has served what they gave before.
 async fn receive(core: Rc<Core>, mut inbox: mpsc::UnboundedReceiver<Arrival>) {
+    let mut taken = 0;
     loop {
         if core.draining.get() {
             inbox.close();
@@ -1253,8 +1268,13 @@ async fn receive(core: Rc<Core>, mut inbox: mpsc::UnboundedReceiver<Arrival>) {
         let Some(arrival) = next else {
             return;
         };
+        taken += 1;
+        let pause = taken >= at_once(arrival.key.kind);
         core.take(arrival);
-        next_turn().await;
+        if pause {
+            taken = 0;
+            next_turn().await;
+        }
     }
 }
 
@@ -1970,8 +1990,8 @@ mod tests {
     }
 
     #[test]
-    fn a_core_answers_what_it_took_before_it_takes_more() {
-        const QUEUED: usize = 64;
+    fn a_core_takes_some_connections_and_answers_them_before_it_takes_more() {
+        const QUEUED: usize = 96;
         let addr = free_addr();
         let generation = generation(1, &[addr]);
         let key = generation.plan.listeners[0].key;
@@ -2002,7 +2022,8 @@ mod tests {
             }
             most
         });
-        assert!(most < QUEUED / 4, "{most} open at once");
+        let some = at_once(key.kind);
+        assert!((some..=4 * some).contains(&most), "{most} open at once");
     }
 
     #[test]
