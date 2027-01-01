@@ -567,11 +567,9 @@ impl Conn {
             self.buf.drain(..self.start);
             self.start = 0;
         }
-        let old = self.buf.len();
-        self.buf.resize(old + READ_CHUNK, 0);
-        let n = self.stream.read(&mut self.buf[old..]).await?;
-        self.buf.truncate(old + n);
-        Ok(n > 0)
+        // Into the vector's spare room, so a connection touches only the memory its requests fill.
+        self.buf.reserve(READ_CHUNK);
+        Ok(self.stream.read_buf(&mut self.buf).await? > 0)
     }
 
     async fn skip(&mut self, mut n: usize) -> std::io::Result<()> {
