@@ -829,7 +829,10 @@ fn encode(
 }
 
 fn send_alert(sock: &Socket, conn: &mut UnbufferedServerConnection, tx: &mut BytesMut) {
-    while let Ok(ConnectionState::EncodeTlsData(mut data)) = conn.process_tls_records(&mut []).state
+    // With nothing left to write, rustls would read on, and `rx` is not given here.
+    while conn.wants_write()
+        && let Ok(ConnectionState::EncodeTlsData(mut data)) =
+            conn.process_tls_records(&mut []).state
     {
         if encode(&mut data, tx).is_err() {
             break;
