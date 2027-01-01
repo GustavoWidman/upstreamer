@@ -10,15 +10,16 @@
 //!                     [--lag-limit-us N] [--stall-us N] --out RESULT.json
 //! bench-client idle   --protocol h2|h3|ws --target ADDR:PORT [--sni NAME] [--path P]
 //!                     [--connections N] [--concurrency N] [--hold S] [--timeout S]
-//! bench-client ws     --target ADDR:PORT [--sni NAME] [--path P] [--connections N] [--bytes N]
-//!                     [--cpus 1,2,3 | --threads N] [--timeout S] --duration S
+//! bench-client load   --protocol h1|ws --target ADDR:PORT [--sni NAME] --path P --bytes N
+//!                     [--connections N] [--concurrency N] [--cpus 1,2,3 | --threads N]
+//!                     [--timeout S] [--wait stdin] --duration S
 //! bench-client sink   --listen ADDR:PORT --cert PEM --key PEM [--threads N]
 //! ```
 //!
 //! `trace` draws a trace from a seed and the inputs (trace.rs); `replay` sends it open loop to
 //! a server and writes the result as JSON (replay.rs); `idle` opens connections, leaves them alone
-//! and checks that they still answer (idle.rs); `ws` sends messages over WebSockets and waits for
-//! each to come back (ws.rs); `sink` answers `/bytes/<n>` over
+//! and checks that they still answer (idle.rs); `load` sends requests, or messages over
+//! WebSockets, in a closed loop over connections it has opened before (load.rs); `sink` answers `/bytes/<n>` over
 //! HTTP/1.1 and HTTP/2 on TLS and over HTTP/3 on QUIC, the far end of a `direct` run that
 //! measures the client's own ceiling (sink.rs).
 
@@ -28,6 +29,7 @@ mod h2c;
 mod h3;
 mod headers;
 mod idle;
+mod load;
 mod replay;
 mod sink;
 mod stall;
@@ -254,19 +256,22 @@ fn cmd_idle(args: &[String]) {
     println!("BENCH_IDLE_RESULT {result}");
 }
 
-fn cmd_ws(args: &[String]) {
+fn cmd_load(args: &[String]) {
     let f = flags(
         args,
         &[
+            "protocol",
             "target",
             "sni",
             "path",
             "connections",
+            "concurrency",
             "bytes",
             "cpus",
             "threads",
             "timeout",
             "duration",
+            "wait",
         ],
     );
     let cpus = f.get("cpus").map(|c| cpus(c)).unwrap_or_default();
@@ -276,18 +281,21 @@ fn cmd_ws(args: &[String]) {
     } else {
         cpus.len()
     };
-    let result = ws::run(ws::Config {
+    let result = load::run(load::Config {
         target: target(&f),
+        kind: load::Kind::parse(&need::<String>(&f, "protocol")).unwrap_or_else(|e| die(e)),
         sni: get(&f, "sni").unwrap_or_else(|| "localhost".into()),
-        path: get(&f, "path").unwrap_or_else(|| "/echo".into()),
+        path: need(&f, "path"),
         connections,
-        bytes: get(&f, "bytes").unwrap_or(1024),
+        concurrency: get(&f, "concurrency").unwrap_or(32),
+        bytes: need(&f, "bytes"),
         duration: Duration::from_secs_f64(need(&f, "duration")),
         threads: threads.clamp(1, connections.max(1)),
         cpus,
         timeout: Duration::from_secs_f64(get(&f, "timeout").unwrap_or(10.0)),
+        wait: f.contains_key("wait"),
     });
-    println!("BENCH_MESSAGES {result}");
+    println!("BENCH_LOAD {result}");
 }
 
 fn cmd_sink(args: &[String]) {
@@ -317,10 +325,10 @@ fn main() {
         Some("trace") => cmd_trace(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
         Some("idle") => cmd_idle(&args[1..]),
-        Some("ws") => cmd_ws(&args[1..]),
+        Some("load") => cmd_load(&args[1..]),
         Some("sink") => cmd_sink(&args[1..]),
         _ => die(
-            "usage: bench-client inputs | trace ... | replay ... | idle ... | ws ... | sink ... (see the source's header)",
+            "usage: bench-client inputs | trace ... | replay ... | idle ... | load ... | sink ... (see the source's header)",
         ),
     }
 }

@@ -30,6 +30,8 @@ SNI = "localhost"
 # The harness's own holds idle connections over HTTP/1.1 and the forwards; bench-client all others.
 IDLE_CLIENT = "idle_client"
 IDLE_HOLD_S = 10
+# What bench-client says when its connections are open.
+LOAD_READY = "BENCH_LOAD_READY"
 # How many idle connections open at once where a burst could overflow a proxy's socket: first datagrams, or
 # connections that each need one more to the origin.
 IDLE_OPENING_FEW = 64
@@ -155,8 +157,8 @@ class Plan:
         text = self.output.read_text(errors="replace")
         if self.tool in ("wrk", "wrk2"):
             return _parse_wrk(self, text)
-        if self.tool == CLIENT_LOAD and self.argv[1] == "ws":
-            return _parse_messages(self, text)
+        if self.tool == CLIENT_LOAD and self.argv[1] == "load":
+            return _parse_client(self, text)
         if self.tool in (IDLE_CLIENT, CLIENT_LOAD):
             return _parse_idle(self, text)
         if self.tool == "oha":
@@ -341,14 +343,16 @@ def forward_argv(
             "--duration", f"{duration_s:g}", *load]
 
 
-def messages_argv(
-    scenario: Scenario, host: str, port: int, cpus: tuple[int, ...], duration_s: float, connections: int
+def client_argv(
+    scenario: Scenario, host: str, port: int, cpus: tuple[int, ...], duration_s: float, connections: int, wait: bool = False,
 ) -> list[str]:
-    """bench-client's command for a WebSocket scenario, with a thread on each of the CPUs."""
+    """bench-client's command for a closed loop, with a thread on each of the CPUs. With `wait` it opens its
+    connections, says LOAD_READY and starts at a line on its standard input."""
     return [
-        tool("client").exe(CLIENT_LOAD), "ws", "--target", f"{host}:{port}", "--sni", SNI, "--path", scenario.path,
-        "--connections", str(connections), "--bytes", str(scenario.request_bytes), "--cpus", ",".join(map(str, cpus)),
-        "--duration", f"{duration_s:g}",
+        tool("client").exe(CLIENT_LOAD), "load", "--protocol", "ws" if scenario.websocket else str(scenario.protocol),
+        "--target", f"{host}:{port}", "--sni", SNI, "--path", scenario.path, "--connections", str(connections),
+        "--bytes", str(scenario.response_bytes), "--cpus", ",".join(map(str, cpus)), "--duration", f"{duration_s:g}",
+        *(["--wait", "stdin"] if wait else []),
     ]
 
 
@@ -401,10 +405,10 @@ def plan(
             *(["--over", str(scenario.forward), "--concurrency", str(IDLE_OPENING_FEW)] if scenario.forward else []),
         ]
         return made(IDLE_CLIENT, argv)
-    if scenario.websocket:
+    if scenario.client_load:
         if rate:
             raise ValueError(f"{scenario.name} runs closed loop only")
-        return made(CLIENT_LOAD, messages_argv(scenario, host, target_port, cpus[:threads], duration_s, scenario.connections))
+        return made(CLIENT_LOAD, client_argv(scenario, host, target_port, cpus[:threads], duration_s, scenario.connections, wait=measured))
     if scenario.loadgen == FORWARD_LOAD:
         if rate:
             raise ValueError(f"{scenario.name} runs closed loop only")
@@ -640,8 +644,8 @@ def _parse_idle(p: Plan, text: str) -> LoadResult:
     )
 
 
-def _parse_messages(p: Plan, text: str) -> LoadResult:
-    m = re.search(r"BENCH_MESSAGES (.*)", text)
+def _parse_client(p: Plan, text: str) -> LoadResult:
+    m = re.search(r"BENCH_LOAD (.*)", text)
     if not m:
         raise RuntimeError(f"{CLIENT_LOAD} printed no result:\n{text[-2000:]}")
     r = json.loads(m.group(1))
@@ -655,6 +659,7 @@ def _parse_messages(p: Plan, text: str) -> LoadResult:
         body_bytes=r["body_bytes"],
         latency=Latency(**{f"{k}_ms": r[f"{k}_ms"] for k in ("p50", "p99", "p999", "max", "mean")}),
         errors=Errors(connect=r["connect_errors"], read=r["errors"], stream=r["wrong"]),
+        notes=[f"opened {r['reopened']} connections again that the server had closed"] if r["reopened"] else [],
     )
 
 

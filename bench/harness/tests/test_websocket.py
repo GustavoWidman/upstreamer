@@ -13,7 +13,7 @@ from harness.scenarios import SCENARIOS
 from harness.servers import CACHE_ONLY, TEMPLATES, Context, registry, render
 
 WS, IDLE = SCENARIOS["ws"], SCENARIOS["idle-ws"]
-RESULT = {"answered": 1000, "duration_s": 10, "body_bytes": 1_024_000, "wrong": 0, "connect_errors": 0, "errors": 0,
+RESULT = {"answered": 1000, "duration_s": 10, "body_bytes": 1_024_000, "wrong": 0, "connect_errors": 0, "errors": 0, "reopened": 0,
           "p50_ms": 0.1, "p99_ms": 0.3, "p999_ms": 0.4, "max_ms": 1.0, "mean_ms": 0.1}
 
 
@@ -36,14 +36,14 @@ class Load(unittest.TestCase):
 
     def parse(self, **changes) -> loadgen.LoadResult:
         plan = self.plan(WS)
-        plan.output.write_text(f"BENCH_MESSAGES {json.dumps(RESULT | changes)}\n")
+        plan.output.write_text(f"BENCH_LOAD {json.dumps(RESULT | changes)}\n")
         return plan.parse()
 
     def test_one_client_sends_messages_and_holds_connections(self):
         self.assertEqual(
             " ".join(self.plan(WS).argv),
-            "/client/bin/bench-client ws --target 127.0.0.1:19443 --sni localhost --path /echo --connections 256 --bytes 1024 "
-            "--cpus 4,5,6 --duration 10",
+            "/client/bin/bench-client load --protocol ws --target 127.0.0.1:19443 --sni localhost --path /echo "
+            "--connections 256 --bytes 1024 --cpus 4,5,6 --duration 10 --wait stdin",
         )
         self.assertIn("bench-client idle --protocol ws --target 127.0.0.1:19443", " ".join(self.plan(IDLE).argv))
         with self.assertRaisesRegex(ValueError, "closed loop"):
