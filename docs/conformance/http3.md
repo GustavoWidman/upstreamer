@@ -178,6 +178,8 @@ QUIC accepts no 0-RTT. Two settings each ensure it. `base_server_config` (`src/t
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
 | the Priority field and PRIORITY_UPDATE frames | none | not applicable | upstreamer reads neither: "Servers can ignore client priority signals and still successfully serve HTTP responses." The field is forwarded to origins like any other. PRIORITY_UPDATE (0xf0700, 0xf0701) is a frame of unknown type to the proxy, which discards it (RFC 9114 §9). |
+| §10 "Non-incremental responses of the same urgency SHOULD be served by prioritizing bandwidth allocation in ascending order of the stream ID" | SHOULD | deviation | answers go by their length, so that a client has the short ones without waiting for the long ones: each has a QUIC stream priority for the power of two its length falls in, from 1 KiB to 1 MiB, and those of one priority are sent a packet each in turn. One of unknown length counts as 16 KiB until it has sent as much, and as one of the longest from then on (`SendStream::line_up`). `lib::net::quic::tests::answers_go_by_their_length` |
+| §10 "It is RECOMMENDED that servers avoid such starvation where possible" | SHOULD | covered | once 16 MiB have gone by length on a connection that always had an answer left to send, all answers go in turn, so no long one waits for more than that. `lib::net::quic::tests::answers_go_by_their_length` |
 
 ## Running it
 

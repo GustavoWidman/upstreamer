@@ -33,8 +33,27 @@ pub(super) struct State {
     open_uni: Option<Waker>,
     delivered: Option<Waker>,
     own_streams: usize,
+    /// The bytes that may still pass a longer answer.
+    by_length: u64,
     readers: Waiting,
     writers: Waiting,
+}
+
+/// quinn sends a packet of each stream in turn, and the streams of a higher priority before all
+/// others. Answers go by their length, so that no short one waits for the long ones. So that
+/// these keep moving too, at most this many bytes pass them before the connection has no answer
+/// left to send. Past it all go in turn.
+const BY_LENGTH: u64 = 16 << 20;
+/// The priority of an answer of 1 MiB and more.
+const LONGEST: i32 = -11;
+/// An answer of unknown length counts as one this long at first, and as one of the longest once
+/// it has sent as much.
+const UNKNOWN: usize = 16 << 10;
+
+/// One priority for each power of two, from 1 KiB.
+fn priority(length: u64) -> i32 {
+    let doublings = (length >> 10).checked_ilog2();
+    doublings.map_or(0, |n| -(n as i32) - 1).max(LONGEST)
 }
 
 /// The tasks that wait for a stream. Most connections have one stream at a time, which needs no
@@ -231,6 +250,7 @@ impl Connection {
                 open_uni: None,
                 delivered: None,
                 own_streams: 0,
+                by_length: BY_LENGTH,
                 readers: Waiting::default(),
                 writers: Waiting::default(),
             }),
@@ -367,6 +387,8 @@ pub(crate) struct SendStream {
     conn: Connection,
     id: StreamId,
     ended: bool,
+    /// What an answer of unknown length may send before it counts as long.
+    unknown: usize,
 }
 
 impl SendStream {
@@ -375,7 +397,38 @@ impl SendStream {
             conn: conn.clone(),
             id,
             ended: false,
+            unknown: 0,
         }
+    }
+
+    /// Puts an answer with a body of `length` bytes in line with the others.
+    pub(crate) fn line_up(&mut self, length: Option<u64>) {
+        let mut state = self.conn.0.state.borrow_mut();
+        if state.error.is_some() {
+            return;
+        }
+        if state.proto.streams().send_streams() <= state.own_streams + 1 {
+            state.by_length = BY_LENGTH;
+        }
+        let expected = length.unwrap_or(UNKNOWN as u64);
+        let mut place = LONGEST;
+        if let Some(left) = state.by_length.checked_sub(expected) {
+            place = priority(expected);
+            if place > LONGEST {
+                state.by_length = left;
+            }
+        }
+        // The stream is gone if it was reset, and has no line to stand in.
+        let _ = state.proto.send_stream(self.id).set_priority(place);
+        if length.is_none() {
+            self.unknown = UNKNOWN;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> i32 {
+        let mut state = self.conn.0.state.borrow_mut();
+        state.proto.send_stream(self.id).priority().unwrap()
     }
 
     pub(crate) fn given_up(&self) -> impl Future<Output = ()> + use<> {
@@ -398,8 +451,17 @@ impl SendStream {
                 return Poll::Ready(Err(Gone));
             }
             let chunks = std::slice::from_mut(bytes);
-            match state.proto.send_stream(self.id).write_chunks(chunks) {
-                Ok(_) => Poll::Ready(Ok(())),
+            let mut stream = state.proto.send_stream(self.id);
+            match stream.write_chunks(chunks) {
+                Ok(written) => {
+                    if self.unknown > 0 {
+                        self.unknown = self.unknown.saturating_sub(written.bytes);
+                        if self.unknown == 0 {
+                            let _ = stream.set_priority(LONGEST);
+                        }
+                    }
+                    Poll::Ready(Ok(()))
+                }
                 Err(WriteError::Blocked) => {
                     state.writers.insert(self.id, cx.waker());
                     Poll::Pending
