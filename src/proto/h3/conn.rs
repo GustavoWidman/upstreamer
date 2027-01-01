@@ -1,11 +1,12 @@
-use super::frame::{self, Frame, Frames, Stop, Take, put_varint, varint};
-use super::quic::{Code, Gone, Quic, Receiving, RecvStream, SendStream};
+use super::frame::{self, Reader, Step, Stop, Take, put_varint, varint};
+use super::quic::{Code, Gone, Quic, RecvStream, SendStream};
 use super::request::Request;
 use crate::proto::qpack::{Instructions, Role};
 use bytes::{Buf, Bytes};
 use std::cell::Cell;
+use std::pin::Pin;
 use std::rc::Rc;
-use tokio::task::JoinSet;
+use std::task::{Context, Poll, ready};
 
 const CONTROL_STREAM: u64 = 0x00;
 const PUSH_STREAM: u64 = 0x01;
@@ -118,6 +119,8 @@ impl Control {
     }
 }
 
+const CRITICAL_STREAMS: usize = 3;
+
 #[derive(Clone, Copy)]
 enum Critical {
     Control = 1,
@@ -160,7 +163,8 @@ pub(super) struct Connection<Q: Quic> {
     shared: Rc<Shared<Q>>,
     control: Option<Q::SendStream>,
     _qpack: [Q::SendStream; 2],
-    tasks: JoinSet<()>,
+    peer_streams: Vec<PeerStream<Q::RecvStream>>,
+    goaway: Option<Pin<Box<dyn Future<Output = ()>>>>,
     /// Request streams accepted. The client's bidirectional streams have the ids 0, 4, 8
     /// and so on (RFC 9000 section 2.1) and are accepted in that order.
     accepted: u64,
@@ -194,21 +198,43 @@ impl<Q: Quic> Connection<Q> {
             max_field_section: Cell::new(u64::MAX),
             fault: Cell::new(None),
         });
-        let mut tasks = JoinSet::new();
-        tasks.spawn_local(peer_streams_of(shared.clone()));
         Ok(Connection {
             shared,
             control: Some(control),
             _qpack: [encoder, decoder],
-            tasks,
+            peer_streams: Vec::with_capacity(CRITICAL_STREAMS),
+            goaway: None,
             accepted: 0,
         })
     }
 
+    #[cfg(any(test, feature = "internals"))]
     pub async fn accept(&mut self) -> Option<Request<Q>> {
-        let (send, recv) = self.shared.quic.accept_bi().await.ok()?;
+        std::future::poll_fn(|cx| self.poll_accept(cx)).await
+    }
+
+    /// The next request. Until there is one, what the client's other streams carry is read.
+    pub fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<Option<Request<Q>>> {
+        if let Some(goaway) = &mut self.goaway {
+            let _ = goaway.as_mut().poll(cx);
+        }
+        if self.shared.quic.unidirectional_news() {
+            self.read_peer_streams(cx);
+        }
+        let Ok((send, recv)) = ready!(self.shared.quic.poll_accept_bi(cx)) else {
+            return Poll::Ready(None);
+        };
         self.accepted += 1;
-        Some(Request::new(send, recv, self.shared.clone()))
+        Poll::Ready(Some(Request::new(send, recv, self.shared.clone())))
+    }
+
+    fn read_peer_streams(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Ok(recv)) = self.shared.quic.poll_accept_uni(cx) {
+            self.peer_streams.push(PeerStream::new(recv));
+        }
+        let shared = &self.shared;
+        self.peer_streams
+            .retain_mut(|stream| stream.poll(cx, shared).is_pending());
     }
 
     pub fn goaway(&mut self) {
@@ -221,15 +247,19 @@ impl<Q: Quic> Connection<Q> {
         put_varint(&mut frame, frame::GOAWAY);
         put_varint(&mut frame, id.len() as u64);
         frame.extend_from_slice(&id);
-        self.tasks.spawn_local(async move {
-            if control.write(frame.into()).await.is_ok() {
-                std::future::pending::<()>().await;
-            }
-        });
+        self.goaway = Some(Box::pin(async move {
+            let _ = control.write(frame.into()).await;
+            // The end of the control stream would close the connection.
+            std::future::pending::<()>().await;
+        }));
     }
 
     pub fn fault(&self) -> Option<Code> {
         self.shared.fault()
+    }
+
+    pub fn quic(&self) -> &Q {
+        &self.shared.quic
     }
 }
 
@@ -239,95 +269,125 @@ impl<Q: Quic> Drop for Connection<Q> {
     }
 }
 
-async fn peer_streams_of<Q: Quic>(shared: Rc<Shared<Q>>) {
-    let mut streams = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            accepted = shared.quic.accept_uni() => match accepted {
-                Ok(recv) => {
-                    streams.spawn_local(peer_stream(shared.clone(), recv));
-                }
-                Err(Gone) => return,
+struct PeerStream<R: RecvStream> {
+    recv: R,
+    carries: Carries,
+}
+
+enum Carries {
+    Unknown { start: [u8; 8], len: usize },
+    Control(Box<(Reader, Control)>),
+    Qpack(Instructions),
+}
+
+impl<R: RecvStream> PeerStream<R> {
+    fn new(recv: R) -> PeerStream<R> {
+        PeerStream {
+            recv,
+            carries: Carries::Unknown {
+                start: [0; 8],
+                len: 0,
             },
-            Some(ended) = streams.join_next() => {
-                if ended.is_err_and(|e| e.is_panic()) {
-                    shared.fail(Code::InternalError);
+        }
+    }
+
+    /// Takes what arrives until the stream is of no more interest.
+    fn poll<Q: Quic>(&mut self, cx: &mut Context<'_>, shared: &Shared<Q>) -> Poll<()> {
+        loop {
+            let over = match ready!(self.recv.poll_read(cx)) {
+                Ok(Some(read)) => self.take_all(read, shared),
+                Ok(None) => self.ended(),
+                Err(Gone) if matches!(self.carries, Carries::Unknown { .. }) => Ok(true),
+                Err(Gone) => Err(Code::ClosedCriticalStream),
+            };
+            match over {
+                Ok(false) => {}
+                Ok(true) => return Poll::Ready(()),
+                Err(code) => {
+                    shared.fail(code);
+                    return Poll::Ready(());
                 }
             }
         }
     }
-}
 
-async fn peer_stream<Q: Quic>(shared: Rc<Shared<Q>>, recv: Q::RecvStream) {
-    let mut recv = Receiving::new(recv);
-    let Some((ty, rest)) = stream_type(&mut recv).await else {
-        return;
-    };
-    let code = match ty {
-        CONTROL_STREAM if shared.claim(Critical::Control) => control(&shared, recv, rest).await,
-        QPACK_ENCODER_STREAM if shared.claim(Critical::QpackEncoder) => {
-            instructions(recv, rest, Role::Encoder).await
-        }
-        QPACK_DECODER_STREAM if shared.claim(Critical::QpackDecoder) => {
-            instructions(recv, rest, Role::Decoder).await
-        }
-        CONTROL_STREAM | QPACK_ENCODER_STREAM | QPACK_DECODER_STREAM | PUSH_STREAM => {
-            Code::StreamCreationError
-        }
-        _ => return recv.stop(Code::StreamCreationError),
-    };
-    shared.fail(code);
-}
-
-async fn stream_type<R: RecvStream>(recv: &mut Receiving<R>) -> Option<(u64, Bytes)> {
-    let mut start = [0u8; 8];
-    let mut len = 0;
-    loop {
-        let mut bytes = recv.read().await.ok()??;
-        while bytes.has_remaining() {
-            start[len] = bytes.get_u8();
-            len += 1;
-            if let Some((ty, _)) = varint(&start[..len]) {
-                return Some((ty, bytes));
+    fn take_all<Q: Quic>(&mut self, read: [Bytes; 2], shared: &Shared<Q>) -> Result<bool, Code> {
+        for bytes in read {
+            if !bytes.is_empty() && self.take(bytes, shared)? {
+                return Ok(true);
             }
         }
+        Ok(false)
     }
-}
 
-async fn control<Q: Quic>(shared: &Shared<Q>, recv: Receiving<Q::RecvStream>, rest: Bytes) -> Code {
-    let mut frames = Frames::new(recv, rest);
-    let mut state = Control::Opening;
-    loop {
-        let taken = match frames.next(|ty| state.judge(ty)).await {
-            Ok(Some(Frame::Whole { ty, payload })) => state.frame(ty, payload),
-            Ok(Some(Frame::Piece(_))) => Err(Code::InternalError),
-            Ok(None) | Err(Stop::Gone) => Err(Code::ClosedCriticalStream),
-            Err(Stop::Truncated) => Err(Code::FrameError),
-            Err(Stop::TooLong(_)) => Err(Code::ExcessiveLoad),
-            Err(Stop::Refused(code)) => Err(code),
-        };
-        match taken {
-            Ok(Some(peer)) => shared.max_field_section.set(peer.max_field_section),
-            Ok(None) => {}
-            Err(code) => return code,
-        }
-    }
-}
-
-async fn instructions<R: RecvStream>(mut recv: Receiving<R>, rest: Bytes, role: Role) -> Code {
-    let mut instructions = Instructions::new(role);
-    let mut bytes = rest;
-    loop {
-        if instructions.take(&bytes).is_err() {
-            return match role {
-                Role::Encoder => Code::QpackEncoderStreamError,
-                Role::Decoder => Code::QpackDecoderStreamError,
+    fn take<Q: Quic>(&mut self, mut bytes: Bytes, shared: &Shared<Q>) -> Result<bool, Code> {
+        if let Carries::Unknown { start, len } = &mut self.carries {
+            let ty = loop {
+                if !bytes.has_remaining() {
+                    return Ok(false);
+                }
+                start[*len] = bytes.get_u8();
+                *len += 1;
+                if let Some((ty, _)) = varint(&start[..*len]) {
+                    break ty;
+                }
+            };
+            self.carries = match ty {
+                CONTROL_STREAM if shared.claim(Critical::Control) => {
+                    Carries::Control(Box::new((Reader::new(), Control::Opening)))
+                }
+                QPACK_ENCODER_STREAM if shared.claim(Critical::QpackEncoder) => {
+                    Carries::Qpack(Instructions::new(Role::Encoder))
+                }
+                QPACK_DECODER_STREAM if shared.claim(Critical::QpackDecoder) => {
+                    Carries::Qpack(Instructions::new(Role::Decoder))
+                }
+                CONTROL_STREAM | QPACK_ENCODER_STREAM | QPACK_DECODER_STREAM | PUSH_STREAM => {
+                    return Err(Code::StreamCreationError);
+                }
+                _ => {
+                    self.recv.stop(Code::StreamCreationError);
+                    return Ok(true);
+                }
             };
         }
-        match recv.read().await {
-            Ok(Some(next)) => bytes = next,
-            Ok(None) | Err(Gone) => return Code::ClosedCriticalStream,
+        match &mut self.carries {
+            Carries::Unknown { .. } => {}
+            Carries::Control(control) => {
+                let (reader, state) = &mut **control;
+                reader.feed(bytes);
+                loop {
+                    match reader.step(|ty| state.judge(ty)) {
+                        Ok(Step::Whole(ty)) => {
+                            if let Some(peer) = state.frame(ty, reader.payload())? {
+                                shared.max_field_section.set(peer.max_field_section);
+                            }
+                        }
+                        Ok(Step::More) => break,
+                        Ok(Step::Piece(_)) => return Err(Code::InternalError),
+                        Err(Stop::Refused(code)) => return Err(code),
+                        Err(Stop::TooLong(_)) => return Err(Code::ExcessiveLoad),
+                        Err(Stop::Truncated | Stop::Gone) => return Err(Code::FrameError),
+                    }
+                }
+            }
+            Carries::Qpack(instructions) => {
+                if instructions.take(&bytes).is_err() {
+                    return Err(match instructions.role() {
+                        Role::Encoder => Code::QpackEncoderStreamError,
+                        Role::Decoder => Code::QpackDecoderStreamError,
+                    });
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn ended(&self) -> Result<bool, Code> {
+        match &self.carries {
+            Carries::Unknown { .. } => Ok(true),
+            Carries::Control(control) if !control.0.between_frames() => Err(Code::FrameError),
+            Carries::Control(_) | Carries::Qpack(_) => Err(Code::ClosedCriticalStream),
         }
     }
 }
@@ -509,11 +569,13 @@ mod tests {
     struct Opening(Option<Bytes>);
 
     impl RecvStream for Opening {
-        async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
-            self.0
-                .take()
-                .map(|bytes| Some([bytes, Bytes::new()]))
-                .ok_or(Gone)
+        fn poll_read(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<[Bytes; 2]>, Gone>> {
+            Poll::Ready(
+                self.0
+                    .take()
+                    .map(|bytes| Some([bytes, Bytes::new()]))
+                    .ok_or(Gone),
+            )
         }
 
         fn stop(&mut self, _: Code) {}
@@ -541,20 +603,23 @@ mod tests {
         type RecvStream = Opening;
         type SendStream = Sink;
 
-        async fn accept_bi(&self) -> Result<(Sink, Opening), Gone> {
-            std::future::pending().await
+        fn poll_accept_bi(&self, _: &mut Context<'_>) -> Poll<Result<(Sink, Opening), Gone>> {
+            Poll::Pending
         }
 
-        async fn accept_uni(&self) -> Result<Opening, Gone> {
-            if self.control.replace(false) {
-                Ok(Opening(Some(Bytes::from_static(&[
-                    CONTROL_STREAM as u8,
-                    frame::SETTINGS as u8,
-                    0,
-                ]))))
-            } else {
-                std::future::pending().await
+        fn poll_accept_uni(&self, _: &mut Context<'_>) -> Poll<Result<Opening, Gone>> {
+            if !self.control.replace(false) {
+                return Poll::Pending;
             }
+            Poll::Ready(Ok(Opening(Some(Bytes::from_static(&[
+                CONTROL_STREAM as u8,
+                frame::SETTINGS as u8,
+                0,
+            ])))))
+        }
+
+        fn unidirectional_news(&self) -> bool {
+            self.control.get()
         }
 
         async fn open_uni(&self) -> Result<Sink, Gone> {
@@ -584,14 +649,15 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let tasks = tokio::task::LocalSet::new();
-            rt.block_on(tasks.run_until(async {
-                let conn = Connection::open(quic, 1024).await.unwrap();
-                for _ in 0..16 {
-                    tokio::task::yield_now().await;
-                }
+            rt.block_on(async {
+                let mut conn = Connection::open(quic, 1024).await.unwrap();
+                std::future::poll_fn(|cx| {
+                    assert!(conn.poll_accept(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
                 (conn.fault(), closed.get())
-            }))
+            })
         };
         assert_eq!(
             fault(false),

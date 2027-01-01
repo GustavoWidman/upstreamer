@@ -16,12 +16,14 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::http2::alongside;
 use crate::proxy::timer::Deadline;
-use crate::runtime::Core;
+use crate::runtime::{ConnGuard, Core};
 use crate::spare::Spare;
 use bytes::Buf;
 use quic::Code;
 use request::{Broken, NoHead};
 use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -33,10 +35,19 @@ type Outgoing = request::Outgoing<QuicConnection>;
 
 pub(crate) type H3Body<'a> = request::Body<'a, QuicConnection>;
 
+/// The request streams a client may open at once until it has used half of them. RFC 9114 section
+/// 6.1 asks for at least 100, and quinn keeps an entry for every stream a client may open.
+const FIRST_STREAMS: u32 = 100;
+
+/// HTTP/3 has three streams of this kind: control and QPACK's two. The others are there for those
+/// that a client opens to see that unknown ones are ignored (section 6.2.3).
+const UNIDIRECTIONAL_STREAMS: u32 = 8;
+
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
     let mut transport = quinn_proto::TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(server.max_streams.into())
+        .max_concurrent_bidi_streams(server.max_streams.min(FIRST_STREAMS).into())
+        .max_concurrent_uni_streams(UNIDIRECTIONAL_STREAMS.into())
         .max_idle_timeout(quinn_proto::IdleTimeout::try_from(server.keep_alive).ok())
         // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
         // otherwise advertise max_datagram_frame_size and buffer what a client sends.
@@ -44,7 +55,14 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConf
     Arc::new(transport)
 }
 
-pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: ListenerKey) {
+/// Serves a connection. What only its start and its end need has a block of its own, so that the
+/// future of a connection that waits stays small.
+pub(crate) fn serve(
+    core: Rc<Core>,
+    incoming: Incoming,
+    listener: ListenerKey,
+    guard: ConnGuard,
+) -> impl Future<Output = ()> {
     let server = core.snapshot().plan.server.clone();
     let info = ConnInfo {
         remote: incoming.remote_address(),
@@ -52,66 +70,88 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: Listener
         proto: Proto::H3,
         listener,
     };
-    let start = async {
+    let max_field_section = server.max_head_bytes.into();
+    let open = async move {
         let quic = incoming.accept().await.map_err(|e| e.to_string())?;
-        let conn = Connection::open(quic.clone(), server.max_head_bytes.into())
+        Connection::open(quic, max_field_section)
             .await
-            .map_err(|_| "closed before its streams opened")?;
-        Ok::<_, String>((quic, conn))
+            .map_err(|_| "closed before its streams opened".to_owned())
     };
-    let (quic, mut conn) = match tokio::time::timeout(server.header_timeout, start).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(e)) => return debug!("core {}: QUIC from {}: {e}", core.index, info.remote),
-        Err(_) => {
-            return debug!(
-                "core {}: QUIC from {}: handshake timeout",
-                core.index, info.remote
-            );
-        }
-    };
-    let streams = Rc::new(Streams::default());
-    accept(&core, &quic, &mut conn, info, &streams).await;
-}
-
-async fn accept(
-    core: &Rc<Core>,
-    quic: &QuicConnection,
-    conn: &mut Connection,
-    info: ConnInfo,
-    streams: &Rc<Streams>,
-) {
-    let drain = core.until_drain();
-    let done = async {
-        streams.finished().await;
-        acknowledged(quic).await;
-        quiet(quic).await;
-    };
-    tokio::pin!(drain, done);
-    let mut draining = false;
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut drain, if !draining => {
-                draining = true;
-                streams.draining.set(true);
-                conn.goaway();
+    let open = Box::pin(tokio::time::timeout(server.header_timeout, open));
+    async move {
+        let _ = &guard;
+        let opened = open.await.unwrap_or(Err("handshake timeout".to_owned()));
+        let mut conn = match opened {
+            Ok(conn) => conn,
+            Err(e) => {
+                debug!("core {}: QUIC from {}: {e}", core.index, info.remote);
+                return;
             }
-            accepted = conn.accept() => match accepted {
-                Some(mut request) if draining => {
+        };
+        let streams = Rc::new(Streams::default());
+        let max_streams = server.max_streams;
+        let mut widened = max_streams <= FIRST_STREAMS;
+        let mut drain = std::pin::pin!(core.until_drain());
+        let mut ending: Option<Pin<Box<dyn Future<Output = ()>>>> = None;
+        loop {
+            let next = poll_fn(|cx| {
+                if ending.is_none() && drain.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Next::Drain);
+                }
+                if let Poll::Ready(accepted) = conn.poll_accept(cx) {
+                    return Poll::Ready(accepted.map_or(Next::Closed, Next::Request));
+                }
+                match &mut ending {
+                    Some(ending) => ending.as_mut().poll(cx).map(|()| Next::Ended),
+                    None => Poll::Pending,
+                }
+            });
+            match next.await {
+                Next::Drain => {
+                    streams.draining.set(true);
+                    conn.goaway();
+                    let (streams, quic) = (streams.clone(), conn.quic().clone());
+                    ending = Some(Box::pin(async move {
+                        streams.finished().await;
+                        acknowledged(&quic).await;
+                        quiet(&quic).await;
+                    }));
+                }
+                Next::Request(mut request) if ending.is_some() => {
                     request.recv.stop(Code::RequestRejected);
                     request.send.reset(Code::RequestRejected);
                 }
-                Some(request) => core.h3_runners.start(core, info, request, streams.open()),
-                None => {
+                Next::Request(request) => {
+                    core.h3_runners.start(&core, info, request, streams.open());
+                    if !widened && streams.open.get() > FIRST_STREAMS as usize / 2 {
+                        widened = true;
+                        conn.quic().allow_requests(max_streams);
+                    }
+                }
+                Next::Closed => {
                     if let Some(code) = conn.fault() {
-                        debug!("core {}: h3 from {}: closed for {code:?}", core.index, info.remote);
+                        debug!(
+                            "core {}: h3 from {}: closed for {code:?}",
+                            core.index, info.remote
+                        );
                     }
                     return;
                 }
-            },
-            () = &mut done, if draining => return,
+                Next::Ended => return,
+            }
         }
     }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "it lives for one step of the loop"
+)]
+enum Next {
+    Request(Request),
+    Drain,
+    Closed,
+    Ended,
 }
 
 #[derive(Default)]
@@ -165,7 +205,7 @@ impl Runners {
 
 async fn run(core: Rc<Core>, runner: Rc<Runner>) {
     loop {
-        let job = std::future::poll_fn(|cx| match runner.job.take() {
+        let job = poll_fn(|cx| match runner.job.take() {
             Some(job) => Poll::Ready(Some(job)),
             None if runner.ended.get() => Poll::Ready(None),
             None => {

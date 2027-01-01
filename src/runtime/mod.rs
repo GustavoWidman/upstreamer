@@ -773,11 +773,7 @@ async fn freed(sockets: &[Weak<crate::net::quic::Socket>]) {
 async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let guard = core.track(key);
-        let core = core.clone();
-        tokio::task::spawn_local(async move {
-            crate::proto::h3::serve(core, incoming, key).await;
-            drop(guard);
-        });
+        tokio::task::spawn_local(crate::proto::h3::serve(core.clone(), incoming, key, guard));
     }
 }
 
