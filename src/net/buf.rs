@@ -46,6 +46,10 @@ impl BufPool {
             + large.filled.trim_with(drop)
     }
     #[cfg(test)]
+    pub fn spare_small(&self) -> usize {
+        self.small.borrow().len()
+    }
+    #[cfg(test)]
     pub fn spare_large(&self) -> usize {
         self.large.borrow().len()
     }

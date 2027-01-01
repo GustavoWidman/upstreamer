@@ -2,7 +2,7 @@ use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
 use super::timer::Deadline;
 use crate::body::Allowance;
-use crate::net::buf::{LARGE, SMALL};
+use crate::net::buf::{BufPool, LARGE, SMALL};
 #[cfg(target_os = "epitaph")]
 use crate::net::queue::Queued;
 use crate::net::{Records, Socket, Transport};
@@ -530,7 +530,17 @@ pub(crate) enum TunnelEnd<P> {
     Paused(P),
 }
 
+/// One way of a tunnel, which has a buffer only while bytes are on theirs. Most tunnels carry small
+/// messages and wait between them.
+#[derive(Default)]
+struct Way {
+    done: bool,
+    /// The last read filled a small buffer, so the next one gets a large one.
+    bulk: bool,
+}
+
 pub(crate) async fn tunnel<P>(
+    bufs: &BufPool,
     ends: Ends<'_>,
     watch: &mut Deadline,
     idle: Option<Duration>,
@@ -543,31 +553,25 @@ pub(crate) async fn tunnel<P>(
         origin: io,
         to_client: buf,
     } = ends;
-    let (mut client_done, mut origin_done) = (false, false);
+    let (mut from_client, mut from_origin) = (Way::default(), Way::default());
     let mut to_origin = 0;
     let mut pause = std::pin::pin!(Some(pause));
     poll_fn(|cx| {
         loop {
             let mut moved = false;
-            let up = pump(
-                cx,
-                client,
-                io,
-                client_buf,
-                &mut client_done,
-                &mut moved,
-                &mut to_origin,
-            )?;
-            let down = pump(cx, io, client, buf, &mut origin_done, &mut moved, to_client)?;
+            let way = &mut from_client;
+            let up = way.pump(cx, bufs, client, io, client_buf, &mut moved, &mut to_origin)?;
+            let way = &mut from_origin;
+            let down = way.pump(cx, bufs, io, client, buf, &mut moved, to_client)?;
             if moved {
                 watch.set(idle);
             }
             match (up, down) {
                 (Poll::Ready(()), Poll::Ready(())) => return Poll::Ready(Ok(TunnelEnd::Over)),
-                (Poll::Ready(()), Poll::Pending) if !origin_done => origin_done = true,
-                (Poll::Pending, Poll::Ready(())) if !client_done => client_done = true,
+                (Poll::Ready(()), Poll::Pending) if !from_origin.done => from_origin.done = true,
+                (Poll::Pending, Poll::Ready(())) if !from_client.done => from_client.done = true,
                 (up, down) => {
-                    if client_done || origin_done {
+                    if from_client.done || from_origin.done {
                         pause.set(None);
                     } else if up.is_pending()
                         && down.is_pending()
@@ -586,35 +590,52 @@ pub(crate) async fn tunnel<P>(
     .await
 }
 
-fn pump<R, W>(
-    cx: &mut Context<'_>,
-    from: &mut R,
-    to: &mut W,
-    buf: &mut BytesMut,
-    done: &mut bool,
-    moved: &mut bool,
-    count: &mut u64,
-) -> Poll<io::Result<()>>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    loop {
-        while !buf.is_empty() {
-            let n = ready!(Pin::new(&mut *to).poll_write(cx, buf))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+impl Way {
+    #[expect(clippy::too_many_arguments, reason = "the ends are borrowed both ways")]
+    fn pump<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &BufPool,
+        from: &mut R,
+        to: &mut W,
+        buf: &mut BytesMut,
+        moved: &mut bool,
+        count: &mut u64,
+    ) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        loop {
+            while !buf.is_empty() {
+                let n = ready!(Pin::new(&mut *to).poll_write(cx, buf))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                buf.advance(n);
+                *count += n as u64;
+                *moved = true;
             }
-            buf.advance(n);
-            *count += n as u64;
-            *moved = true;
-        }
-        ready!(Pin::new(&mut *to).poll_flush(cx))?;
-        if *done {
-            return Poll::Ready(Ok(()));
-        }
-        if ready!(poll_read_buf(from, cx, buf))? == 0 {
-            *done = true;
+            bufs.put(std::mem::take(buf));
+            ready!(Pin::new(&mut *to).poll_flush(cx))?;
+            if self.done {
+                return Poll::Ready(Ok(()));
+            }
+            let mut room = match self.bulk {
+                true => bufs.take_large(),
+                false => bufs.take(),
+            };
+            match poll_read_buf(from, cx, &mut room) {
+                Poll::Ready(Ok(read)) => {
+                    self.done = read == 0;
+                    self.bulk = read >= SMALL;
+                    *buf = room;
+                }
+                unread => {
+                    bufs.put(room);
+                    ready!(unread)?;
+                }
+            }
         }
     }
 }
@@ -622,11 +643,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Waker;
 
     fn scan_all(framing: Framing, parts: &[&[u8]]) -> (Vec<usize>, bool) {
         let mut track = Tracker::new(framing);
         let taken = parts.iter().map(|p| track.scan(p).unwrap()).collect();
         (taken, track.ended())
+    }
+
+    #[test]
+    fn a_tunnel_takes_a_large_buffer_for_bulk_alone() {
+        for (len, large) in [(9, 0), (SMALL - 1, 0), (200_000, 1)] {
+            let bufs = BufPool::default();
+            let sent = vec![b'x'; len];
+            let (mut received, mut buf) = (Vec::new(), BytesMut::new());
+            let (mut moved, mut count) = (false, 0);
+            let over = Way::default().pump(
+                &mut Context::from_waker(Waker::noop()),
+                &bufs,
+                &mut &sent[..],
+                &mut received,
+                &mut buf,
+                &mut moved,
+                &mut count,
+            );
+            assert!(matches!(over, Poll::Ready(Ok(()))));
+            assert!(received == sent, "{len}");
+            assert_eq!((moved, count), (true, len as u64));
+            assert_eq!(bufs.spare_large(), large, "{len}");
+        }
     }
 
     #[test]
