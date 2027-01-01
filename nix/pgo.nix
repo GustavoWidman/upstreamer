@@ -129,6 +129,7 @@ let
     # tens of thousands of times, and next to many of them a request would count as rare.
     load 300 -c16 --h1 --sni=localhost -H 'accept-encoding: gzip' https://127.0.0.1:18446/page/0/65536
     load 300 -c4 -m4 --sni=localhost -H 'accept-encoding: gzip' https://127.0.0.1:18446/page/0/16384
+    load 100 -c4 --h1 --sni=localhost -H 'accept-encoding: gzip' https://127.0.0.1:18446/page/0/262144
     load 300 -c16 --h1 --sni=localhost -H 'accept-encoding: zstd' https://127.0.0.1:18446/page/0/65536
 
     # WebSockets: each sends a message and waits until it comes back.

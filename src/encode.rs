@@ -3,6 +3,7 @@ use crate::config::EncodingName;
 use crate::msg::{Known, RequestHead, ResponseHead, Status};
 use bytes::{Bytes, BytesMut};
 use flate2::{Compress, Compression, FlushCompress};
+use libdeflater::{CompressionLvl, Compressor};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -289,15 +290,18 @@ thread_local! {
         RefCell::new(Idle {
             zstd: Vec::new(),
             gzip: Vec::new(),
+            gathered: Vec::new(),
             live_zstd: 0,
             live_gzip: 0,
         })
     };
+    static WHOLE: RefCell<Whole> = RefCell::new(Whole::new());
 }
 
 struct Idle {
     zstd: Vec<(CCtx<'static>, BytesMut)>,
-    gzip: Vec<(Compress, BytesMut)>,
+    gzip: Vec<Compress>,
+    gathered: Vec<u8>,
     live_zstd: usize,
     live_gzip: usize,
 }
@@ -306,8 +310,117 @@ const GZIP_LEVEL: u32 = 5;
 
 enum Codec {
     Zstd(CCtx<'static>),
-    Gzip(Compress),
+    Gzip(Gzip),
     Finished,
+}
+
+/// A body that ends before its client has to get some of it is compressed in one call, by
+/// libdeflate. That takes less time than zlib-rs, which can stop for a flush and go on.
+#[derive(Default)]
+struct Gzip {
+    gathered: Vec<u8>,
+    stream: Option<Compress>,
+}
+
+impl Gzip {
+    fn gather(&mut self, input: &[u8]) {
+        if self.gathered.capacity() == 0 {
+            self.gathered = IDLE.with_borrow_mut(|idle| std::mem::take(&mut idle.gathered));
+        }
+        self.gathered.extend_from_slice(input);
+    }
+
+    fn whole(&mut self, input: &[u8]) -> io::Result<Bytes> {
+        let compress = |body: &[u8]| WHOLE.with_borrow_mut(|whole| whole.gzip(body));
+        if self.gathered.is_empty() {
+            return compress(input);
+        }
+        self.gather(input);
+        compress(&self.gathered)
+    }
+
+    fn run(&mut self, out: &mut BytesMut, input: &[u8], flush: FlushCompress) -> io::Result<()> {
+        if self.stream.is_none() {
+            let idle = IDLE.with_borrow_mut(|idle| idle.gzip.pop());
+            let fresh = || Compress::new_gzip(Compression::new(GZIP_LEVEL), 15);
+            let stream = self.stream.insert(idle.unwrap_or_else(fresh));
+            stream.reset();
+            let gathered = std::mem::take(&mut self.gathered);
+            deflate(stream, out, &gathered, FlushCompress::None)?;
+            keep(gathered);
+        }
+        match &mut self.stream {
+            Some(stream) => deflate(stream, out, input, flush),
+            None => Ok(()),
+        }
+    }
+}
+
+fn deflate(
+    stream: &mut Compress,
+    out: &mut BytesMut,
+    mut rest: &[u8],
+    flush: FlushCompress,
+) -> io::Result<()> {
+    let mut room = enough(rest);
+    loop {
+        let start = grow(out, room);
+        let (read, written) = (stream.total_in(), stream.total_out());
+        let status = stream
+            .compress(rest, &mut out[start..], flush)
+            .map_err(io::Error::other)?;
+        let written = (stream.total_out() - written) as usize;
+        rest = &rest[(stream.total_in() - read) as usize..];
+        out.truncate(start + written);
+        let done = match flush {
+            FlushCompress::Finish => status == flate2::Status::StreamEnd,
+            FlushCompress::None => rest.is_empty(),
+            _ => rest.is_empty() && written < room,
+        };
+        if done {
+            return Ok(());
+        }
+        room *= 2;
+    }
+}
+
+/// Keeps the buffer of a body for the next one of this core, unless it is unusually large.
+fn keep(mut gathered: Vec<u8>) {
+    if (1..=2 * GATHERED).contains(&gathered.capacity()) {
+        gathered.clear();
+        let _ = IDLE.try_with(|idle| idle.borrow_mut().gathered = gathered);
+    }
+}
+
+struct Whole {
+    compressor: Compressor,
+    out: Vec<u8>,
+}
+
+impl Whole {
+    fn new() -> Whole {
+        let level = CompressionLvl::new(GZIP_LEVEL as i32).expect("libdeflate has levels 0 to 12");
+        Whole {
+            compressor: Compressor::new(level),
+            out: Vec::new(),
+        }
+    }
+
+    fn gzip(&mut self, body: &[u8]) -> io::Result<Bytes> {
+        let most = self.compressor.gzip_compress_bound(body.len());
+        if self.out.len() < most {
+            self.out.resize(most, 0);
+        }
+        let len = self
+            .compressor
+            .gzip_compress(body, &mut self.out)
+            .map_err(io::Error::other)?;
+        let bytes = Bytes::copy_from_slice(&self.out[..len]);
+        if body.len() > 2 * GATHERED {
+            self.out = Vec::new();
+        }
+        Ok(bytes)
+    }
 }
 
 pub(crate) struct Encoder {
@@ -326,13 +439,9 @@ impl Encoder {
                     Some((cctx, out)) => (Codec::Zstd(cctx), out),
                     None => (Codec::Zstd(CCtx::try_create()?), BytesMut::new()),
                 },
-                Encoding::Gzip if !held || idle.live_gzip < LIVE_GZIP => match idle.gzip.pop() {
-                    Some((deflate, out)) => (Codec::Gzip(deflate), out),
-                    None => (
-                        Codec::Gzip(Compress::new_gzip(Compression::new(GZIP_LEVEL), 15)),
-                        BytesMut::new(),
-                    ),
-                },
+                Encoding::Gzip if !held || idle.live_gzip < LIVE_GZIP => {
+                    (Codec::Gzip(Gzip::default()), BytesMut::new())
+                }
                 _ => return None,
             };
             match taken.0 {
@@ -347,19 +456,18 @@ impl Encoder {
             held,
             unflushed: 0,
         };
-        match &mut encoder.codec {
-            Codec::Zstd(cctx) => {
-                cctx.reset(ResetDirective::SessionOnly).ok()?;
-            }
-            Codec::Gzip(deflate) => deflate.reset(),
-            Codec::Finished => {}
+        if let Codec::Zstd(cctx) = &mut encoder.codec {
+            cctx.reset(ResetDirective::SessionOnly).ok()?;
         }
         Some(encoder)
     }
 
     /// Takes more of the body. What it makes of it may stay inside until the next flush.
     fn take_in(&mut self, input: &[u8]) -> io::Result<()> {
-        self.run(input, Flush::No)?;
+        match &mut self.codec {
+            Codec::Gzip(gzip) if gzip.stream.is_none() => gzip.gather(input),
+            _ => self.run(input, Flush::No)?,
+        }
         self.unflushed += input.len();
         Ok(())
     }
@@ -380,8 +488,13 @@ impl Encoder {
     }
 
     fn end(&mut self, input: &[u8]) -> io::Result<Bytes> {
-        self.run(input, Flush::End)?;
-        let bytes = self.out.split().freeze();
+        let bytes = match &mut self.codec {
+            Codec::Gzip(gzip) if gzip.stream.is_none() => gzip.whole(input)?,
+            _ => {
+                self.run(input, Flush::End)?;
+                self.out.split().freeze()
+            }
+        };
         self.release();
         Ok(bytes)
     }
@@ -391,7 +504,6 @@ impl Encoder {
     }
 
     fn run(&mut self, input: &[u8], flush: Flush) -> io::Result<()> {
-        let mut room = input.len() + input.len() / 16 + 64;
         match &mut self.codec {
             Codec::Zstd(cctx) => {
                 let directive = match flush {
@@ -399,6 +511,7 @@ impl Encoder {
                     Flush::Block => ZSTD_EndDirective::ZSTD_e_flush,
                     Flush::End => ZSTD_EndDirective::ZSTD_e_end,
                 };
+                let mut room = enough(input);
                 let whole = input.len();
                 let mut input = InBuffer::around(input);
                 loop {
@@ -419,32 +532,13 @@ impl Encoder {
                     room *= 2;
                 }
             }
-            Codec::Gzip(deflate) => {
+            Codec::Gzip(gzip) => {
                 let flush = match flush {
                     Flush::No => FlushCompress::None,
                     Flush::Block => FlushCompress::Sync,
                     Flush::End => FlushCompress::Finish,
                 };
-                let mut rest = input;
-                loop {
-                    let start = grow(&mut self.out, room);
-                    let (read, written) = (deflate.total_in(), deflate.total_out());
-                    let status = deflate
-                        .compress(rest, &mut self.out[start..], flush)
-                        .map_err(io::Error::other)?;
-                    let written = (deflate.total_out() - written) as usize;
-                    rest = &rest[(deflate.total_in() - read) as usize..];
-                    self.out.truncate(start + written);
-                    let done = match flush {
-                        FlushCompress::Finish => status == flate2::Status::StreamEnd,
-                        FlushCompress::None => rest.is_empty(),
-                        _ => rest.is_empty() && written < room,
-                    };
-                    if done {
-                        return Ok(());
-                    }
-                    room *= 2;
-                }
+                gzip.run(&mut self.out, input, flush)
             }
             Codec::Finished => Err(io::Error::other("compressed stream already finished")),
         }
@@ -463,11 +557,15 @@ impl Encoder {
                         idle.zstd.push((cctx, out));
                     }
                 }
-                Codec::Gzip(deflate) => {
+                Codec::Gzip(Gzip { gathered, stream }) => {
                     idle.live_gzip -= usize::from(self.held);
-                    if idle.gzip.len() < IDLE_PER_CODING {
-                        idle.gzip.push((deflate, out));
+                    if let Some(stream) = stream
+                        && idle.gzip.len() < IDLE_PER_CODING
+                    {
+                        idle.gzip.push(stream);
                     }
+                    drop(idle);
+                    keep(gathered);
                 }
                 Codec::Finished => {}
             }
@@ -486,6 +584,11 @@ enum Flush {
     No,
     Block,
     End,
+}
+
+/// The room that what comes of `input` will most likely find enough.
+fn enough(input: &[u8]) -> usize {
+    input.len() + input.len() / 16 + 64
 }
 
 fn grow(out: &mut BytesMut, room: usize) -> usize {
@@ -1181,6 +1284,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_gzip_body_decodes_wherever_its_first_flush_falls() {
+        let input = text(300_000, 9);
+        for first in [0, 1, 7, 18, usize::MAX] {
+            let mut encoder = Encoder::take(Gzip, true).unwrap();
+            let mut wire = Vec::new();
+            for (i, piece) in input.chunks(16 * 1024).enumerate() {
+                encoder.take_in(piece).unwrap();
+                if i == first {
+                    wire.extend_from_slice(&encoder.flush().unwrap());
+                    let read = Decoder::new(Gzip).feed(&wire).len();
+                    assert_eq!(read, input.len().min((i + 1) * 16 * 1024), "flush {first}");
+                }
+            }
+            wire.extend_from_slice(&encoder.finish().unwrap());
+            let mut decoder = Decoder::new(Gzip);
+            assert!(decoder.feed(&wire) == input, "flush {first}");
+            assert!(decoder.ended(), "flush {first}");
         }
     }
 
