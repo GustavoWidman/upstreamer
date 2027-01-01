@@ -234,8 +234,7 @@ Handover and restart:
 - `control::promote` stops every core from accepting, then tells the service manager, then the
   successor. In another order this process gets connections that came after the reload was
   reported.
-- `Core::pause` aborts the accept tasks, so `accept_loop` and `forward_loop` hold no connection at
-  an `.await`.
+- `Core::pause` aborts the accept tasks, so `accept_loop` holds no connection at an `.await`.
 - `control::SAVE` stays below the five seconds that `TimeoutStopSec` in `nix/module.nix` adds to
   the drain. Past them systemd kills the process before it has written the cache's index.
 
@@ -260,6 +259,11 @@ Steps and logins:
 current-thread tokio runtime and binds its own `SO_REUSEPORT` socket per address. Connections,
 upstream pools, buffer and exchange pools, regex caches, the file catalog and the coarse clock
 belong to one core and are `!Send`. Cores share only immutable `Arc`s.
+
+The kernel picks the core of a new connection by a hash. With many short connections nothing would
+lead the cores back to even, and one of two would have nearly all of them at times. So a core that
+has accepted four more than another one in the last eight seconds, and still has them, gives it the
+next one (`runtime::arrivals`). Older connections mostly rest and do not count.
 
 The control thread is the main thread. It compiles plans, loads certificates and publishes a
 `runtime::Generation` to every core. A connection reads `Core::snapshot` once per request, so
@@ -314,10 +318,10 @@ connection that stays silent through a request's `timeouts.responseHeader` gets 
 
 ## Forwards
 
-A forward's listener has a kind of its own (`ListenerKind::Tcp`) and its own accept loop, so HTTP
-connections do no work for it. An accepted connection is one task from then on. It dials an origin,
-through the same balancing, health cells and pool of local ports as a request
-(`balance::pick`, `proxy::reach`), and then carries bytes both ways (`flow::Link::run`).
+A forward's listener has a kind of its own (`ListenerKind::Tcp`). An accepted connection is one
+task from then on. It dials an origin, through the same balancing, health cells and pool of local
+ports as a request (`balance::pick`, `proxy::reach`), and then carries bytes both ways
+(`flow::Link::run`).
 
 - **Taking turns.** Requests end within moments, connections of a forward stay for hours. A core
   sees few of them, so turns and open connections are counted over all cores: `Members::picks`

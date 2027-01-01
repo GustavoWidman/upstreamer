@@ -37,15 +37,14 @@ const LINGER: Duration = Duration::from_secs(2);
 )]
 pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = ()> {
     async move {
-        let core = &conn.core;
         let mut carry: Option<BytesMut> = None;
         let mut watch = Deadline::default();
-        let drain = core.until_idle_close();
+        let drain = conn.core.until_idle_close();
         tokio::pin!(drain);
         let mut waits = Waits::default();
         let close = loop {
             if carry.is_none() {
-                watch.set(Some(core.snapshot().plan.server.keep_alive.min(REST)));
+                watch.set(Some(conn.core.snapshot().plan.server.keep_alive.min(REST)));
                 waits.clear(Waits::RESTED);
                 let woken = loop {
                     let woken = {
@@ -54,7 +53,7 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
                         poll_fn(|cx| {
                             poll_idle(
                                 cx,
-                                core,
+                                &conn.core,
                                 &io,
                                 readable.as_mut(),
                                 &mut watch,
@@ -67,7 +66,7 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
                     match woken {
                         Ok(Woken::Rest(left)) => {
                             io.rest();
-                            core.rested();
+                            conn.core.rested();
                             watch.set(Some(left));
                         }
                         woken => break woken,
@@ -77,8 +76,8 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
                     break close;
                 }
             }
-            let request = request(core, &mut io, conn.info, carry.take(), &mut watch);
-            match core.requests.run(request).await {
+            let request = request(&conn.core, &mut io, conn.info, carry.take(), &mut watch);
+            match conn.core.requests.run(request).await {
                 Ok(next) => {
                     waits.set(Waits::SERVED);
                     carry = next;
@@ -87,7 +86,9 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
             }
         };
         match close {
-            Close::Bad(_) | Close::SlowHead | Close::Unread => Box::pin(linger(core, io)).await,
+            Close::Bad(_) | Close::SlowHead | Close::Unread => {
+                Box::pin(linger(&conn.core, io)).await
+            }
             Close::Moved => drop(io),
             _ => io.close().await,
         }
