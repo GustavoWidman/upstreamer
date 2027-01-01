@@ -1,5 +1,6 @@
 use super::disk::{Job, Matches, Stream};
 use super::index::{Joined, MAX_VARIANTS, Slot, Used};
+use super::region::GRAIN;
 use super::segment::Extent;
 use super::{Meta, Object, Phase, Store};
 use std::sync::Arc;
@@ -420,7 +421,7 @@ impl<M: Meta> FillGuard<M> {
     }
 
     fn ask(&mut self, bytes: usize) {
-        if bytes > self.store.segments.shared() {
+        if bytes > GRAIN {
             let bytes = bytes.min(self.store.largest());
             self.store.segments.pool.ask(self.asked, bytes);
             self.asked = bytes;

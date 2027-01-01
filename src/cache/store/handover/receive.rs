@@ -145,8 +145,7 @@ impl<M: Meta> Store<M> {
 
     fn room(&self, len: usize, uri: u64, patience: Duration) -> Option<Draft> {
         let pool = &self.segments.pool;
-        let own = if len > self.segments.shared() { len } else { 0 };
-        pool.ask(0, own);
+        pool.ask(0, len);
         let until = Instant::now() + patience;
         let draft = loop {
             if !pool.is_short()
@@ -159,7 +158,7 @@ impl<M: Meta> Store<M> {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        pool.ask(own, 0);
+        pool.ask(len, 0);
         draft
     }
 
