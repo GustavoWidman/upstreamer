@@ -586,7 +586,7 @@ fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64
 async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &mut u64) {
     loop {
         let (chunk, last) = match body.next_chunk(core).await {
-            Ok(Some(chunk)) => (chunk, body.len() == Some(0)),
+            Ok(Some(chunk)) => (chunk, body.len() == Some(0) || body.is_over()),
             Ok(None) => {
                 if let Some(trailers) = body.take_trailers() {
                     conn.engine.borrow_mut().send_trailers(slot, &trailers);

@@ -2,7 +2,9 @@ mod support;
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
 use support::{Client, Origin, Proxy, ok};
 
 fn fixtures() -> PathBuf {
@@ -525,6 +527,91 @@ fn a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole() {
         page,
         "the connection outlives a sendfile"
     );
+}
+
+#[test]
+fn a_compressed_body_reaches_the_client_while_the_origin_waits() {
+    type Decode = Box<dyn FnMut(&[u8]) -> Vec<u8>>;
+    let gzip = || -> Decode {
+        let mut decoder = flate2::write::GzDecoder::new(Vec::new());
+        Box::new(move |data| {
+            decoder.write_all(data).unwrap();
+            decoder.flush().unwrap();
+            decoder.get_ref().clone()
+        })
+    };
+    let zstd = || -> Decode {
+        let mut decoder = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+        Box::new(move |data| {
+            decoder.write_all(data).unwrap();
+            decoder.flush().unwrap();
+            decoder.get_ref().clone()
+        })
+    };
+    let noise = support::payload(300 << 10);
+    let parts = [
+        b"<p>a line of text</p>".to_vec(),
+        noise[..40 << 10].to_vec(),
+        b"<p>another line of text</p>".repeat(10_000),
+        noise,
+        b"<p>the end</p>".to_vec(),
+    ];
+    let (go, next) = mpsc::channel::<Vec<u8>>();
+    let next = Mutex::new(next);
+    let origin = Origin::start(move |stream, _| {
+        let mut conn = Client::over(stream);
+        while conn.request().is_some() {
+            conn.send(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .unwrap();
+            loop {
+                let part = next.lock().unwrap().recv().unwrap_or_default();
+                let mut chunk = format!("{:x}\r\n", part.len()).into_bytes();
+                chunk.extend_from_slice(&part);
+                chunk.extend_from_slice(b"\r\n");
+                conn.send(&chunk).unwrap();
+                if part.is_empty() {
+                    break;
+                }
+            }
+        }
+    });
+    let proxy = Proxy::start(support::site(serde_json::json!([
+        { "encode": ["zstd", "gzip"] },
+        { "proxy": origin.url() },
+    ])));
+    for (coding, mut decode) in [("gzip", gzip()), ("zstd", zstd())] {
+        let mut client = proxy.client();
+        client
+            .send(
+                format!("GET / HTTP/1.1\r\nHost: test\r\nAccept-Encoding: {coding}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut chunk = |client: &mut Client| {
+            let size = usize::from_str_radix(client.head_line().trim(), 16).unwrap();
+            let data = client.bytes(size + 2);
+            (size, decode(&data[..size]))
+        };
+        let mut sent = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            go.send(part.clone()).unwrap();
+            sent.extend_from_slice(part);
+            if i == 0 {
+                let head = client.head().unwrap();
+                assert_eq!(support::header(&head, "content-encoding"), Some(coding));
+            }
+            while chunk(&mut client).1.len() < sent.len() {}
+        }
+        go.send(Vec::new()).unwrap();
+        let received = loop {
+            if let (0, received) = chunk(&mut client) {
+                break received;
+            }
+        };
+        assert!(received == sent, "{coding}: the body arrives unchanged");
+    }
 }
 
 fn page_routes(dir: &Path, origin: &Origin) -> Value {

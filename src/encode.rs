@@ -5,7 +5,10 @@ use bytes::{Bytes, BytesMut};
 use flate2::{Compress, Compression, FlushCompress};
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::future::poll_fn;
 use std::io;
+use std::pin::pin;
+use std::task::Poll;
 use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd::zstd_safe::{CCtx, InBuffer, OutBuffer, ResetDirective};
 
@@ -211,6 +214,7 @@ pub(crate) fn wrap(
             codec: Codec::Finished,
             out: BytesMut::new(),
             held: false,
+            unflushed: 0,
         };
         return Body::Encoded(Box::new(EncodedBody {
             inner: Body::Empty,
@@ -310,6 +314,8 @@ pub(crate) struct Encoder {
     codec: Codec,
     out: BytesMut,
     held: bool,
+    /// Bytes taken in since the last flush, which the client may not be able to read yet.
+    unflushed: usize,
 }
 
 impl Encoder {
@@ -335,7 +341,12 @@ impl Encoder {
             }
             Some(taken)
         })?;
-        let mut encoder = Encoder { codec, out, held };
+        let mut encoder = Encoder {
+            codec,
+            out,
+            held,
+            unflushed: 0,
+        };
         match &mut encoder.codec {
             Codec::Zstd(cctx) => {
                 cctx.reset(ResetDirective::SessionOnly).ok()?;
@@ -346,8 +357,17 @@ impl Encoder {
         Some(encoder)
     }
 
-    fn chunk(&mut self, input: &[u8]) -> io::Result<Bytes> {
-        self.run(input, Flush::Block)?;
+    /// Takes more of the body. What it makes of it may stay inside until the next flush.
+    fn take_in(&mut self, input: &[u8]) -> io::Result<()> {
+        self.run(input, Flush::No)?;
+        self.unflushed += input.len();
+        Ok(())
+    }
+
+    /// All that the client needs to read what was taken in.
+    fn flush(&mut self) -> io::Result<Bytes> {
+        self.run(&[], Flush::Block)?;
+        self.unflushed = 0;
         Ok(self.out.split().freeze())
     }
 
@@ -375,9 +395,11 @@ impl Encoder {
         match &mut self.codec {
             Codec::Zstd(cctx) => {
                 let directive = match flush {
+                    Flush::No => ZSTD_EndDirective::ZSTD_e_continue,
                     Flush::Block => ZSTD_EndDirective::ZSTD_e_flush,
                     Flush::End => ZSTD_EndDirective::ZSTD_e_end,
                 };
+                let whole = input.len();
                 let mut input = InBuffer::around(input);
                 loop {
                     let start = grow(&mut self.out, room);
@@ -387,7 +409,11 @@ impl Encoder {
                         .map_err(zstd_error)?;
                     let written = output.pos();
                     self.out.truncate(start + written);
-                    if pending == 0 {
+                    let done = match flush {
+                        Flush::No => input.pos() == whole,
+                        Flush::Block | Flush::End => pending == 0,
+                    };
+                    if done {
                         return Ok(());
                     }
                     room *= 2;
@@ -395,6 +421,7 @@ impl Encoder {
             }
             Codec::Gzip(deflate) => {
                 let flush = match flush {
+                    Flush::No => FlushCompress::None,
                     Flush::Block => FlushCompress::Sync,
                     Flush::End => FlushCompress::Finish,
                 };
@@ -410,6 +437,7 @@ impl Encoder {
                     self.out.truncate(start + written);
                     let done = match flush {
                         FlushCompress::Finish => status == flate2::Status::StreamEnd,
+                        FlushCompress::None => rest.is_empty(),
                         _ => rest.is_empty() && written < room,
                     };
                     if done {
@@ -455,6 +483,7 @@ impl Drop for Encoder {
 
 #[derive(Clone, Copy)]
 enum Flush {
+    No,
     Block,
     End,
 }
@@ -474,18 +503,50 @@ pub(crate) struct EncodedBody {
     pub encoder: Encoder,
 }
 
+/// What is taken in before the client gets to read it, if the body comes that fast.
+const GATHERED: usize = 128 * 1024;
+
+/// What makes a chunk worth sending on its own: the most that a TLS record holds.
+const WORTH_SENDING: usize = 16 * 1024;
+
 impl EncodedBody {
+    /// A page that comes at once is compressed in one go, which takes less time and fewer bytes and
+    /// writes than piece by piece. Nothing is held back while the body makes the client wait.
     pub async fn next_chunk(&mut self, core: &crate::runtime::Core) -> io::Result<Option<Bytes>> {
+        let EncodedBody { inner, encoder } = self;
+        if encoder.finished() {
+            return Ok(None);
+        }
+        // A wait for the next slice of a body may not be cut off: a piece would go with it.
+        let most = match inner {
+            Body::Sliced(_) => 1,
+            _ => GATHERED,
+        };
         loop {
-            if self.encoder.finished() {
-                return Ok(None);
+            let next = {
+                let mut next = pin!(inner.next_chunk(core));
+                match poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
+                    Poll::Ready(next) => next?,
+                    Poll::Pending if encoder.unflushed > 0 => return encoder.flush().map(Some),
+                    Poll::Pending => next.await?,
+                }
+            };
+            let Some(chunk) = next else {
+                return encoder.finish().map(Some);
+            };
+            encoder.take_in(&chunk)?;
+            if encoder.unflushed >= most {
+                return encoder.flush().map(Some);
             }
-            match self.inner.next_chunk(core).await? {
-                Some(chunk) if chunk.is_empty() => continue,
-                Some(chunk) => return self.encoder.chunk(&chunk).map(Some),
-                None => return self.encoder.finish().map(Some),
+            if encoder.out.len() >= WORTH_SENDING {
+                return Ok(Some(encoder.out.split().freeze()));
             }
         }
+    }
+
+    pub fn is_over(&self) -> bool {
+        // Over HTTP/2 trailers may follow the body.
+        self.encoder.finished() && !matches!(self.inner, Body::Http2(_))
     }
 }
 
@@ -1013,6 +1074,11 @@ mod tests {
             .into_bytes()
     }
 
+    fn flushed(encoder: &mut Encoder, input: &[u8]) -> Bytes {
+        encoder.take_in(input).unwrap();
+        encoder.flush().unwrap()
+    }
+
     #[test]
     fn every_chunk_of_a_slow_stream_decodes_before_the_next_is_fed() {
         for encoding in [Zstd, Gzip] {
@@ -1020,7 +1086,7 @@ mod tests {
             let mut decoder = Decoder::new(encoding);
             let mut wire = Vec::new();
             for i in 0..200 {
-                let chunk = encoder.chunk(&event(i)).unwrap();
+                let chunk = flushed(&mut encoder, &event(i));
                 assert!(
                     !chunk.is_empty(),
                     "{encoding:?}: event {i} produced no bytes"
@@ -1050,7 +1116,7 @@ mod tests {
             };
             assert_eq!(decoded, all, "{encoding:?}: the whole stream decodes");
             assert!(
-                encoder.chunk(b"late").is_err(),
+                encoder.take_in(b"late").is_err(),
                 "{encoding:?}: a finished stream takes no more input"
             );
         }
@@ -1096,7 +1162,7 @@ mod tests {
                 let mut encoder = Encoder::take(encoding, true).unwrap();
                 let mut wire = Vec::new();
                 for piece in source.chunks(size) {
-                    wire.extend_from_slice(&encoder.chunk(piece).unwrap());
+                    wire.extend_from_slice(&flushed(&mut encoder, piece));
                 }
                 wire.extend_from_slice(&encoder.finish().unwrap());
                 let mut decoder = Decoder::new(encoding);
@@ -1118,6 +1184,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_page_that_is_all_there_makes_one_chunk() {
+        use crate::runtime::testing;
+        let core = testing::core(&testing::generation(1, &[]));
+        for encoding in [Zstd, Gzip] {
+            let page = text(100_000, 5);
+            let encoder = Encoder::take(encoding, true).unwrap();
+            let mut body = Body::Encoded(Box::new(EncodedBody {
+                inner: Body::Cached(Bytes::from(page.clone())),
+                encoder,
+            }));
+            let chunk = body.next_chunk(&core).await.unwrap().unwrap();
+            assert!(body.is_over(), "{encoding:?}");
+            let mut decoder = Decoder::new(encoding);
+            assert!(decoder.feed(&chunk) == page, "{encoding:?}");
+            assert!(decoder.ended(), "{encoding:?}");
+            assert!(body.next_chunk(&core).await.unwrap().is_none());
+        }
+    }
+
     #[test]
     fn zstd_window_fits_the_http_decoder_limit() {
         let input = text(24 << 20, 3);
@@ -1125,7 +1211,7 @@ mod tests {
         let mut decoder = Decoder::new(Zstd);
         let mut decoded = 0;
         for piece in input.chunks(256 * 1024) {
-            decoded += decoder.feed(&encoder.chunk(piece).unwrap()).len();
+            decoded += decoder.feed(&flushed(&mut encoder, piece)).len();
         }
         decoded += decoder.feed(&encoder.finish().unwrap()).len();
         assert_eq!(decoded, input.len());
@@ -1168,6 +1254,7 @@ mod tests {
                         codec: Codec::Finished,
                         out: BytesMut::new(),
                         held: false,
+                        unflushed: 0,
                     },
                 }))
             };
@@ -1209,7 +1296,7 @@ mod tests {
     fn a_reused_compressor_starts_a_fresh_stream() {
         for encoding in [Zstd, Gzip] {
             let mut abandoned = Encoder::take(encoding, true).unwrap();
-            abandoned.chunk(&text(50_000, 9)).unwrap();
+            abandoned.take_in(&text(50_000, 9)).unwrap();
             drop(abandoned);
             let finished = Encoder::take(encoding, true)
                 .unwrap()
@@ -1220,7 +1307,7 @@ mod tests {
                 let mut encoder = Encoder::take(encoding, true).unwrap();
                 let mut decoder = Decoder::new(encoding);
                 for i in 0..5 {
-                    let chunk = encoder.chunk(&event(i)).unwrap();
+                    let chunk = flushed(&mut encoder, &event(i));
                     assert_eq!(
                         decoder.feed(&chunk),
                         event(i),
