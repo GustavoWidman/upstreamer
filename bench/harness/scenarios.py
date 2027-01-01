@@ -94,6 +94,9 @@ LARGE_FILE = "large.html"
 # upstreamer's level, which it has no setting for. The servers that have one get the same.
 GZIP_LEVEL = 5
 IDLE = 10_000
+BUSY = 10_000
+# The idle origin connections a server that has a limit keeps, unless more clients than that are busy.
+ORIGIN_IDLE = 256
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,11 @@ class Scenario:
     def opens_first(self) -> bool:
         """Whether the load opens its connections before it is measured."""
         return self.client_load and not self.idle
+
+    @property
+    def crowded(self) -> bool:
+        """Whether more connections are busy than a proxy usually keeps idle to the origin."""
+        return not self.idle and not self.forward and self.connections > ORIGIN_IDLE
 
     @property
     def with_kernel_memory(self) -> bool:
@@ -246,6 +254,17 @@ SCENARIOS = {
             f"/bytes/{SMALL}",
             SMALL,
             connections=256,
+        ),
+        Scenario(
+            "h1-tls-10k",
+            1,
+            "h1-tls with 10,000 connections, each with a request in flight all the time",
+            Endpoint.TLS,
+            Protocol.H1,
+            f"/bytes/{SMALL}",
+            SMALL,
+            connections=BUSY,
+            loadgen=CLIENT_LOAD,
         ),
         Scenario(
             "h2-tls",

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import topology as t
-from .scenarios import METRICS_PATH, Feature, Forward, Scenario
+from .scenarios import METRICS_PATH, ORIGIN_IDLE, Feature, Forward, Scenario
 from .scenarios import Capability as C
 from .tools import tool
 
@@ -85,6 +85,11 @@ class Context:
         return self.scenario is not None and self.scenario.origin_tls
 
     @property
+    def origin_idle(self) -> int:
+        """How many idle origin connections a server that has a limit is told to keep."""
+        return self.scenario.connections if self.scenario and self.scenario.crowded else ORIGIN_IDLE
+
+    @property
     def origin_ca(self) -> Path:
         """The certificate of the CA that signed the origin's."""
         return self.cert.with_name(ORIGIN_CA)
@@ -104,6 +109,7 @@ class Context:
             "origin_scheme": "https" if self.tls_origin else "http",
             "origin_ca": str(self.origin_ca),
             "origin_name": ORIGIN_NAME,
+            "origin_idle": str(self.origin_idle),
             "origin_port2": str(t.ORIGIN_PORT2),
             "origin2": f"{self.origin_host}:{t.ORIGIN_PORT2}",
             "h1_port": str(t.H1_PORT),

@@ -36,7 +36,7 @@ CACHE_TITLES = (
 )
 FILE_CACHES = ("nginx", "httpd")
 LOAD_TOOLS = (
-    ("client", "page loads, WebSockets and idle connections over HTTP/2 and HTTP/3 (`bench/client`)"),
+    ("client", "page loads, WebSockets, 10,000 busy connections, and idle ones over HTTP/2 and HTTP/3 (`bench/client`)"),
     ("wrk", "HTTP/1.1"),
     ("h2load", "HTTP/2 and HTTP/3"),
     ("oha", "full handshakes"),

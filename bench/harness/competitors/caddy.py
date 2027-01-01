@@ -94,7 +94,7 @@ SERVER = Server(
         "auto_https disable_redirects: no HTTP->HTTPS redirect and no listener on port 80",
         "tls with the given cert, protocols tls1.3; default ciphers and session tickets",
         "server idle timeout 75s; default protocols h1 h2 h3 with Alt-Svc sent by default",
-        "reverse_proxy transport http versions 1.1, keepalive 75s, keepalive_idle_conns(_per_host) 256 (default per host is 32)",
+        "reverse_proxy transport http versions 1.1, keepalive 75s, keepalive_idle_conns(_per_host) 256, 10,000 in h1-tls-10k (default per host is 32)",
         "bodies stream: request_buffers and response_buffers left at 0",
         "static: file_server rooted at the static dir",
     ),

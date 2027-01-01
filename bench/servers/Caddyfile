@@ -18,8 +18,8 @@
 		transport http {
 			versions {{origin_versions}}
 			keepalive 75s
-			keepalive_idle_conns 256
-			keepalive_idle_conns_per_host 256
+			keepalive_idle_conns {{origin_idle}}
+			keepalive_idle_conns_per_host {{origin_idle}}
 {{origin_tls}}		}
 	}
 }

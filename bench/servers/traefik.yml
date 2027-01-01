@@ -21,7 +21,7 @@ entryPoints:
     http3: {}
 
 serversTransport:
-  maxIdleConnsPerHost: 256
+  maxIdleConnsPerHost: {{origin_idle}}
 {{origin_tls}}
 providers:
   file:

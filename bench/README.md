@@ -715,6 +715,7 @@ numbers changes; the report never mixes versions.
 |---|---|---|
 | `h1` | HTTP/1.1 cleartext, keep-alive, 1 KiB response, 256 connections | wrk / wrk2 |
 | `h1-tls` | Same over TLS 1.3 | wrk / wrk2 |
+| `h1-tls-10k` | `h1-tls` with 10,000 connections, each with a request in flight all the time | `bench-client load` |
 | `h2-tls` | HTTP/2 over TLS 1.3, 32 connections x 8 streams | h2load |
 | `h3` | HTTP/3, 32 connections x 8 streams | h2load (ngtcp2) |
 | `tls-handshake` | Full TLS 1.3 handshake per request (new connection each time), 64 concurrent | oha (rustls) on load generator plus spare vCPUs |
@@ -726,6 +727,17 @@ numbers changes; the report never mixes versions.
 | `idle-tls` | 10,000 TLS keep-alive connections, one request each, held idle; proxy memory | `harness.idle_client` |
 | `idle-h2` | 10,000 HTTP/2 connections over TLS, one request each, held idle; proxy memory | `bench-client idle` |
 | `idle-h3` | 10,000 HTTP/3 connections, one request each, held idle; proxy memory | `bench-client idle` |
+
+`h1-tls-10k` is `h1-tls` with forty times the clients, so its number against that
+of `h1-tls` is what a proxy loses with many of them busy at once. The load
+generator opens all 10,000 connections and gets an answer on each before the
+window starts, so no handshake is in the number. Every connection waits for its
+turn, so the mean response time is 10,000 divided by the requests per second, and
+the p99 is to be read against that. A proxy that keeps a limited number of idle
+connections to the origin would open and close the others all the time: nginx,
+caddy and traefik keep 256 elsewhere and 10,000 here. httpd needs a thread for
+every request in flight, so here it runs with 15,000. The others have no such
+limit.
 
 ### Feature scenarios
 
