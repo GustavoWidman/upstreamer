@@ -486,6 +486,61 @@ async fn hold_streams(raw: &mut Raw, origin: &Origin, count: usize) {
     }
 }
 
+/// A client may send all its requests at once. The others on the same core are served while they
+/// start, which the order of the access log shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_requests_leaves_other_connections_a_turn() {
+    const REQUESTS: usize = 800;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let port = Reserved::new();
+    let _proxy = Proxy::start_with(
+        json!([{
+            "name": HOST,
+            "hosts": [HOST],
+            "tls": { "cert": "/nonexistent/h2.crt", "key": "/nonexistent/h2.key" },
+            "accessLog": log,
+            "routes": [{ "respond": { "body": "ok" } }],
+        }]),
+        json!({
+            "workers": 1,
+            "http3": false,
+            "listen": { "http": [], "https": [port.addr] },
+            "limits": { "maxStreams": REQUESTS },
+        }),
+    );
+    let mut other = Raw::connect(port.addr).await;
+    other.sync().await;
+    let mut raw = Raw::connect(port.addr).await;
+    raw.sync().await;
+
+    let fields = request("GET", "/burst");
+    let burst: Vec<u8> = (0..REQUESTS as u32)
+        .flat_map(|n| headers(1 + 2 * n, &fields, true))
+        .collect();
+    let lone = headers(1, &request("GET", "/other"), true);
+    raw.send(&burst).await.unwrap();
+    other.send(&lone).await.unwrap();
+
+    let deadline = Instant::now() + PATIENCE;
+    let lines = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().count() > REQUESTS {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{} lines", text.lines().count());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let before = lines
+        .lines()
+        .position(|line| line.contains("/other"))
+        .expect("the other connection's request is logged");
+    assert!(
+        before < REQUESTS,
+        "all {before} requests of the burst came first"
+    );
+}
+
 /// RFC 9113 §6.9.2: a change of SETTINGS_INITIAL_WINDOW_SIZE moves the window of every open
 /// stream. A SETTINGS frame holds 2,730 settings and may repeat that one each time, so a
 /// server that moves every window for each of them spends settings times streams on one

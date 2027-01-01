@@ -48,6 +48,8 @@ use wake::Ready;
 const MIN_READ: usize = 4096;
 const READS: usize = 16;
 const TURNS: usize = 16;
+/// The requests a connection starts before the others on its core have a turn.
+const STARTS: usize = 16;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// How long a closing connection waits for the client to close its side, and how much it
 /// reads meanwhile. Closing with input unread resets the connection, which can discard the
@@ -179,6 +181,10 @@ impl<'a> Driver<'a> {
             }
             if std::mem::take(&mut self.wrote) {
                 conn.engine.borrow_mut().written();
+            }
+            if !self.arrived.is_empty() {
+                let _ = pin!(tokio::task::yield_now()).poll(cx);
+                return Poll::Pending;
             }
             let room = congested && !conn.engine.borrow().congested();
             if reads == READS || room || conn.ready.any() {
@@ -337,7 +343,7 @@ impl<'a> Driver<'a> {
             begin,
             snap,
             ex,
-        } in arrived.drain(..)
+        } in arrived.drain(..arrived.len().min(STARTS))
         {
             self.start(slot, begin, snap, ex);
         }
