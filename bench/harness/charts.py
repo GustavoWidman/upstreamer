@@ -1,9 +1,10 @@
 """SVG charts of a run's results (`bench report --charts DIR`).
 
-Four figures of small multiples: the micro-scenarios, the cache scenarios and the forwards, a panel
-each, and the mix cells' capacities, a panel per path and protocol. A panel has a bar per server, upstreamer's
-in the accent color, with its cache in memory or on disk, and every other server's in gray. Bars start at zero and each panel has a scale of its own. Every
-server with a result is drawn, whoever wins. GitHub shows an image without its page's styles, so
+Five figures of small multiples: the micro-scenarios in two, the cache scenarios and the forwards, a
+panel each, and the mix cells' capacities, a panel per path and protocol. A panel has a bar per
+server, upstreamer's in the accent color, with its cache in memory or on disk, and every other
+server's in gray. Bars start at zero and each panel has a scale of its own. Every server with a
+result is drawn, whoever wins. GitHub shows an image without its page's styles, so
 each figure is written twice, for a light and a dark page.
 """
 
@@ -11,7 +12,7 @@ from html import escape
 from pathlib import Path
 
 from .report import rate_label
-from .scenarios import CACHE_OBJECTS, IDLE, lookup
+from .scenarios import BUSY, CACHE_OBJECTS, IDLE, lookup
 from .upstreamer import CONTROLS, OURS
 
 SCENARIOS = (
@@ -24,6 +25,17 @@ SCENARIOS = (
     ("large-response", "1 MiB responses, http/1.1 over tls"),
     ("large-response-h3", "1 MiB responses, http/3"),
     ("idle-tls", "10,000 idle tls connections"),
+)
+MORE = (
+    ("h1-tls-10k", f"{BUSY:,} busy tls connections"),
+    ("ws", "websocket messages, there and back"),
+    ("static-large", "1 MiB static file, http/1.1 over tls"),
+    ("gzip", "64 KiB page, compressed each time"),
+    ("h1-log", "access logs on, http/1.1"),
+    ("h1-all", "balancing, rate limit and metrics on"),
+    ("idle-h2", f"{IDLE:,} idle http/2 connections"),
+    ("idle-h3", f"{IDLE:,} idle http/3 connections"),
+    ("idle-ws", f"{IDLE:,} idle websockets"),
 )
 CACHE = (
     ("cache-h1-tls", "1 KiB, http/1.1 over tls"),
@@ -49,6 +61,9 @@ FORWARDS = (
 # What a panel shows other than a rate, all of it better when less.
 LESS = {
     "idle-tls": "memory, less is better",
+    "idle-h2": "memory, less is better",
+    "idle-h3": "memory, less is better",
+    "idle-ws": "memory with the kernel's, less is better",
     "udp-clients": "µs of proxy cpu per client, less is better",
     "idle-tcp": "memory with the kernel's, less is better",
     "idle-udp": "memory with the kernel's, less is better",
@@ -199,6 +214,7 @@ def write(summary: dict, directory: Path, path: str = "lan", profile: str = "fle
     files = []
     figures = (
         ("benchmarks", micro_panels(summary, path, profile)),
+        ("more", micro_panels(summary, path, profile, MORE)),
         ("cache", micro_panels(summary, path, profile, CACHE)),
         ("forwards", micro_panels(summary, path, profile, FORWARDS)),
         ("page-load", mix_panels(summary, profile)),

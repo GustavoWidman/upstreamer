@@ -693,9 +693,10 @@ On the bench host:
     nix run .#bench -- full --deadline 06:30
     nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img
 
-`report --charts DIR` draws four figures as SVG bars, each in one file per page
-theme: the `lan` micro-scenarios, a panel per scenario (`benchmarks-light.svg`,
-`benchmarks-dark.svg`), seven of the cache scenarios (`cache-light.svg`,
+`report --charts DIR` draws five figures as SVG bars, each in one file per page
+theme: nine of the `lan` micro-scenarios, a panel per scenario
+(`benchmarks-light.svg`, `benchmarks-dark.svg`), nine more (`more-light.svg`,
+`more-dark.svg`), seven of the cache scenarios (`cache-light.svg`,
 `cache-dark.svg`), the forwards (`forwards-light.svg`, `forwards-dark.svg`), and
 the highest rate each server sustained in the `lan` and `inet` mix cells
 (`page-load-light.svg`, `page-load-dark.svg`).
