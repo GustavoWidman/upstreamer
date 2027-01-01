@@ -1,5 +1,5 @@
 use super::{Calls, Gone, Shared, Turn};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use quinn_proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, Event, FinishError, ReadError,
     StreamEvent, StreamId, VarInt, WriteError,
@@ -8,6 +8,8 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,52 @@ pub(super) struct State {
     by_length: u64,
     readers: Waiting,
     writers: Waiting,
+    /// The bytes of answers that quinn has until the client acknowledges them.
+    held: Arc<AtomicUsize>,
+    /// The answers that wait for room to hand quinn more, in the order they get it.
+    line: Vec<InLine>,
+}
+
+/// What quinn may hold of the longest answers past the congestion window, so that it has
+/// something to send whenever the window opens. Each shorter length may take as much again, and
+/// so finds room however much the longer ones have taken.
+pub(super) const ROOM: usize = 128 << 10;
+/// An answer that got room hands over this much, and then the next one in line has its turn.
+pub(super) const PIECE: usize = 64 << 10;
+/// What quinn may hold for all connections of a core. The less of it is left, the less each of
+/// them gets past one piece for each length, so few clients fill their windows, and many share.
+pub(super) const SHARED: usize = 48 << 20;
+
+thread_local! {
+    /// The bytes of answers that quinn has for the connections of this core.
+    pub(super) static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+struct InLine {
+    place: i32,
+    id: StreamId,
+    waker: Waker,
+}
+
+/// What quinn took of an answer at once. It counts as held until the client has acknowledged it.
+struct Piece {
+    bytes: Bytes,
+    taken: Arc<AtomicUsize>,
+    held: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let taken = self.taken.load(Ordering::Relaxed);
+        self.held.fetch_sub(taken, Ordering::Relaxed);
+        let _ = HELD.try_with(|all| all.set(all.get() - taken));
+    }
 }
 
 /// quinn sends a packet of each stream in turn, and the streams of a higher priority before all
@@ -102,7 +150,8 @@ impl State {
             &mut self.open_uni,
             &mut self.delivered,
         ];
-        let streams = self.readers.drain().chain(self.writers.drain());
+        let line = self.line.drain(..).map(|next| next.waker);
+        let streams = self.readers.drain().chain(self.writers.drain()).chain(line);
         waiting
             .into_iter()
             .filter_map(Option::take)
@@ -113,6 +162,14 @@ impl State {
     fn news(&mut self) -> Option<Waker> {
         self.unidirectional_news = true;
         self.unidirectional.take()
+    }
+
+    fn has_room(&self, place: i32) -> bool {
+        let lengths = (place - LONGEST + 1) as usize;
+        let window = self.proto.congestion_state().window() as usize;
+        let share = 4 * SHARED.saturating_sub(HELD.get());
+        let held = self.held.load(Ordering::Relaxed);
+        held < (window + lengths * ROOM).min(share + lengths * PIECE)
     }
 
     fn undelivered(&mut self) -> bool {
@@ -200,6 +257,12 @@ impl Conn {
                 waker.wake();
             }
         }
+        if let Some(next) = state.line.first()
+            && state.has_room(next.place)
+        {
+            woken = true;
+            next.waker.wake_by_ref();
+        }
         if state.delivered.is_some() && !state.undelivered() {
             woken = true;
             state.delivered.take().into_iter().for_each(Waker::wake);
@@ -253,6 +316,8 @@ impl Connection {
                 by_length: BY_LENGTH,
                 readers: Waiting::default(),
                 writers: Waiting::default(),
+                held: Arc::default(),
+                line: Vec::new(),
             }),
         });
         endpoint.state.borrow_mut().conns.insert(&conn);
@@ -272,6 +337,11 @@ impl Connection {
             wait(&mut state.handshake, cx)
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.0.state.borrow().held.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -474,6 +544,61 @@ impl SendStream {
         Ok(())
     }
 
+    async fn room(&mut self) -> Result<(), Gone> {
+        poll_fn(|cx| {
+            let mut state = self.conn.0.state.borrow_mut();
+            if state.error.is_some() {
+                return Poll::Ready(Err(Gone));
+            }
+            let Ok(place) = state.proto.send_stream(self.id).priority() else {
+                return Poll::Ready(Err(Gone));
+            };
+            let at = state.line.iter().position(|next| next.id == self.id);
+            let first = state.line.first();
+            if first.is_none_or(|next| next.id == self.id || next.place < place)
+                && state.has_room(place)
+            {
+                at.map(|at| state.line.remove(at));
+                return Poll::Ready(Ok(()));
+            }
+            match at {
+                Some(at) => state.line[at].waker.clone_from(cx.waker()),
+                None => {
+                    let at = state.line.partition_point(|next| next.place >= place);
+                    let (id, waker) = (self.id, cx.waker().clone());
+                    state.line.insert(at, InLine { place, id, waker });
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Hands over the next bytes of an answer as the client takes those before them.
+    pub(crate) async fn write(&mut self, mut bytes: Bytes) -> Result<(), Gone> {
+        while !bytes.is_empty() {
+            self.room().await?;
+            let len = bytes.len().min(PIECE);
+            let held = self.conn.0.state.borrow().held.clone();
+            let taken = Arc::new(AtomicUsize::new(0));
+            // The client may allow the stream less than all of it. Only what quinn took counts, so
+            // that a stream which its client leaves there takes no room from the others.
+            let mut rest = Bytes::from_owner(Piece {
+                bytes: bytes.slice(..len),
+                taken: taken.clone(),
+                held: held.clone(),
+            });
+            self.write_some(&mut rest).await?;
+            let took = len - rest.len();
+            taken.store(took, Ordering::Relaxed);
+            held.fetch_add(took, Ordering::Relaxed);
+            HELD.set(HELD.get() + took);
+            bytes.advance(took);
+        }
+        Ok(())
+    }
+
+    /// Hands over all but the last `left` bytes at once, whatever the connection has under way.
     pub(crate) async fn write_until(
         &mut self,
         mut bytes: Bytes,
@@ -524,7 +649,14 @@ impl SendStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        self.conn.0.state.borrow_mut().writers.remove(self.id);
+        let mut state = self.conn.0.state.borrow_mut();
+        state.writers.remove(self.id);
+        let at = state.line.iter().position(|next| next.id == self.id);
+        let left = at.map(|at| state.line.remove(at));
+        drop(state);
+        if left.is_some() {
+            self.conn.0.wake();
+        }
         if !self.ended {
             let _ = self.finish();
         }

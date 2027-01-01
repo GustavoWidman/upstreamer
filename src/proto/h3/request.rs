@@ -486,7 +486,8 @@ impl<Q: Quic> Outgoing<Q> {
                 let mut header = [0u8; 9];
                 header[0] = frame::DATA as u8;
                 header[1..=bytes].copy_from_slice(&len[..bytes]);
-                self.send.write(sent(&[&header[..=bytes]])).await?;
+                let header = sent(&[&header[..=bytes]]);
+                self.send.write_head(header, 0).await?;
             }
         }
         Ok(self.send.write(chunk).await?)

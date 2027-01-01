@@ -83,7 +83,7 @@ impl SendStream for quic::SendStream {
     }
 
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone> {
-        self.write_until(bytes, 0).await.map(drop)
+        quic::SendStream::write(self, bytes).await
     }
 
     async fn write_head(&mut self, bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
