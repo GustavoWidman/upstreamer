@@ -115,6 +115,16 @@ fn a_connection_closes_with_its_last_handle() {
 }
 
 #[test]
+fn a_connection_starts_with_a_window_of_32_datagrams() {
+    on_core(async {
+        let transport = crate::proto::h3::transport(&Default::default());
+        let transport = Arc::into_inner(transport).unwrap();
+        let Pair { conn, .. } = pair(transport).await;
+        assert_eq!(conn.stats().path.cwnd, 32 * 1200);
+    });
+}
+
+#[test]
 fn a_connection_follows_its_clients_key_updates() {
     on_core(async {
         let Pair { conn, client, .. } = pair(transport(IDLE)).await;
