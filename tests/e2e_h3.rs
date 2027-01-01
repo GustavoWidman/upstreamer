@@ -1753,10 +1753,12 @@ async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
     sent
 }
 
+/// The resident memory that is no page of a file, as the program lets go of its own file's pages a
+/// while after it started.
 #[cfg(not(target_os = "macos"))]
 fn resident(proxy: &Proxy) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib << 10)
 }

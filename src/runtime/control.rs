@@ -201,6 +201,9 @@ pub(crate) fn serve(
         notifier.notify(&format!("{ready}STATUS={}", status_line(&current, &live)));
         stored.sync(&workers, notifier).await;
 
+        // The cores and this thread run the last of the start's code after this.
+        let started = tokio::time::sleep(super::TICK);
+        tokio::pin!(started);
         let next_rotation = (rotated + TICKET_ROTATION).max(Instant::now());
         let mut rotate = tokio::time::interval_at(
             tokio::time::Instant::from_std(next_rotation),
@@ -262,6 +265,10 @@ pub(crate) fn serve(
                     stored.sync(&workers, notifier).await;
                     continue;
                 }
+                () = &mut started, if !started.is_elapsed() => {
+                    super::image::unmap();
+                    continue;
+                }
                 _ = terminate.recv() => break None,
                 _ = interrupt.recv() => break None,
             };
@@ -279,6 +286,8 @@ pub(crate) fn serve(
                     )
                     .await;
                     stored.sync(&workers, notifier).await;
+                    let quiet = tokio::time::Instant::now() + super::TICK;
+                    started.as_mut().reset(quiet);
                     outcome
                 }
                 Some(launch) => {
