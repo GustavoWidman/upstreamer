@@ -83,6 +83,7 @@ pub(crate) struct ServerParams {
     pub max_head_bytes: u32,
     pub max_header_fields: u16,
     pub max_streams: u32,
+    pub max_h3_streams: u32,
     pub max_body: Option<u64>,
 }
 
@@ -94,7 +95,9 @@ impl Default for ServerParams {
             shutdown: Duration::from_secs(10),
             max_head_bytes: 32 * 1024,
             max_header_fields: 100,
-            max_streams: 128,
+            max_streams: 250,
+            // 250 make no page faster over HTTP/3, and large ones slower on a local network.
+            max_h3_streams: 128,
             max_body: None,
         }
     }

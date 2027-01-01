@@ -132,6 +132,7 @@ fn server_params(config: &Config) -> ServerParams {
         max_head_bytes: l.max_head_bytes.unwrap_or(d.max_head_bytes),
         max_header_fields: l.max_header_fields.unwrap_or(d.max_header_fields),
         max_streams: l.max_streams.unwrap_or(d.max_streams),
+        max_h3_streams: l.max_streams.unwrap_or(d.max_h3_streams),
         max_body: l.max_body.map(|size| size.0).or(d.max_body),
     }
 }

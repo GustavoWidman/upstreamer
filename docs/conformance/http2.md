@@ -10,7 +10,7 @@ The engine (`engine.rs`) holds a client to these limits:
 - **Field blocks.** On the wire a block takes at most 64 KiB across HEADERS and CONTINUATION, and a longer one is a connection error. Decoded, it takes at most 64 KiB, counted as RFC 9113 §6.5.2 counts SETTINGS_MAX_HEADER_LIST_SIZE, and `limits.maxHeaderFields` fields. One past either is answered 431. A block left unfinished ends the connection at `timeouts.header`.
 - **Request bodies.** The windows it advertises are 1 MiB per stream and 4 MiB per connection, given back only as the work reads them.
 - **Output.** At 64 KiB of unwritten output the driver stops reading the client's frames. A connection whose client takes nothing for `timeouts.keepAlive` is closed, and a stream that waits that long for window is reset.
-- **Streams.** `limits.maxStreams` in progress (128 unless configured, at most 4,096), advertised as SETTINGS_MAX_CONCURRENT_STREAMS.
+- **Streams.** `limits.maxStreams` in progress (250 unless configured, at most 4,096), advertised as SETTINGS_MAX_CONCURRENT_STREAMS.
 
 Status:
 

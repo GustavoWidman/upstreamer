@@ -207,7 +207,7 @@ def server() -> Server:
             "no access log; logs warnings and errors to stderr",
             "three sites on their own addresses: cleartext proxy, TLS proxy (HTTP/1.1, HTTP/2 and HTTP/3 with Alt-Svc), TLS static files",
             "tls with the given cert for SNI localhost; TLS 1.3 and 1.2 with rustls defaults; one session ticket per handshake; no HTTP->HTTPS redirect",
-            "defaults kept: keep-alive 75 s, header timeout 10 s, 128 streams per HTTP/2 or HTTP/3 connection, pooled origin connections idle 2 m",
+            "defaults kept: keep-alive 75 s, header timeout 10 s, 250 streams per HTTP/2 connection and 128 per HTTP/3 connection, pooled origin connections idle 2 m",
             "no response compression; static files from the static dir, no precompressed sidecars",
         ),
         feature_tuning=(

@@ -46,7 +46,7 @@ const UNIDIRECTIONAL_STREAMS: u32 = 8;
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
     let mut transport = quinn_proto::TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(server.max_streams.min(FIRST_STREAMS).into())
+        .max_concurrent_bidi_streams(server.max_h3_streams.min(FIRST_STREAMS).into())
         .max_concurrent_uni_streams(UNIDIRECTIONAL_STREAMS.into())
         .max_idle_timeout(quinn_proto::IdleTimeout::try_from(server.keep_alive).ok())
         // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
@@ -89,7 +89,7 @@ pub(crate) fn serve(
             }
         };
         let streams = Rc::new(Streams::default());
-        let max_streams = server.max_streams;
+        let max_streams = server.max_h3_streams;
         let mut widened = max_streams <= FIRST_STREAMS;
         let mut drain = std::pin::pin!(core.until_drain());
         let mut ending: Option<Pin<Box<dyn Future<Output = ()>>>> = None;
