@@ -30,7 +30,7 @@ pkgs.runCommand "upstreamer.profdata"
     export LLVM_PROFILE_FILE=$PWD/raw/%m_%p.profraw
     mkdir raw www
     head -c 1024 /dev/zero | tr '\0' a > www/small.html
-    head -c 1048576 /dev/zero > upload
+    head -c 1048576 /dev/zero | tee upload > www/large
     browser='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
 
     tls='"cert": "missing.pem", "key": "missing.key", "redirectHttp": false'
@@ -97,6 +97,7 @@ pkgs.runCommand "upstreamer.profdata"
     load 4500 -c16 --h1 --sni=localhost -d upload https://127.0.0.1:18443/bytes/2
     load 300000 -c16 -m8 --sni=localhost https://127.0.0.1:18443/bytes/1024
     load 1300000 -c16 -m8 --sni=localhost https://127.0.0.1:18444/small.html
+    load 5000 -c16 --h1 --sni=localhost https://127.0.0.1:18444/large
     load 160000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1024
     load 5000 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1048576
 
