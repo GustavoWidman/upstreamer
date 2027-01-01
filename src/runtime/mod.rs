@@ -356,7 +356,7 @@ pub(crate) struct Core {
     pub connections: metrics::ConnCounters,
     pub forwards: metrics::Forwards,
     pub pipes: Pipes,
-    pub datagrams: RefCell<crate::net::udp::Batch>,
+    pub datagrams: RefCell<crate::net::Batch>,
     pub draining: Cell<bool>,
     drain_started: Notify,
     pub keep_alive: Cell<bool>,
@@ -561,7 +561,7 @@ impl Core {
             _ => tokio::task::spawn_local(accept_loop(core, listener)),
         }
     }
-    async fn pause(&self) {
+    async fn pause(self: &Rc<Self>) {
         self.keep_alive.set(false);
         let accepting: Vec<JoinHandle<()>> = self
             .listeners
@@ -578,6 +578,11 @@ impl Core {
         for task in accepting {
             task.abort();
             let _ = task.await;
+        }
+        for bound in &*self.listeners.borrow() {
+            if let Some(table) = &bound.udp {
+                table.rest(self);
+            }
         }
     }
     async fn resume(self: &Rc<Self>) -> Vec<BindFailure> {
@@ -672,7 +677,7 @@ impl Core {
             self.conns_closed.notify_one();
         }
     }
-    async fn drain(&self, drain: Drain) {
+    async fn drain(self: &Rc<Self>, drain: Drain) {
         self.draining.set(true);
         self.keep_alive.set(false);
         self.drain_started.notify_waiters();
@@ -681,10 +686,14 @@ impl Core {
         }
         let listeners = self.listeners.take();
         let endpoints: Vec<Endpoint> = listeners.iter().filter_map(|b| b.quic.clone()).collect();
-        for table in listeners.iter().filter_map(|b| b.udp.as_ref()) {
+        let tables: Vec<_> = listeners.iter().filter_map(|b| b.udp.clone()).collect();
+        for table in &tables {
             table.leave(self);
         }
         close(listeners).await;
+        for table in tables {
+            table.rest(self);
+        }
         let deadline = tokio::time::Instant::from_std(drain.deadline);
         let idle_close = tokio::time::Instant::from_std(drain.idle_close);
         let connections = async {

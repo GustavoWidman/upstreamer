@@ -1,3 +1,5 @@
+mod datagrams;
+
 use super::buf::{LARGE, SMALL};
 use super::{
     Fd, MIN_SPARE, Polled, Transport, cvt, drained, peek, put_ciphertext, put_sealing,
@@ -5,9 +7,10 @@ use super::{
 };
 use crate::log::{info, warning};
 use bytes::BytesMut;
+pub(crate) use datagrams::{Address, Batch, Datagrams};
 use epitaph::{
-    BEHIND, CLOSE, DATA, END, ERROR, Event, FINISH, GIVES, INDEX, MOST_OPS, Op, Queue, REFUSED,
-    RELEASE, ROOM, SEND, WAKE,
+    BEHIND, CLOSE, DATA, END, ERROR, Event, FINISH, GIVES, INDEX, LOST, MOST_OPS, Op, Queue,
+    REFUSED, RELEASE, ROOM, RUN, SEND, TROUBLE, WAKE,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -45,6 +48,8 @@ struct Core {
     ops: Vec<Op>,
     most_ops: usize,
     late: Vec<Op>,
+    /// Whether the kernel's queues serve datagrams too.
+    takes_datagrams: bool,
     arena: Box<[MaybeUninit<u8>]>,
     used: usize,
     events: Box<[Event]>,
@@ -63,21 +68,20 @@ struct Slot {
     error: Option<i32>,
     send_error: Option<i32>,
     is_behind: bool,
+    /// Whether it is a socket of datagrams, and how many of those are lost that nobody was told of.
+    datagrams: Option<u32>,
     given: (u64, usize),
     reader: Option<Waker>,
     writer: Option<Waker>,
 }
 
+/// What an event lent. A run of datagrams starts with its label, which counts as read.
 struct Piece {
     at: u64,
     len: u32,
     read: u32,
-    moved: Option<Box<Moved>>,
-}
-
-struct Moved {
-    _bytes: Box<[u8]>,
-    credit: u32,
+    /// The bytes, if they are no longer in the kernel's memory.
+    moved: Option<Box<[u8]>>,
 }
 
 impl Piece {
@@ -90,18 +94,14 @@ impl Piece {
         }
     }
 
-    fn credit(&self) -> u32 {
-        self.moved.as_ref().map_or(self.len, |moved| moved.credit)
-    }
-
     fn done(&self, from: u32) -> Op {
         match &self.moved {
             None => release(from, self.at, self.len),
             // Any op can give credit. This one only wakes its own thread, in the next turn.
-            Some(moved) => Op {
+            Some(_) => Op {
                 code: WAKE,
                 from,
-                credit: moved.credit,
+                credit: self.len,
                 ..Op::default()
             },
         }
@@ -160,6 +160,7 @@ pub(crate) fn open(index: usize, pool: u64) -> Option<Open> {
         ops: Vec::with_capacity(EVENTS),
         most_ops: MOST_OPS as usize,
         late: Vec::new(),
+        takes_datagrams: true,
         arena: Box::new_uninit_slice(ARENA),
         used: 0,
         events: vec![Event::default(); EVENTS].into_boxed_slice(),
@@ -220,6 +221,20 @@ pub(crate) async fn drive() {
 }
 
 impl Core {
+    fn serve(&mut self, handle: u32, datagrams: Option<u32>) -> Served {
+        let index = (handle & INDEX) as usize;
+        if self.slots.len() <= index {
+            self.slots.resize_with(index + 1, Slot::default);
+        }
+        self.slots[index] = Slot {
+            handle,
+            datagrams,
+            ..Slot::default()
+        };
+        self.schedule();
+        Served(handle)
+    }
+
     fn schedule(&mut self) {
         if !self.is_due {
             self.is_due = true;
@@ -313,21 +328,19 @@ impl Core {
             }
             let slot = &mut self.slots[index];
             for piece in slot.inbox.iter_mut().filter(|piece| is_lent(piece)) {
-                let bytes: Box<[u8]> = piece.bytes().into();
+                let whole = Piece {
+                    read: 0,
+                    moved: None,
+                    ..*piece
+                };
+                let bytes: Box<[u8]> = whole.bytes().into();
                 moved += bytes.len();
                 self.late.push(Op {
                     credit: 0,
                     ..release(slot.handle, piece.at, piece.len)
                 });
-                *piece = Piece {
-                    at: bytes.as_ptr() as u64,
-                    len: bytes.len() as u32,
-                    read: 0,
-                    moved: Some(Box::new(Moved {
-                        _bytes: bytes,
-                        credit: piece.len,
-                    })),
-                };
+                piece.at = bytes.as_ptr() as u64;
+                piece.moved = Some(bytes);
             }
         }
     }
@@ -345,41 +358,48 @@ impl Core {
         let Some(slot) = slot.filter(|slot| slot.handle == event.handle) else {
             // The event is of a dropped connection whose CLOSE is not carried out yet. What arrived
             // for it is lent all the same.
-            if event.kind == DATA {
+            if matches!(event.kind, DATA | RUN) {
                 let at = self.queue.address(&event);
-                self.late.push(release(event.handle, at, event.len));
+                self.late.push(release(event.handle, at, event.credit()));
             }
             return;
         };
-        match event.kind {
-            DATA => {
+        match (event.kind, &mut slot.datagrams) {
+            (LOST, Some(lost)) => *lost += event.value,
+            // The upper half has how many datagrams the run had.
+            (REFUSED, Some(lost)) => *lost += ((event.at >> 32) as u32).max(1),
+            (TROUBLE, _) if event.value == libc::ECONNREFUSED as u32 => {
+                slot.error = Some(libc::ECONNREFUSED);
+                wake(&mut slot.reader);
+            }
+            (DATA | RUN, _) => {
                 let at = self.queue.address(&event);
                 if slot.inbox.is_empty() {
                     slot.since = self.turns;
                 }
                 slot.inbox.push_back(Piece {
                     at,
-                    len: event.len,
-                    read: 0,
+                    len: event.credit(),
+                    read: event.credit() - event.len,
                     moved: None,
                 });
                 wake(&mut slot.reader);
             }
-            END => {
+            (END, _) => {
                 slot.has_ended = true;
                 wake(&mut slot.reader);
             }
-            BEHIND => slot.is_behind = true,
-            ROOM => {
+            (BEHIND, _) => slot.is_behind = true,
+            (ROOM, _) => {
                 slot.is_behind = false;
                 wake(&mut slot.writer);
             }
-            ERROR if event.value == libc::EPIPE as u32 => {
+            (ERROR, _) if event.value == libc::EPIPE as u32 => {
                 slot.send_error = Some(libc::EPIPE);
                 wake(&mut slot.writer);
             }
             // After a refusal bytes are missing from the stream.
-            ERROR | REFUSED => {
+            (ERROR | REFUSED, _) => {
                 slot.error = Some(event.value as i32);
                 wake(&mut slot.reader);
                 wake(&mut slot.writer);
@@ -427,6 +447,20 @@ impl Core {
         if total == 0 {
             return 0;
         }
+        let data = self.gather(bufs, total);
+        self.count_given(handle, total);
+        self.push(Op {
+            code: SEND,
+            handle,
+            data,
+            data_len: total as u32,
+            ..Op::default()
+        });
+        total
+    }
+
+    /// Copies what the next op sends. There is room for that op.
+    fn gather(&mut self, bufs: &[IoSlice<'_>], total: usize) -> u64 {
         if self.used + total > ARENA || self.ops.len() >= self.most_ops {
             self.turn();
         }
@@ -439,15 +473,7 @@ impl Core {
             rest = behind;
         }
         self.used += total;
-        self.count_given(handle, total);
-        self.push(Op {
-            code: SEND,
-            handle,
-            data,
-            data_len: total as u32,
-            ..Op::default()
-        });
-        total
+        data
     }
 
     fn send_at_once(&mut self, handle: u32, bufs: &[IoSlice<'_>]) -> usize {
@@ -509,16 +535,7 @@ impl Served {
         CORE.with_borrow_mut(|core| {
             let core = core.as_mut()?;
             let handle = core.queue.attach(fd.as_raw_fd()).ok()?;
-            let index = (handle & INDEX) as usize;
-            if core.slots.len() <= index {
-                core.slots.resize_with(index + 1, Slot::default);
-            }
-            core.slots[index] = Slot {
-                handle,
-                ..Slot::default()
-            };
-            core.schedule();
-            Some(Served(handle))
+            Some(core.serve(handle, None))
         })
     }
 
@@ -763,7 +780,7 @@ impl Queued {
             let given = Op {
                 handle,
                 from: lent.from,
-                credit: lent.piece.credit(),
+                credit: lent.piece.len,
                 ..Op::default()
             };
             let moved = lent.piece.moved.take();
@@ -1068,11 +1085,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    fn on_a_core(work: impl Future<Output = ()>) {
+    pub(super) fn on_a_core(work: impl Future<Output = ()>) {
         on_a_core_with(POOL, work);
     }
 
-    fn on_a_core_with(pool: u64, work: impl Future<Output = ()>) {
+    pub(super) fn on_a_core_with(pool: u64, work: impl Future<Output = ()>) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1094,7 +1111,7 @@ mod tests {
         (sock, listener.accept().await.unwrap().0)
     }
 
-    fn pattern(len: usize) -> Vec<u8> {
+    pub(super) fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
