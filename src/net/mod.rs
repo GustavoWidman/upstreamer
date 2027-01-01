@@ -28,7 +28,9 @@ const DIRECT_READ: usize = 2 * MAX_RECORD;
 #[cfg(not(target_os = "epitaph"))]
 pub(crate) type Socket = Polled;
 #[cfg(target_os = "epitaph")]
-pub(crate) use queue::Socket;
+pub(crate) use queue::{Address, Batch, Datagrams, Socket};
+#[cfg(not(target_os = "epitaph"))]
+pub(crate) use udp::{Address, Batch, Datagrams};
 
 pub(crate) struct Polled {
     fd: AsyncFd<Fd>,

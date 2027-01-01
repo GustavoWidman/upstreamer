@@ -7,6 +7,8 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
+#[cfg(target_os = "epitaph")]
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::task::{Context, Poll, ready};
@@ -42,6 +44,9 @@ pub(crate) struct Sent {
     pub lost: u64,
     /// The machine at the other end has said that nothing listens there.
     pub refused: bool,
+    /// The socket has carried enough for the queue of Epitaph's kernel, which takes it on when it
+    /// is next received from.
+    pub enough: bool,
 }
 
 impl Datagrams {
@@ -61,19 +66,22 @@ impl Datagrams {
     }
 
     /// Opens a socket that sends to `addr` and hears from it alone.
+    #[cfg(any(test, not(target_os = "epitaph")))]
     pub fn connected(addr: SocketAddr, buffer: usize) -> io::Result<Datagrams> {
-        let sock = super::nonblocking(addr, socket2::Type::DGRAM)?;
-        // Best effort: the kernel caps the sizes at net.core.rmem_max and wmem_max.
-        let _ = sock.set_recv_buffer_size(buffer);
-        let _ = sock.set_send_buffer_size(buffer);
-        sock.connect(&addr.into())?;
-        let fd = sock.into();
-        #[cfg(target_os = "linux")]
-        allow_fragments(&fd, addr.is_ipv6());
-        Datagrams::new(fd, false)
+        Datagrams::new(connect(addr, buffer)?, false)
     }
 
-    fn new(fd: OwnedFd, listens: bool) -> io::Result<Datagrams> {
+    #[cfg(target_os = "epitaph")]
+    pub(super) fn listens(&self) -> bool {
+        self.listens
+    }
+
+    #[cfg(target_os = "epitaph")]
+    pub(super) fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.get_ref().as_fd()
+    }
+
+    pub(super) fn new(fd: OwnedFd, listens: bool) -> io::Result<Datagrams> {
         #[cfg(target_os = "linux")]
         let runs = set(&fd, libc::SOL_UDP, libc::UDP_GRO, 1).is_ok();
         #[cfg(not(target_os = "linux"))]
@@ -116,6 +124,10 @@ impl Datagrams {
         calls.find_map(Result::ok).unwrap_or(0)
     }
 
+    /// Lets another process read the socket. A receive takes no more out of it than it returns.
+    #[cfg(not(target_os = "epitaph"))]
+    pub fn rest(&self, _: &mut Batch, _: impl FnMut(&mut Batch, usize)) {}
+
     /// Without a datagram, a refusal is an error alone to epoll. `mio` reads that as a closed
     /// write side, which only waiting to write notices.
     fn poll_refused(&self, cx: &mut Context<'_>) -> Poll<io::Error> {
@@ -130,14 +142,25 @@ impl Datagrams {
         )
     }
 
-    /// Sends datagrams on a connected socket.
-    pub fn send<'a>(&self, datagrams: impl Iterator<Item = &'a [u8]>) -> Sent {
-        let mut runs = Runs::default();
-        for datagram in datagrams {
-            runs.push(datagram, datagram.len(), self.runs.get());
+    /// Sends messages, `to` a peer if the socket is one that listens. Each has the size of its
+    /// datagrams.
+    pub fn send<'a>(
+        &self,
+        messages: impl Iterator<Item = (&'a [u8], usize)>,
+        to: Option<&Address>,
+    ) -> Sent {
+        let mut out = Runs::default();
+        for (bytes, size) in messages {
+            if self.runs.get() {
+                out.push(bytes, size, true);
+            } else {
+                for datagram in datagrams(bytes, size) {
+                    out.push(datagram, datagram.len(), false);
+                }
+            }
         }
         let mut sent = Sent::default();
-        self.send_all(&runs, None, &mut sent);
+        self.send_all(&out, to, &mut sent);
         sent
     }
 
@@ -232,6 +255,26 @@ impl Datagrams {
         // the call, and the kernel only reads through them.
         unsafe { send(self.fd.get_ref(), &mut headers) }
     }
+}
+
+/// Opens a socket that is connected to `addr`.
+pub(super) fn connect(addr: SocketAddr, buffer: usize) -> io::Result<OwnedFd> {
+    let sock = super::nonblocking(addr, socket2::Type::DGRAM)?;
+    // Best effort: the kernel caps the sizes at net.core.rmem_max and wmem_max.
+    let _ = sock.set_recv_buffer_size(buffer);
+    let _ = sock.set_send_buffer_size(buffer);
+    sock.connect(&addr.into())?;
+    let fd = sock.into();
+    #[cfg(target_os = "linux")]
+    allow_fragments(&fd, addr.is_ipv6());
+    Ok(fd)
+}
+
+/// The datagrams of `size` that a message has. An empty one is one too.
+pub(super) fn datagrams(bytes: &[u8], size: usize) -> impl ExactSizeIterator<Item = &[u8]> {
+    let size = size.max(1);
+    (0..bytes.len().div_ceil(size).max(1))
+        .map(move |i| &bytes[i * size..bytes.len().min((i + 1) * size)])
 }
 
 /// What goes out with one call.
@@ -446,7 +489,11 @@ impl Batch {
         messages.map(|i| self.datagrams(i).len() as u64).sum()
     }
 
-    fn bytes(&self, message: usize) -> &[u8] {
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
+    pub(super) fn bytes(&self, message: usize) -> &[u8] {
         let len = self.messages[message].len.min(ROOM);
         let slots = self.room.as_ref().expect("a message has room").0.as_ptr();
         // SAFETY: the kernel wrote the message's `len` bytes, and writes others only through
@@ -454,16 +501,18 @@ impl Batch {
         unsafe { std::slice::from_raw_parts((&raw const (*slots).bytes[message]).cast(), len) }
     }
 
-    /// An empty datagram is one too.
+    pub(super) fn message(&self, message: usize) -> (&[u8], usize) {
+        (self.bytes(message), self.messages[message].size)
+    }
+
     pub fn datagrams(&self, message: usize) -> impl ExactSizeIterator<Item = &[u8]> {
-        let (bytes, size) = (self.bytes(message), self.messages[message].size.max(1));
-        (0..bytes.len().div_ceil(size).max(1))
-            .map(move |i| &bytes[i * size..bytes.len().min((i + 1) * size)])
+        let (bytes, size) = self.message(message);
+        datagrams(bytes, size)
     }
 
     /// Sends the messages on through `socket`, `to` a peer if it is one that listens.
     pub fn pass_on(
-        &self,
+        &mut self,
         messages: Range<usize>,
         socket: &Datagrams,
         to: Option<&Address>,
@@ -474,19 +523,7 @@ impl Batch {
         {
             return Sent::default();
         }
-        let mut out = Runs::default();
-        for i in messages {
-            if socket.runs.get() {
-                out.push(self.bytes(i), self.messages[i].size, true);
-            } else {
-                for datagram in self.datagrams(i) {
-                    out.push(datagram, datagram.len(), false);
-                }
-            }
-        }
-        let mut sent = Sent::default();
-        socket.send_all(&out, to, &mut sent);
-        sent
+        socket.send(messages.map(|i| self.message(i)), to)
     }
 }
 
@@ -839,7 +876,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (origin, there) = listening("127.0.0.1:0");
         let to_origin = Datagrams::connected(there, 1 << 20).unwrap();
-        let run = Batch::of_run(&[5; 2500], 1000);
+        let mut run = Batch::of_run(&[5; 2500], 1000);
         assert_eq!(
             run.pass_on(0..1, &Datagrams::connected(at, 1 << 20).unwrap(), None),
             Sent::default()
@@ -892,14 +929,18 @@ mod tests {
             .local_addr()
             .unwrap();
         let socket = Datagrams::connected(gone, 1 << 20).unwrap();
-        assert_eq!(socket.send([&b"one"[..]].into_iter()), Sent::default());
+        assert_eq!(
+            socket.send([(&b"one"[..], 3)].into_iter(), None),
+            Sent::default()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
         let there = UdpSocket::bind(gone).unwrap();
         assert_eq!(
-            socket.send([&b"two"[..]].into_iter()),
+            socket.send([(&b"two"[..], 3)].into_iter(), None),
             Sent {
                 lost: 0,
-                refused: true
+                refused: true,
+                enough: false,
             }
         );
         there
@@ -914,11 +955,11 @@ mod tests {
     async fn what_an_origin_sent_before_it_stopped_is_there_after_its_refusal() {
         let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = Datagrams::connected(origin.local_addr().unwrap(), 1 << 20).unwrap();
-        socket.send([&b"question"[..]].into_iter());
+        socket.send([(&b"question"[..], 8)].into_iter(), None);
         let (_, session) = origin.recv_from(&mut [0; 16]).unwrap();
         origin.send_to(b"answer", session).unwrap();
         drop(origin);
-        socket.send([&b"another"[..]].into_iter());
+        socket.send([(&b"another"[..], 7)].into_iter(), None);
         let mut batch = Batch::default();
         assert_eq!(socket.recv_rest(&mut batch), 1);
         assert_eq!(all(&batch, 1), [b"answer"]);

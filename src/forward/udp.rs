@@ -5,7 +5,8 @@ use crate::forward::origin::{Load, Search};
 use crate::log::warning;
 use crate::metrics::{ForwardCounters, OpenForward};
 use crate::net::listen::UDP_BUFFER;
-use crate::net::udp::{Address, BATCH, Batch, Datagrams, Peer, Sent};
+use crate::net::udp::{BATCH, Peer, Sent};
+use crate::net::{Address, Batch, Datagrams};
 use crate::plan::{ListenerKey, UdpPlan};
 use crate::proxy::timer::Deadline;
 use crate::proxy::{self, ProxyError};
@@ -163,6 +164,13 @@ impl Table {
         self.alarm.wake_by_ref();
     }
 
+    /// Lets another process read the socket, once `receive` is gone.
+    pub fn rest(self: &Rc<Self>, core: &Rc<Core>) {
+        let batch = &mut *core.datagrams.borrow_mut();
+        self.socket
+            .rest(batch, |batch, n| self.pass_on(core, batch, n));
+    }
+
     /// Ends the sessions of every forward but this one. Each holds the socket, and while one does,
     /// the kernel gives it datagrams, which nobody reads once the address is no longer served.
     pub fn keep(&self, forward: Option<&Rc<ForwardCounters>>) {
@@ -197,7 +205,7 @@ impl Table {
         }
     }
 
-    fn pass_on(self: &Rc<Self>, core: &Rc<Core>, batch: &Batch, n: usize) {
+    fn pass_on(self: &Rc<Self>, core: &Rc<Core>, batch: &mut Batch, n: usize) {
         let mut next = 0;
         while next < n {
             let from = next;
@@ -219,6 +227,7 @@ impl Table {
                 }
             }
         }
+        batch.clear();
     }
 
     fn open(self: &Rc<Self>, core: &Rc<Core>, peer: Peer) -> Option<Rc<Session>> {
@@ -421,7 +430,7 @@ fn connected(core: &Core, addr: SocketAddr) -> io::Result<Datagrams> {
 }
 
 impl Session {
-    fn pass_on(&self, batch: &Batch, messages: Range<usize>, now: u32) {
+    fn pass_on(&self, batch: &mut Batch, messages: Range<usize>, now: u32) {
         self.used.set(now);
         count(&self.counters.bytes.to_origin, batch.len(messages.clone()));
         // What is kept is lost once no origin takes it.
@@ -440,6 +449,8 @@ impl Session {
         self.counters.lost(sent.lost.min(unkept));
         if sent.refused {
             self.refused.set(true);
+        }
+        if sent.refused || sent.enough {
             self.wake();
         }
     }
@@ -448,7 +459,7 @@ impl Session {
     fn start(&self, origin: Datagrams) {
         let kept = self.kept.take();
         let sent = match &kept {
-            Some(kept) => origin.send(kept.datagrams()),
+            Some(kept) => origin.send(kept.datagrams(), None),
             None => Sent::default(),
         };
         self.kept.set(kept);
@@ -478,7 +489,7 @@ impl Session {
         let origin = self.origin.borrow();
         let origin = origin.as_ref().expect("a session has a socket by now");
         let batch = &mut *core.datagrams.borrow_mut();
-        let answer = |batch: &Batch, n| {
+        let answer = |batch: &mut Batch, n| {
             self.used.set(core.clock.mono.get());
             count(&self.counters.bytes.to_client, batch.len(0..n));
             let sent = batch.pass_on(0..n, &table.socket, Some(&self.client));
@@ -736,11 +747,11 @@ impl Kept {
         kept
     }
 
-    fn datagrams(&self) -> impl Iterator<Item = &[u8]> {
+    fn datagrams(&self) -> impl Iterator<Item = (&[u8], usize)> {
         let starts = std::iter::once(0).chain(self.ends.iter().copied());
         starts
             .zip(&self.ends)
-            .map(|(start, &end)| &self.bytes[start..end])
+            .map(|(start, &end)| (&self.bytes[start..end], end - start))
     }
 }
 
