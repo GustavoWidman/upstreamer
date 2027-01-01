@@ -106,7 +106,7 @@ address. They bind `[::]` as IPv6-only.
 |---|---|---|
 | `maxHeadBytes` | 32 KiB | the largest request head |
 | `maxHeaderFields` | 100 | the most header fields in a request, and the most trailers after its body over HTTP/2 and HTTP/3 (at most 256) |
-| `maxStreams` | 128 | requests a client may have open at once on one HTTP/2 or HTTP/3 connection |
+| `maxStreams` | 250 over HTTP/2, 128 over HTTP/3 | requests a client may have open at once on one HTTP/2 or HTTP/3 connection |
 | `maxBody` | none | the largest request body a `proxy` step forwards, a [size](#value-formats), for every site. A `maxBody` step overrides it, see [Request body limits](#request-body-limits) |
 
 ## Sites

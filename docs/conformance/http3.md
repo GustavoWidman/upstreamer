@@ -130,7 +130,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 
 ## RFC 9000 and RFC 9001: QUIC as upstreamer configures it
 
-Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams` or 100, whichever is less. Once more than 50 requests are open at the same time, the client is allowed all of `limits.maxStreams`. `initial_max_streams_uni` is 8: the control stream, QPACK's two, and room for streams of unknown types (RFC 9114 §6.2.3). `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The rest are quinn's defaults.
+Each core runs one quinn-proto endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/quic.rs`). Its transport settings are in `src/proto/h3.rs`, `transport`: `max_idle_timeout` is `timeouts.keepAlive`, and `initial_max_streams_bidi` is `limits.maxStreams` (128 unless configured) or 100, whichever is less. Once more than 50 requests are open at the same time, the client is allowed all of `limits.maxStreams`. `initial_max_streams_uni` is 8: the control stream, QPACK's two, and room for streams of unknown types (RFC 9114 §6.2.3). `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs). The rest are quinn's defaults.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
