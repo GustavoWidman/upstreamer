@@ -144,9 +144,12 @@ fn datagrams_of_every_size_go_back_and_forth() {
     let origin = Echo::start();
     let forwarding = Forwarding::to(json!([origin.addr]));
     let client = forwarding.client();
-    // macOS sends none above 9216 bytes.
     let largest = if cfg!(target_vendor = "apple") {
+        // macOS sends none that are longer.
         9216
+    } else if cfg!(target_os = "epitaph") {
+        // A queue of the kernel lends none that are longer.
+        65_472
     } else {
         65_507
     };
