@@ -36,7 +36,7 @@ fn server_config(transport: TransportConfig) -> ServerConfig {
     }];
     let tickets = Arc::new(tls::TicketKeys::generate(3600));
     let crypto = tls::quic_server_config(Arc::new(tls::load(&certs, None).0), tickets);
-    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap();
+    let crypto = ServerTls::new(crypto).unwrap();
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     config
@@ -110,6 +110,25 @@ fn a_connection_closes_with_its_last_handle() {
         drop(endpoint);
         while socket.strong_count() > 0 {
             tokio::task::yield_now().await;
+        }
+    });
+}
+
+#[test]
+fn a_connection_follows_its_clients_key_updates() {
+    on_core(async {
+        let Pair { conn, client, .. } = pair(transport(IDLE)).await;
+        for _ in 0..3 {
+            client.force_key_update();
+            let (mut up, mut down) = client.open_bi().await.unwrap();
+            up.write_all(b"?").await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(recv.read().await.unwrap().unwrap()[0], "?");
+            send.write_until(Bytes::from_static(b"!"), 0).await.unwrap();
+            down.read_exact(&mut [0]).await.unwrap();
+            // The client starts no update while it keeps the keys before its last one, which is
+            // three probe timeouts.
+            tokio::time::sleep(client.rtt() * 9 + Duration::from_millis(100)).await;
         }
     });
 }

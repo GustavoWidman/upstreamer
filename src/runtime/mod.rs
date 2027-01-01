@@ -734,8 +734,8 @@ fn quic_config(
     config: Arc<rustls::ServerConfig>,
     server: &ServerParams,
 ) -> io::Result<quinn_proto::ServerConfig> {
-    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(config)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let crypto =
+        crate::net::quic::ServerTls::new(config).map_err(|e| io::Error::other(e.to_string()))?;
     let mut config = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
     config
         .max_incoming(crate::net::listen::BACKLOG as usize)

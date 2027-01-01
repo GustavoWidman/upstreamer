@@ -1,5 +1,6 @@
 mod conn;
 mod steer;
+mod tls;
 
 use bytes::{Bytes, BytesMut};
 use conn::Conn;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use steer::{CoreCids, Datagram, Steer};
+pub(crate) use tls::ServerTls;
 use tokio::io::Interest;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
