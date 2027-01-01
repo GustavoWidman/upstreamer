@@ -39,6 +39,8 @@ pub(crate) trait RecvStream {
 }
 
 pub(crate) trait SendStream {
+    /// Tells how long the body of the answer is, before the answer is written.
+    fn line_up(&mut self, _length: Option<u64>) {}
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone>;
     async fn write_head(&mut self, bytes: Bytes, _body: usize) -> Result<Bytes, Gone> {
         self.write(bytes).await?;
@@ -76,6 +78,10 @@ impl RecvStream for quic::RecvStream {
 }
 
 impl SendStream for quic::SendStream {
+    fn line_up(&mut self, length: Option<u64>) {
+        quic::SendStream::line_up(self, length);
+    }
+
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone> {
         self.write_until(bytes, 0).await.map(drop)
     }
@@ -201,6 +207,12 @@ impl<S: SendStream> Sending<S> {
             return Err(Gone);
         }
         self.send.write(bytes).await
+    }
+
+    pub fn line_up(&mut self, length: Option<u64>) {
+        if !self.over {
+            self.send.line_up(length);
+        }
     }
 
     pub async fn write_head(&mut self, bytes: Bytes, body: usize) -> Result<Bytes, Gone> {

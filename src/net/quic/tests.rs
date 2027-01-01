@@ -363,6 +363,55 @@ fn a_reset_stream_stays_broken() {
 }
 
 #[test]
+fn answers_go_by_their_length() {
+    on_core(async {
+        let Pair { conn, client, .. } = pair(transport(IDLE)).await;
+        let mut streams = Vec::new();
+        let mut answer = async |length: Option<u64>| {
+            let (mut up, down) = client.open_bi().await.unwrap();
+            up.write_all(b"?").await.unwrap();
+            let (mut send, recv) = conn.accept_bi().await.unwrap();
+            send.line_up(length);
+            streams.push((up, down, recv));
+            send
+        };
+        let mut sends = Vec::new();
+        for (length, place) in [
+            (0, 0),
+            (1023, 0),
+            (1024, -1),
+            (2047, -1),
+            (16 << 10, -5),
+            ((1 << 20) - 1, -10),
+            (1 << 20, -11),
+            (u64::MAX, -11),
+        ] {
+            sends.push(answer(Some(length)).await);
+            assert_eq!(sends.last().unwrap().place(), place, "{length} bytes");
+        }
+
+        let mut endless = answer(None).await;
+        assert_eq!(endless.place(), -5);
+        let half = Bytes::from(vec![0; 8 << 10]);
+        endless.write_until(half.clone(), 0).await.unwrap();
+        assert_eq!(endless.place(), -5);
+        endless.write_until(half, 0).await.unwrap();
+        assert_eq!(endless.place(), -11);
+
+        for _ in 0..40 {
+            sends.push(answer(Some(512 << 10)).await);
+        }
+        assert_eq!(sends.last().unwrap().place(), -11, "enough passed the rest");
+        sends.push(answer(Some(1)).await);
+        assert_eq!(sends.last().unwrap().place(), 0);
+
+        drop((sends, endless));
+        conn.delivered().await;
+        assert_eq!(answer(Some(512 << 10)).await.place(), -10);
+    });
+}
+
+#[test]
 fn a_connection_knows_when_its_streams_are_delivered() {
     on_core(async {
         let Pair { conn, client, .. } = pair(transport(IDLE)).await;

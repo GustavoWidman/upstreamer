@@ -421,6 +421,7 @@ impl<Q: Quic> Outgoing<Q> {
             return Err(Unsent::Length);
         }
         let frame = self.headers(Some(status), fields, body.filter(|&len| len > 0), buffered)?;
+        self.send.line_up(body);
         let rest = self.send.write_head(frame, buffered.len()).await?;
         if let Some(len) = body {
             self.data = Data::Declared(len - (buffered.len() - rest.len()) as u64);
