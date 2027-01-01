@@ -1,5 +1,6 @@
-use super::super::{ProxyError, UpstreamIo, connect};
+use super::super::{ProxyError, connect};
 use crate::log::warning;
+use crate::net::Transport;
 use crate::plan::OriginId;
 use crate::proto::h2::Connection;
 use crate::runtime::{Core, out_of_resources};
@@ -188,7 +189,7 @@ fn again(error: &ProxyError) -> ProxyError {
 
 /// Has the kernel fail a connection whose origin is gone without a word. An HTTP/2 PING would
 /// tell the same, but gRPC servers close the connections of clients that send many.
-fn watch_for_death(io: &UpstreamIo) {
+fn watch_for_death(io: &Transport) {
     let fd = io.socket().fd();
     let sock = socket2::SockRef::from(&fd);
     let probes = 3;

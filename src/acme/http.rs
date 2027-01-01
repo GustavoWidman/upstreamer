@@ -1,10 +1,10 @@
 use crate::net::Socket;
-use crate::proxy::tls::ClientStream;
+use bytes::BytesMut;
 use rustls::pki_types::ServerName;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const MAX_RESPONSE: usize = 1 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,7 +144,7 @@ impl Client {
     async fn exchange(&self, method: Method, url: &Url, body: &[u8]) -> Result<Response, String> {
         let name = ServerName::try_from(url.host.to_string()).map_err(|e| e.to_string())?;
         let sock = connect(url).await?;
-        let mut stream = ClientStream::connect(sock, self.tls.clone(), name)
+        let (mut stream, _) = crate::tls::connect(sock, self.tls.clone(), name)
             .await
             .map_err(|e| format!("TLS: {e}"))?;
         let head = request_head(method, url, body.len());
@@ -154,17 +154,16 @@ impl Client {
             .map_err(|e| e.to_string())?;
         stream.write_all(body).await.map_err(|e| e.to_string())?;
         stream.flush().await.map_err(|e| e.to_string())?;
-        let mut received = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            if received.len() + n > MAX_RESPONSE {
+        let mut received = BytesMut::new();
+        while stream
+            .read(&mut received)
+            .await
+            .map_err(|e| e.to_string())?
+            > 0
+        {
+            if received.len() > MAX_RESPONSE {
                 return Err(format!("response larger than {MAX_RESPONSE} bytes"));
             }
-            received.extend_from_slice(&chunk[..n]);
         }
         parse_response(&received, method == Method::Head)
     }

@@ -791,8 +791,8 @@ A tunnel (an HTTP/1.1 connection answered 101) would otherwise hold the predeces
 shutdown deadline and be cut there. It moves instead (`src/runtime/handover/moving.rs`) when all
 of it is two sockets and plain data. That is so when the client's side is cleartext or TLS, whose
 records this program seals and opens itself (`src/tls/record.rs`), the origin's side is cleartext,
-and neither side has closed. A tunnel to a TLS origin stays, because that session is rustls's,
-which gives no connection out as data.
+and neither side has closed. A tunnel to a TLS origin stays, because its session includes the part
+of rustls that stores session tickets, which it does not give out as data.
 
 - A draining core's tunnels take turns on the core's channel. A tunnel relays until its turn
   comes and both of its directions wait on their sockets (`relay::tunnel`'s `pause`). Then

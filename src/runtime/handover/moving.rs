@@ -7,7 +7,6 @@ use crate::log::warning;
 use crate::net::{Socket, TlsStream, Transport};
 use crate::observe;
 use crate::plan::{ListenerKey, ListenerKind, OriginId};
-use crate::proxy::conn::UpstreamIo;
 use crate::proxy::relay::{self, Ends, TunnelEnd};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
@@ -103,7 +102,7 @@ async fn give(
     if leave_queue(ends).is_err() {
         return false;
     }
-    let UpstreamIo::Plain(Transport::Plain(origin)) = &*ends.origin else {
+    let Transport::Plain(origin) = &*ends.origin else {
         return false;
     };
     let Some((client, tls)) = ends.client.export(ends.to_origin) else {
@@ -149,7 +148,7 @@ pub(crate) async fn offer(
 
 #[cfg(target_os = "epitaph")]
 fn leave_queue(ends: &mut Ends<'_>) -> io::Result<()> {
-    if let UpstreamIo::Plain(origin) = &mut *ends.origin {
+    if let Some(origin) = ends.origin.plain_socket() {
         origin.leave_queue(ends.to_client)?;
         ends.client.leave_queue(ends.to_origin)?;
     }
@@ -266,7 +265,7 @@ impl Adopted {
     async fn run(self, core: Rc<Core>) {
         let Adopted {
             mut client,
-            origin,
+            mut origin,
             mut to_origin,
             mut to_client,
             idle,
@@ -274,7 +273,6 @@ impl Adopted {
         } = self;
         let _open = core.track(account.listener);
         let _in_flight = account.pooled.then(|| account.busy(&core)).flatten();
-        let mut origin = UpstreamIo::Plain(origin);
         let mut watch = Deadline::default();
         watch.set(idle.map(|idle| idle.left));
         let mut sent = account.sent;
@@ -480,7 +478,7 @@ mod tests {
         let from = from.clone();
         let ran = tokio::task::spawn_local(async move {
             let mut client = Transport::Plain(Socket::from_fd(client).unwrap());
-            let mut origin = UpstreamIo::Plain(Transport::Plain(Socket::from_fd(origin).unwrap()));
+            let mut origin = Transport::Plain(Socket::from_fd(origin).unwrap());
             let (mut to_origin, mut to_client) = (BytesMut::new(), BytesMut::new());
             let ends = Ends {
                 client: &mut client,
@@ -606,8 +604,7 @@ mod tests {
             let held = Held(let_go.clone());
             let tunnel = tokio::task::spawn_local(async move {
                 let mut client = Transport::Plain(Socket::from_fd(client).unwrap());
-                let mut origin =
-                    UpstreamIo::Plain(Transport::Plain(Socket::from_fd(origin).unwrap()));
+                let mut origin = Transport::Plain(Socket::from_fd(origin).unwrap());
                 let (mut to_origin, mut to_client) = (BytesMut::new(), BytesMut::zeroed(BACKLOG));
                 let ends = Ends {
                     client: &mut client,
@@ -657,8 +654,7 @@ mod tests {
             let pool = bufs.clone();
             tokio::task::spawn_local(async move {
                 let mut client = Transport::Plain(Socket::from_fd(client).unwrap());
-                let mut origin =
-                    UpstreamIo::Plain(Transport::Plain(Socket::from_fd(origin).unwrap()));
+                let mut origin = Transport::Plain(Socket::from_fd(origin).unwrap());
                 let (mut to_origin, mut to_client) = (pool.take(), pool.take());
                 let ends = Ends {
                     client: &mut client,

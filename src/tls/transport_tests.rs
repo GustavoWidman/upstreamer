@@ -1461,3 +1461,257 @@ fn openssl_negotiates_h2_and_sni() {
         assert!(matches!(served.join().unwrap(), Proto::H2));
     }
 }
+
+mod origins {
+    use super::*;
+    use crate::tls::record::harness::sealer;
+    use rustls::ServerConnection;
+
+    const HANDSHAKE: u8 = 22;
+    const APPLICATION_DATA: u8 = 23;
+
+    type Accepted = StreamOwned<ServerConnection, TcpStream>;
+
+    fn config(suite: Option<SupportedCipherSuite>) -> Arc<rustls::ClientConfig> {
+        let Some(suite) = suite else {
+            return client_config(false);
+        };
+        let mut config = (*client_config(false)).clone();
+        let mut provider = (**config.crypto_provider()).clone();
+        provider.cipher_suites = vec![suite];
+        let provider = Arc::new(provider);
+        let logs = config.key_log.clone();
+        config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[suite.version()])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
+            .with_no_client_auth();
+        config.enable_secret_extraction = true;
+        config.key_log = logs;
+        Arc::new(config)
+    }
+
+    fn accept(addr: SocketAddr, config: &Arc<rustls::ServerConfig>) -> Accepted {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp)
+    }
+
+    async fn opened(sock: Socket, config: &Arc<rustls::ClientConfig>) -> Transport {
+        let name = ServerName::try_from("example.test").unwrap();
+        connect(sock, config.clone(), name).await.unwrap().0
+    }
+
+    async fn ask(io: &mut Transport) {
+        let mut ping = [IoSlice::new(b"ping")];
+        io.write_all_vectored(&mut ping).await.unwrap();
+    }
+
+    fn asked(tls: &mut Accepted) {
+        let mut ping = [0; 4];
+        tls.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+    }
+
+    #[test]
+    fn a_mib_comes_whole_with_every_suite() {
+        let data = pattern(1 << 20);
+        let every = client_config(false);
+        let suites = every.crypto_provider().cipher_suites.iter();
+        // The certificates of these tests have ECDSA keys.
+        let usable = suites.filter(|s| !format!("{:?}", s.suite()).contains("ECDHE_RSA"));
+        for suite in usable {
+            let (server, config) = (server(&store()), config(Some(*suite)));
+            let sends = data.clone();
+            let (got, ()) = run(
+                move |addr| {
+                    let mut tls = accept(addr, &server);
+                    asked(&mut tls);
+                    tls.write_all(&sends).unwrap();
+                    tls.conn.send_close_notify();
+                    tls.flush().unwrap();
+                },
+                async |sock| {
+                    let mut io = opened(sock, &config).await;
+                    ask(&mut io).await;
+                    let mut got = BytesMut::with_capacity(64 * 1024);
+                    let mut all = Vec::new();
+                    while io.read(&mut got).await.unwrap() > 0 {
+                        all.extend_from_slice(&got);
+                        got.clear();
+                    }
+                    all
+                },
+            );
+            assert!(got == data, "{suite:?}");
+        }
+    }
+
+    #[test]
+    fn a_ticket_resumes_the_next_connection() {
+        for version in [
+            suites::TLS13_AES_128_GCM_SHA256,
+            suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ] {
+            let (server, config) = (server(&store()), config(Some(version)));
+            for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
+                let server = server.clone();
+                let ((), kind) = run(
+                    move |addr| {
+                        let mut tls = accept(addr, &server);
+                        asked(&mut tls);
+                        tls.write_all(b"pong").unwrap();
+                        tls.conn.handshake_kind().unwrap()
+                    },
+                    async |sock| {
+                        let mut io = opened(sock, &config).await;
+                        ask(&mut io).await;
+                        assert_eq!(read_exactly(&mut io, 4).await, b"pong");
+                    },
+                );
+                let plain = |kind| match kind {
+                    HandshakeKind::Resumed => HandshakeKind::Resumed,
+                    _ => HandshakeKind::Full,
+                };
+                assert_eq!(plain(kind), expected, "{version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_origin_that_changes_its_keys_is_followed() {
+        let (server, config) = (server(&store()), config(None));
+        run(
+            move |addr| {
+                let mut tls = accept(addr, &server);
+                for _ in 0..3 {
+                    asked(&mut tls);
+                    tls.conn.refresh_traffic_keys().unwrap();
+                    tls.write_all(b"pong").unwrap();
+                }
+                asked(&mut tls);
+            },
+            async |sock| {
+                let mut io = opened(sock, &config).await;
+                for _ in 0..3 {
+                    ask(&mut io).await;
+                    assert_eq!(read_exactly(&mut io, 4).await, b"pong");
+                }
+                ask(&mut io).await;
+            },
+        );
+    }
+
+    /// What the stream reads when the origin answers with records of these types and contents, and
+    /// whether the connection could be used again.
+    fn answered(
+        suite: SupportedCipherSuite,
+        records: Vec<(u8, Vec<u8>)>,
+        tail: &'static [u8],
+    ) -> Result<(Vec<u8>, bool), String> {
+        let (server, config) = (server(&store()), config(Some(suite)));
+        let (got, ()) = run(
+            move |addr| {
+                let mut tls = accept(addr, &server);
+                asked(&mut tls);
+                let StreamOwned { conn, mut sock } = tls;
+                let sending = conn.dangerous_extract_secrets().unwrap().tx;
+                let mut seal = sealer(suite, &sending);
+                let mut wire: Vec<u8> = records.iter().flat_map(|(t, p)| seal(*t, p)).collect();
+                wire.extend_from_slice(tail);
+                sock.write_all(&wire).unwrap();
+                let _ = sock.read(&mut [0; 64]);
+            },
+            async |sock| {
+                let mut io = opened(sock, &config).await;
+                ask(&mut io).await;
+                let mut buf = BytesMut::with_capacity(64 * 1024);
+                while buf.len() < 4 {
+                    match io.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Ok((buf.to_vec(), !io.hung_up_or_readable()))
+            },
+        );
+        got
+    }
+
+    fn ticket(len: usize) -> Vec<u8> {
+        let mut body = vec![0, 0, 14, 16, 1, 2, 3, 4, 1, 0];
+        body.extend((len as u16).to_be_bytes());
+        body.resize(body.len() + len, 7);
+        body.extend([0, 0]);
+        let mut message = vec![4, 0];
+        message.extend((body.len() as u16).to_be_bytes());
+        message.extend(body);
+        message
+    }
+
+    #[test]
+    fn handshake_messages_share_records_and_span_them() {
+        let suite = suites::TLS13_AES_128_GCM_SHA256;
+        let data = || (APPLICATION_DATA, b"pong".to_vec());
+        let fine = |records, tail| answered(suite, records, tail).unwrap();
+        let both = [ticket(40), ticket(50)].concat();
+        let long = ticket(40_000);
+        let whole = fine(vec![(HANDSHAKE, both), data()], b"");
+        assert_eq!(whole, (b"pong".to_vec(), true));
+        let pieces = long.chunks(16_000).map(|p| (HANDSHAKE, p.to_vec()));
+        let split = fine(pieces.chain([data()]).collect(), b"");
+        assert_eq!(split, (b"pong".to_vec(), true));
+        let behind = fine(vec![data()], &[23, 3, 3]);
+        assert_eq!(behind, (b"pong".to_vec(), false), "a record has begun");
+    }
+
+    #[test]
+    fn what_an_origin_may_not_send_after_the_handshake_ends_the_stream() {
+        let suite = suites::TLS13_AES_128_GCM_SHA256;
+        let data = || (APPLICATION_DATA, b"pong".to_vec());
+        let half = ticket(40)[..20].to_vec();
+        let update = vec![24, 0, 0, 1, 0];
+        let refused = [
+            vec![(HANDSHAKE, half), data()],
+            vec![(HANDSHAKE, [update, ticket(40)].concat()), data()],
+            vec![(HANDSHAKE, vec![13, 0, 0, 0]), data()],
+            vec![(HANDSHAKE, vec![0, 0, 0, 0]), data()],
+            vec![(HANDSHAKE, vec![4, 1, 0, 0]), data()],
+        ];
+        for (i, records) in refused.into_iter().enumerate() {
+            assert!(answered(suite, records, b"").is_err(), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_wish_to_renegotiate_is_ignored() {
+        let suite = suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        let records = vec![
+            (HANDSHAKE, vec![0, 0, 0, 0]),
+            (APPLICATION_DATA, b"pong".to_vec()),
+        ];
+        assert_eq!(answered(suite, records, b"").unwrap().0, b"pong");
+    }
+
+    #[test]
+    fn a_certificate_nobody_signed_is_refused() {
+        let server = server(&store());
+        let (error, ()) = run(
+            move |addr| {
+                let mut tls = accept(addr, &server);
+                let error = tls.read(&mut [0; 4]).unwrap_err();
+                assert!(error.to_string().contains("alert"), "{error}");
+            },
+            async |sock| {
+                let name = ServerName::try_from("example.test").unwrap();
+                match connect(sock, client_config(true), name).await {
+                    Ok(_) => panic!("trusted"),
+                    Err(e) => e.to_string(),
+                }
+            },
+        );
+        assert!(error.contains("certificate"), "{error}");
+    }
+}

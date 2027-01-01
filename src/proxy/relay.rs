@@ -1,5 +1,5 @@
 use super::UpstreamBody;
-use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
+use super::conn::{UpstreamConn, poll_read_buf};
 use super::timer::Deadline;
 use crate::body::Allowance;
 use crate::net::buf::{BufPool, LARGE, SMALL};
@@ -166,7 +166,7 @@ pub(crate) async fn copy_request(
 }
 
 async fn write_unless_answered(
-    io: &mut UpstreamIo,
+    io: &mut Transport,
     answer: &mut BytesMut,
     data: &[u8],
 ) -> io::Result<bool> {
@@ -510,7 +510,7 @@ pub(crate) async fn closed(client: &mut Transport, buf: &mut BytesMut) {
 pub(crate) struct Ends<'a> {
     pub client: &'a mut Transport,
     pub to_origin: &'a mut BytesMut,
-    pub origin: &'a mut UpstreamIo,
+    pub origin: &'a mut Transport,
     pub to_client: &'a mut BytesMut,
 }
 

@@ -340,7 +340,6 @@ mod tests {
     use super::*;
     use crate::net::{Socket, Transport};
     use crate::plan::Plan;
-    use crate::proxy::UpstreamIo;
     use crate::proxy::timer::Deadline;
     use crate::runtime::testing::plan_from;
     use crate::upstream::Registry;
@@ -387,7 +386,7 @@ mod tests {
             let sock = Socket::connect(self.addr).await.unwrap();
             let (remote, _) = self.listener.accept().unwrap();
             let conn = Box::new(UpstreamConn {
-                io: UpstreamIo::Plain(Transport::Plain(sock)),
+                io: Transport::Plain(sock),
                 buf: BytesMut::new(),
                 origin: OriginId(index),
                 epoch: table.epoch,
@@ -410,10 +409,7 @@ mod tests {
     }
 
     fn port(conn: &UpstreamConn) -> u16 {
-        let UpstreamIo::Plain(io) = &conn.io else {
-            panic!("a cleartext connection");
-        };
-        let fd = io.socket().fd();
+        let fd = conn.io.socket().fd();
         socket2::SockRef::from(&fd)
             .peer_addr()
             .unwrap()
@@ -678,10 +674,7 @@ mod tests {
 
     impl UpstreamConn {
         fn io_local_port(&self) -> u16 {
-            let UpstreamIo::Plain(io) = &self.io else {
-                panic!("a cleartext connection");
-            };
-            let fd = io.socket().fd();
+            let fd = self.io.socket().fd();
             socket2::SockRef::from(&fd)
                 .local_addr()
                 .unwrap()
