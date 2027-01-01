@@ -422,6 +422,26 @@ fn answers_go_by_their_length() {
 }
 
 #[test]
+fn uploads_that_wait_hold_4_mib_a_connection() {
+    on_core(async {
+        let transport = crate::proto::h3::transport(&Default::default());
+        let transport = Arc::into_inner(transport).unwrap();
+        let pair = pair(transport).await;
+        let (mut streams, mut sent) = (Vec::new(), 0);
+        for _ in 0..8 {
+            let (mut up, down) = pair.client.open_bi().await.unwrap();
+            let some = [0; 64 << 10];
+            while let Ok(n) = tokio::time::timeout(Duration::from_millis(50), up.write(&some)).await
+            {
+                sent += n.unwrap();
+            }
+            streams.push((up, down));
+        }
+        assert_eq!(sent, 4 << 20);
+    });
+}
+
+#[test]
 fn a_connection_knows_when_its_streams_are_delivered() {
     on_core(async {
         let Pair { conn, client, .. } = pair(transport(IDLE)).await;
