@@ -363,8 +363,16 @@ is then held like any other bytes (`Link::leave_queue`).
 A UDP forward has one socket per core and address (`udp::Table`), and the kernel sends a client's
 datagrams to the same one each time. The core keeps the sessions of that socket in a map by the
 client's address and the one it sends to. A session is a connected socket, so that the kernel tells
-the origin's datagrams apart and reports a refusal, and one task that reads it. What clients send is
+the origin's datagrams apart and reports a refusal, and a record of 240 bytes. What clients send is
 passed on by the table's task, which hands a session nothing but the datagram's place in the batch.
+
+A session has a task until it has an origin. After that one task passes on the answers of all of
+them (`Table::serve`). Each socket wakes it through a `Bell`, which leaves the session's number at
+the `Door`, so the task reads those sockets alone that have something. Silence is timed by one alarm
+for the session that is due next: a heap has the time at which to look at each, and a session that
+was used meanwhile goes back into it. Traffic costs no timer anything. The core's clock counts whole
+seconds, and the sessions of one second are spread over it by their numbers, because the clients
+that come then would wait while all of them closed their sockets at once.
 
 - **Many at once.** One call receives up to 32 messages into the core's one `Batch`, and what is
   received is sent on before the next call, so no datagram is ever copied or queued in user space. On

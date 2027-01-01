@@ -12,10 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// A connection's hold on its origin. The connection counts in this core's gauge and in the
-/// balancing of all cores while the origin is in the config.
+/// A connection's hold on its origin.
 pub(crate) struct Held {
     pub label: Arc<str>,
+    pub load: Load,
+}
+
+/// Has a connection count in this core's gauge and in the balancing of all cores while the origin
+/// is in the config.
+pub(crate) struct Load {
     _busy: Option<pool::Busy>,
     _open: Option<health::Open>,
 }
@@ -25,8 +30,10 @@ impl Held {
         let origin = up.origin(id);
         Held {
             label: origin.label.clone(),
-            _busy: core.upstreams.busy(id, up.epoch),
-            _open: Some(origin.health.count_open()),
+            load: Load {
+                _busy: core.upstreams.busy(id, up.epoch),
+                _open: Some(origin.health.count_open()),
+            },
         }
     }
 
@@ -38,8 +45,10 @@ impl Held {
             Some(index) => Held::on(core, up, OriginId(index as u16)),
             None => Held {
                 label: label.into(),
-                _busy: None,
-                _open: None,
+                load: Load {
+                    _busy: None,
+                    _open: None,
+                },
             },
         }
     }
