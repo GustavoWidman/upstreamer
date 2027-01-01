@@ -1,3 +1,4 @@
+use super::conn::{HELD, PIECE, ROOM, SHARED};
 use super::*;
 use crate::plan::CertSource;
 use crate::tls;
@@ -70,9 +71,12 @@ struct Pair {
 }
 
 async fn pair(transport: TransportConfig) -> Pair {
+    pair_with(transport, client()).await
+}
+
+async fn pair_with(transport: TransportConfig, client: quinn::Endpoint) -> Pair {
     let (fd, addr) = socket();
     let endpoint = Endpoint::new(fd, server_config(transport), Some(0)).unwrap();
-    let client = client();
     let (conn, client) = tokio::join!(
         async { endpoint.accept().await.unwrap().accept().await.unwrap() },
         async { client.connect(addr, "a.test").unwrap().await.unwrap() },
@@ -438,6 +442,113 @@ fn uploads_that_wait_hold_4_mib_a_connection() {
             streams.push((up, down));
         }
         assert_eq!(sent, 4 << 20);
+    });
+}
+
+async fn answer(pair: &Pair, length: u64) -> (SendStream, quinn::RecvStream) {
+    let (mut up, down) = pair.client.open_bi().await.unwrap();
+    up.write_all(b"?").await.unwrap();
+    let (mut send, _) = pair.conn.accept_bi().await.unwrap();
+    send.line_up(Some(length));
+    (send, down)
+}
+
+#[test]
+fn a_long_answer_holds_little_more_than_is_on_its_way() {
+    const LEN: usize = 32 << 20;
+    on_core(async {
+        let pair = pair(transport(IDLE)).await;
+        let (mut send, mut down) = answer(&pair, LEN as u64).await;
+        let (mut held, mut window) = (0, 0);
+        let write = async {
+            for _ in 0..LEN >> 20 {
+                let mut bytes = Bytes::from(vec![0; 1 << 20]);
+                while !bytes.is_empty() {
+                    send.write(bytes.split_to(PIECE)).await.unwrap();
+                    held = held.max(pair.conn.held());
+                    window = window.max(pair.conn.stats().path.cwnd as usize);
+                }
+            }
+            send.finish().unwrap();
+        };
+        let (_, read) = tokio::join!(write, down.read_to_end(LEN));
+        assert_eq!(read.unwrap().len(), LEN);
+        assert!(
+            held <= window + ROOM + PIECE,
+            "{held} with a window of {window}"
+        );
+        pair.conn.delivered().await;
+        assert_eq!(pair.conn.held(), 0);
+    });
+}
+
+#[test]
+fn answers_that_their_client_leaves_take_no_room_from_the_others() {
+    on_core(async {
+        let mut narrow = transport(IDLE);
+        narrow.stream_receive_window((16u32 << 10).into());
+        let mut config = client_config();
+        config.transport_config(Arc::new(narrow));
+        let mut client = client();
+        client.set_default_client_config(config);
+        let pair = pair_with(transport(IDLE), client).await;
+        let mut left = Vec::new();
+        for _ in 0..64 {
+            let (mut send, down) = answer(&pair, 1 << 20).await;
+            let write = tokio::task::spawn_local(async move {
+                let _ = send.write(vec![0; 1 << 20].into()).await;
+            });
+            left.push((write, down));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(left.iter().all(|(write, _)| !write.is_finished()));
+        let (mut send, mut down) = answer(&pair, 1 << 20).await;
+        let write = async {
+            send.write(vec![0; 1 << 20].into()).await.unwrap();
+            send.finish().unwrap();
+        };
+        let (_, read) = tokio::join!(write, down.read_to_end(1 << 20));
+        assert_eq!(read.unwrap().len(), 1 << 20);
+    });
+}
+
+#[test]
+fn a_short_answer_finds_room_when_the_long_ones_have_taken_theirs() {
+    on_core(async {
+        let pair = pair(transport(IDLE)).await;
+        let (mut long, _long) = answer(&pair, 4 << 20).await;
+        let (mut next, _next) = answer(&pair, 4 << 20).await;
+        let (mut short, _short) = answer(&pair, 100 << 10).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut long = std::pin::pin!(long.write(vec![0; 4 << 20].into()));
+        assert!(long.as_mut().poll(&mut cx).is_pending());
+        let held = pair.conn.held();
+        let mut next = std::pin::pin!(next.write(vec![0; 4 << 20].into()));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pair.conn.held(), held, "the long answers share their room");
+        let mut short = std::pin::pin!(short.write(vec![0; 100 << 10].into()));
+        assert!(short.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(pair.conn.held(), held + (100 << 10));
+    });
+}
+
+#[test]
+fn a_connection_gets_less_when_the_others_of_its_core_hold_much() {
+    on_core(async {
+        let pair = pair(transport(IDLE)).await;
+        let (mut send, mut down) = answer(&pair, 1 << 20).await;
+        HELD.set(SHARED);
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut write = std::pin::pin!(send.write(vec![0; 1 << 20].into()));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(pair.conn.held(), PIECE);
+            let read = async { down.read_exact(&mut vec![0; 1 << 20]).await.unwrap() };
+            tokio::join!(async { write.await.unwrap() }, read);
+        }
+        send.finish().unwrap();
+        pair.conn.delivered().await;
+        assert_eq!(HELD.get(), SHARED);
     });
 }
 
