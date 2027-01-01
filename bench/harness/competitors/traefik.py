@@ -101,7 +101,7 @@ SERVER = Server(
         "GOMAXPROCS = profile vCPUs",
         "no accessLog, api, metrics or ping; log level WARN; version check and usage reporting off",
         "entryPoint idleTimeout 75s; readTimeout and keepAliveMaxRequests at defaults (60s, unlimited)",
-        "serversTransport maxIdleConnsPerHost 256 (default 200)",
+        "serversTransport maxIdleConnsPerHost 256, 10,000 in h1-tls-10k (default 200)",
         "TLS option minVersion VersionTLS13; default cipher suites and ALPN h2, http/1.1",
         "default store defaultCertificate, served when no SNI matches",
         "http3 on the TLS entryPoint; Alt-Svc advertised by default",

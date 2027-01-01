@@ -78,7 +78,7 @@ SERVER = Server(
     tuning=(
         "worker_processes = profile vCPUs; worker_connections 65536; worker_rlimit_nofile",
         "access_log off; error_log at warn",
-        "upstream keepalive 256 with proxy_http_version 1.1 and an empty Connection header",
+        "upstream keepalive 256 (10,000 in h1-tls-10k) with proxy_http_version 1.1 and an empty Connection header",
         "keepalive_requests 1000000 on client and upstream connections (default 1000 closes connections mid-run)",
         "listen ... reuseport backlog=4096 on every listener",
         "TLS 1.3 only, shared session cache; http2 on; http3 on with quic_gso and Alt-Svc",

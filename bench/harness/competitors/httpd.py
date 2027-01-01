@@ -11,10 +11,12 @@ THREADS_PER_CHILD = 1024
 
 
 def threads(ctx: Context) -> int:
-    """The threads of each child. A WebSocket keeps one for as long as it is open, and the kernel
-    does not spread the connections evenly."""
+    """The threads of each child. A WebSocket keeps one for as long as it is open, and a request until
+    its response has left. The kernel does not spread the connections evenly."""
     sc = ctx.scenario
-    return max(THREADS_PER_CHILD, 3 * sc.connections // (2 * ctx.workers)) if sc and sc.websocket else THREADS_PER_CHILD
+    if not sc or not (sc.websocket or sc.crowded):
+        return THREADS_PER_CHILD
+    return max(THREADS_PER_CHILD, 3 * sc.connections // (2 * ctx.workers))
 
 
 def env(ctx) -> dict[str, str]:
@@ -103,6 +105,7 @@ CustomLog {{log}} combined
     ),
     tuning=(
         "event MPM: StartServers = ServerLimit = profile vCPUs, ThreadLimit = ThreadsPerChild 1024, MaxRequestWorkers = MaxSpareThreads = vCPUs x 1024, MinSpareThreads 1 (no process churn)",
+        "h1-tls-10k: a request keeps a worker thread until its answer has left, so ThreadsPerChild is half as many again as each child's share of the 10,000",
         "AsyncRequestWorkerFactor 16: per-child connection cap 1024 + 16 x idle workers admits all 10k idle-tls connections even on one child",
         "MaxConnectionsPerChild 0; KeepAlive On, MaxKeepAliveRequests 0 (default 100 closes connections mid-run), KeepAliveTimeout 75",
         "ListenBacklog 4096; ListenCoresBucketsRatio = online cores / vCPUs so each child gets its own SO_REUSEPORT listener bucket",
