@@ -228,6 +228,10 @@ impl Clock {
             *self.http_date.borrow_mut() = imf_fixdate(now);
         }
     }
+    /// How long ago it ticked last, which it does every second.
+    pub fn since_tick(&self) -> Duration {
+        Duration::from_nanos(monotonic_nanos().saturating_sub(self.anchor.get().1))
+    }
     pub fn wall(&self, at: u64) -> Duration {
         let (wall, anchor) = self.anchor.get();
         wall + Duration::from_nanos(at.saturating_sub(anchor))
@@ -444,7 +448,8 @@ impl Core {
         for b in kept.iter().chain(&gone) {
             if let Some(table) = &b.udp {
                 let forward = snap.plan.udp_at(b.key.addr);
-                table.keep(forward.map(|(_, plan)| &*plan.name));
+                let counters = forward.map(|(_, plan)| self.forwards.of(&plan.name));
+                table.keep(counters.as_ref());
             }
         }
         // A forward gets each client's datagrams only once HTTP/3 has left its address.
@@ -499,8 +504,8 @@ impl Core {
                 udp: None,
             }),
             ListenerKind::Udp => {
-                let table = Rc::new(udp::Table::new(fd)?);
-                let task = tokio::task::spawn_local(table.clone().receive(self.clone(), key));
+                let table = Rc::new(udp::Table::new(fd, key)?);
+                let task = tokio::task::spawn_local(table.clone().receive(self.clone()));
                 Ok(Bound {
                     key,
                     task: Some(task),
@@ -540,7 +545,7 @@ impl Core {
             return Ok(());
         }
         bound.task = Some(match &bound.udp {
-            Some(table) => tokio::task::spawn_local(table.clone().receive(self.clone(), bound.key)),
+            Some(table) => tokio::task::spawn_local(table.clone().receive(self.clone())),
             None => {
                 let socket = listen::tuned(bound.socket.try_clone()?, bound.key.kind)?;
                 self.accept_on(Listener::new(bound.key, socket)?)
@@ -654,11 +659,11 @@ impl Core {
             info,
         }
     }
-    fn opened(&self, key: ListenerKey) {
+    pub(crate) fn opened(&self, key: ListenerKey) {
         self.connections.accepted(key);
         self.conns.set(self.conns.get() + 1);
     }
-    fn closed(&self, key: ListenerKey) {
+    pub(crate) fn closed(&self, key: ListenerKey) {
         self.connections.closed(key);
         let left = self.conns.get() - 1;
         self.conns.set(left);
@@ -676,7 +681,7 @@ impl Core {
         let listeners = self.listeners.take();
         let endpoints: Vec<Endpoint> = listeners.iter().filter_map(|b| b.quic.clone()).collect();
         for table in listeners.iter().filter_map(|b| b.udp.as_ref()) {
-            table.leave();
+            table.leave(self);
         }
         close(listeners).await;
         let deadline = tokio::time::Instant::from_std(drain.deadline);

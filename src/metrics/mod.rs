@@ -2,7 +2,8 @@ mod counters;
 mod render;
 
 pub(crate) use counters::{
-    Cause, ConnCounters, Counters, ForwardCounters, Forwards, Layout, Published, Retired,
+    Cause, ConnCounters, Counters, ForwardCounters, Forwards, Layout, OpenForward, Published,
+    Retired,
 };
 
 use crate::body::Body;
