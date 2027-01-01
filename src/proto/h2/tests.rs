@@ -7,6 +7,7 @@ use super::harness::{self, Happened, Responder, Session};
 use super::hpack::{Decoder, Form};
 use crate::msg::{Fields, Method, RequestHead, Status};
 use bytes::Bytes;
+use std::collections::HashMap;
 
 const GET: [(&str, &str); 4] = [
     (":method", "GET"),
@@ -1442,28 +1443,70 @@ fn the_rest_of_a_request_is_dropped_after_its_answer_up_to_a_point() {
 }
 
 #[test]
-fn a_stream_that_finished_out_of_turn_does_not_keep_the_others_waiting() {
+fn a_turn_of_a_stream_that_lost_its_window_passes_on() {
     let mut client = Client::new();
     client.ok(&settings(&[(4, 1 << 20)]));
     let (first, second) = (client.get(1), client.get(3));
-    client.respond(first, 70_000);
-    client.respond(second, 10);
-    let mut body = Bytes::from(vec![1u8; 70_000]);
-    let mut small = Bytes::from(vec![2u8; 10]);
+    client.respond(first, 40_000);
+    client.respond(second, 20_000);
+    let mut long = Bytes::from(vec![1u8; 40_000]);
+    let mut short = Bytes::from(vec![2u8; 20_000]);
     let engine = &mut client.session.engine;
-    assert!(!engine.send_data(first, &mut body, true));
-    assert!(!engine.send_data(second, &mut small, true));
-    client.sent();
+    assert!(!engine.send_data(first, &mut long, true));
+    assert!(!engine.send_data(second, &mut short, true));
     client.ready();
 
-    client.ok(&window_update(0, 100_000));
+    client.ok(&settings(&[(4, 0)]));
+    client.sent();
+    assert_eq!(client.ready(), [second]);
+    assert!(!client.session.engine.send_data(second, &mut short, true));
     assert_eq!(client.ready(), [first]);
-    let engine = &mut client.session.engine;
-    assert!(engine.send_data(second, &mut small, true));
-    engine.finish(second);
-    assert!(engine.send_data(first, &mut body, true));
-    engine.finish(first);
-    assert_eq!(engine.streams(), 0);
+    assert!(!client.session.engine.send_data(first, &mut long, true));
+    assert!(client.ready().is_empty());
+
+    client.ok(&window_update(3, 20_000));
+    assert_eq!(client.ready(), [second]);
+    assert!(client.session.engine.send_data(second, &mut short, true));
+}
+
+#[test]
+fn the_body_with_the_least_left_goes_first_but_never_keeps_another_waiting_for_long() {
+    let mut client = Client::new();
+    client.ok(&settings(&[(4, 1 << 20)]));
+    client.ok(&window_update(0, 1 << 20));
+    let mut bodies = HashMap::new();
+    for stream in (1..=41).step_by(2) {
+        let slot = client.get(stream);
+        let length = if stream <= 3 { 5 * 16_384 } else { 10 };
+        client.respond(slot, length);
+        bodies.insert(slot, Bytes::from(vec![1u8; length as usize]));
+        client.session.ready.mark(slot);
+    }
+    let mut order = Vec::new();
+    while !bodies.is_empty() {
+        let ready = client.ready();
+        assert!(!ready.is_empty(), "{order:?}, then nobody");
+        for slot in ready {
+            let engine = &mut client.session.engine;
+            if let Some(body) = bodies.get_mut(&slot)
+                && engine.send_data(slot, body, true)
+            {
+                bodies.remove(&slot);
+                engine.finish(slot);
+            }
+        }
+        order.extend(client.sent().iter().filter_map(|sent| match sent {
+            Sent::Data { stream, .. } => Some(*stream),
+            _ => None,
+        }));
+    }
+    assert_eq!(
+        order,
+        [
+            1, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 1, 37, 39, 41, 1, 1, 1,
+            3, 3, 3, 3, 3
+        ]
+    );
 }
 
 fn ends_with_goaway(sent: &[Sent], last: u32) {
@@ -1609,9 +1652,9 @@ fn a_turn_given_to_a_stream_that_is_then_reset_passes_on() {
     client.ok(&settings(&[(4, 1 << 20)]));
     let (first, second) = (client.get(1), client.get(3));
     client.respond(first, 70_000);
-    client.respond(second, 10_000);
+    client.respond(second, 20_000);
     let mut one = Bytes::from(vec![1u8; 70_000]);
-    let mut two = Bytes::from(vec![2u8; 10_000]);
+    let mut two = Bytes::from(vec![2u8; 20_000]);
     let engine = &mut client.session.engine;
     assert!(!engine.send_data(first, &mut one, true));
     assert!(!engine.send_data(second, &mut two, true));
@@ -1619,10 +1662,10 @@ fn a_turn_given_to_a_stream_that_is_then_reset_passes_on() {
     client.ready();
 
     let mut frames = window_update(0, 1 << 20);
-    frames.extend_from_slice(&rst_stream(1));
-    assert_eq!(cancelled(&client.ok(&frames)), [first]);
+    frames.extend_from_slice(&rst_stream(3));
+    assert_eq!(cancelled(&client.ok(&frames)), [second]);
     assert_eq!(client.ready(), [first, second]);
-    assert!(client.session.engine.send_data(second, &mut two, true));
+    assert!(client.session.engine.send_data(first, &mut one, true));
 }
 
 #[test]

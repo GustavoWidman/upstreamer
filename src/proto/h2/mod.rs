@@ -29,8 +29,8 @@ use crate::proxy::http2::alongside;
 use crate::proxy::timer::Deadline;
 use crate::runtime::{Core, CoreSnapshot};
 use bytes::{Buf, Bytes, BytesMut};
-use engine::{Begin, Engine, Event, Opened, SHARE_MIN, Step};
-use frame::Reason;
+use engine::{Begin, Engine, Event, OUT_HIGH, Opened, SHARE_MIN, Step};
+use frame::{MAX_FRAME, Reason};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::future::{Future, poll_fn};
@@ -164,6 +164,9 @@ impl<'a> Driver<'a> {
             };
             self.start_arrived();
             conn.ready.take(|slot| self.resume(slot));
+            if conn.engine.borrow().in_turn() {
+                self.take_turns();
+            }
             match self.flush(cx) {
                 Poll::Ready(Ok(())) => self.unwritten_since = None,
                 Poll::Ready(Err(_)) => return Poll::Ready(End::Gone),
@@ -197,6 +200,18 @@ impl<'a> Driver<'a> {
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+
+    /// Fills the output with a frame of each stream that waits, as far as there is room.
+    #[inline(never)]
+    fn take_turns(&mut self) {
+        for _ in 1..OUT_HIGH / MAX_FRAME {
+            if !self.conn.engine.borrow().granted() {
+                break;
+            }
+            let conn = self.conn;
+            conn.ready.take(|slot| self.resume(slot));
+        }
     }
 
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
