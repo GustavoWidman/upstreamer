@@ -189,6 +189,32 @@ fn unknown_name_gets_an_alert_and_a_handshake_error() {
 }
 
 #[test]
+fn what_follows_a_refused_message_in_its_record_is_left_unread() {
+    let config = server(&store());
+    let finished = [20, 0, 0, 0];
+    for rest in [&finished[..], &finished[..3], &[]] {
+        let config = config.clone();
+        let record = [&[22, 3, 3, 0, 4 + rest.len() as u8], &finished[..], rest].concat();
+        let (served, answer) = run(
+            move |addr| {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.write_all(&record).unwrap();
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).unwrap();
+                answer
+            },
+            async |sock| {
+                accept_within(sock, config, Duration::from_secs(10))
+                    .await
+                    .err()
+            },
+        );
+        assert!(matches!(served, Some(TlsError::Handshake(_))), "{served:?}");
+        assert_eq!(answer, [21, 3, 3, 0, 2, 2, 10], "unexpected_message");
+    }
+}
+
+#[test]
 fn alpn_result_is_reported() {
     let store = store();
     type Offer = &'static [&'static [u8]];
