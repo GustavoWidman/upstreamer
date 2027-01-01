@@ -22,6 +22,7 @@ pkgs.runCommand "upstreamer.profdata"
       origin
       h2load
       pkgs.curl
+      pkgs.python3
     ];
   }
   ''
@@ -50,7 +51,10 @@ pkgs.runCommand "upstreamer.profdata"
         { "name": "tls-to-h2", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18445"],
           "routes": [{ "proxy": $h2 }], "tls": { $tls, "http3": false } },
         { "name": "logged", "hosts": ["*"], "listen": ["127.0.0.1:18083"],
-          "routes": [{ "proxy": "http://127.0.0.1:18080" }], "accessLog": "$PWD/access.log" }
+          "routes": [{ "proxy": "http://127.0.0.1:18080" }], "accessLog": "$PWD/access.log" },
+        { "name": "encoded", "hosts": ["localhost", "*"], "listen": ["127.0.0.1:18446"],
+          "routes": [{ "encode": ["zstd", "gzip"] }, { "proxy": "http://127.0.0.1:18080" }],
+          "tls": { $tls, "http3": false } }
       ],
       "forwards": [
         { "name": "tcp", "listen": ["127.0.0.1:18090"], "to": "127.0.0.1:18080" },
@@ -105,6 +109,15 @@ pkgs.runCommand "upstreamer.profdata"
     # A line in the access log for every request.
     load 100000 -c64 --h1 -H "user-agent: $browser" -H 'referer: https://localhost/index.html' \
       http://127.0.0.1:18083/bytes/1024
+
+    # Pages compressed on the way. They are few: a page goes through the loops of the compressor
+    # tens of thousands of times, and next to many of them a request would count as rare.
+    load 300 -c16 --h1 --sni=localhost -H 'accept-encoding: gzip' https://127.0.0.1:18446/page/0/65536
+    load 300 -c4 -m4 --sni=localhost -H 'accept-encoding: gzip' https://127.0.0.1:18446/page/0/16384
+    load 300 -c16 --h1 --sni=localhost -H 'accept-encoding: zstd' https://127.0.0.1:18446/page/0/65536
+
+    # WebSockets: each sends a message and waits until it comes back.
+    python3 ${./pgo-websockets.py} 18081 18443
 
     # Forwards, which carry HTTP like any other bytes. The one for UDP leads to the HTTP/3 site.
     load 60000 -c64 --h1 -H 'Connection: close' http://127.0.0.1:18090/bytes/1024
