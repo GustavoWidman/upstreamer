@@ -70,7 +70,7 @@ saphyr-parser = { version = "0.5.0", optional = true, default-features = false }
 
 # Dynamic compression.
 zstd = { version = "0.14.4", default-features = false }
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["runtime_detection", "zlib-rs"] }
 
 # The calls of Epitaph's own kernel, for a build for that system (src/net/queue.rs).
 # The commit is the one of the flake's epitaph input, which has the toolchain.
