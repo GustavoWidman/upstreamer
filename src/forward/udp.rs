@@ -337,14 +337,21 @@ impl Table {
                     return;
                 }
             } else if self.settled.borrow_mut().is_over(self.leaving.get()) {
-                self.end(core, due.number);
+                let session = self.end(core, due.number);
+                #[cfg(target_os = "linux")]
+                if let Some(origin) = session.origin.take() {
+                    core.parted.keep(origin);
+                }
+                #[cfg(not(target_os = "linux"))]
+                drop(session);
             }
         }
     }
 
-    fn end(&self, core: &Core, number: u32) {
+    fn end(&self, core: &Core, number: u32) -> Rc<Session> {
         let session = self.settled.borrow_mut().remove(number);
         self.close(core, &session);
+        session
     }
 
     fn close(&self, core: &Core, session: &Rc<Session>) {
@@ -421,6 +428,10 @@ impl Table {
 
 /// Without a free local port the error is `WouldBlock`.
 fn connected(core: &Core, addr: SocketAddr) -> io::Result<Datagrams> {
+    #[cfg(target_os = "linux")]
+    if let Some(socket) = core.parted.connected(addr) {
+        return Ok(socket);
+    }
     loop {
         match Datagrams::connected(addr, UDP_BUFFER) {
             Err(e) if out_of_resources(&e) && core.upstreams.shed() => {}

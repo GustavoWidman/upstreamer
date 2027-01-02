@@ -384,6 +384,12 @@ was used meanwhile goes back into it. Traffic costs no timer anything. The core'
 seconds, and the sessions of one second are spread over it by their numbers, because the clients
 that come then would wait while all of them closed their sockets at once.
 
+On Linux the socket to an origin outlives its session. The core parts up to 64 of them from their
+origins, with which they give up their ports, and connects them again for the next clients
+(`net::udp::Parted`). To open and to close a socket is most of what a client with one question costs
+the kernel, and it does part of the closing later, in lumps that hold up whoever comes then. What
+the last origin had sent is thrown away first, and a socket that an origin has refused is closed.
+
 - **Many at once.** One call receives up to 32 messages into the core's one `Batch`, and what is
   received is sent on before the next call, so no datagram is ever copied or queued in user space. On
   Linux a message can be a run: datagrams of one size that the kernel has put together (GRO). A run
