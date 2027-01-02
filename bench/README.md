@@ -1059,7 +1059,7 @@ deleted when the server stops. Access logs are off, as everywhere.
 | ferron | its in-memory cache |
 | envoy | the HTTP cache filter with its in-memory storage. **Experimental**: Envoy lists both as work in progress, and the report marks the cells |
 | varnish | `malloc` storage; Varnish 9, which terminates TLS itself |
-| squid | `cache_mem`, shared by its workers. It keeps one object per hash slot and has 32,768 slots at 1 GiB, so about a quarter of 10,000 objects displace each other and `cache-h1-many` is n/a |
+| squid | `cache_mem`, shared by its workers. It keeps one object per hash slot and has 32,768 slots at 1 GiB, so about a quarter of 10,000 objects displace each other and `cache-h1-many` is n/a. It does not store every response it could, and `cache-fill` is n/a: it held 85 to 88% of the last 1,024 |
 | trafficserver | the RAM cache, over a storage file it cannot run without. Over HTTP/3 it is **experimental**: its documentation calls its QUIC support not ready for production, and the report marks the cell |
 
 varnish, squid, trafficserver and upstreamer-disk run these scenarios and no

@@ -27,6 +27,8 @@ SERVER = Server(
     scenario_na={
         "cache-h1-many": "squid's shared memory cache keeps one object per hash slot and has one slot per 32 KiB of "
         "cache_mem, so at 1 GiB about a quarter of 10,000 objects displace each other",
+        "cache-fill": "squid's shared memory cache does not store every response it could (memory_cache_shared): it held 85 to "
+        "88% of the last 1,024 in this scenario, which asks for 90%",
     },
     template=None,
     features=frozenset({Feature.CACHE}),
