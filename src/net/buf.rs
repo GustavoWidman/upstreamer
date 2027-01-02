@@ -95,14 +95,12 @@ impl BufPool {
         // `try_reclaim(n)` returns at once when `n` bytes are spare past the cursor. Otherwise it
         // calls into `bytes`, which moves the cursor back to the start of a uniquely owned
         // allocation of at least `n` bytes and fails for a shared one. A request leaves its
-        // buffer's cursor past the bytes it consumed. Asking for the small class first makes that
-        // one call for a small buffer. The large class is asked only of a buffer with more spare
-        // than a small one can have unless it grew.
-        if !buf.try_reclaim(SMALL) {
+        // buffer's cursor past the bytes it consumed, so a small buffer has less than its class
+        // spare here and takes that one call. What has more may be a large one, whose class has
+        // to be asked for: three records of a TLS peer leave it the spare of a small one.
+        let large = buf.capacity() >= SMALL && buf.try_reclaim(LARGE);
+        if !large && !buf.try_reclaim(SMALL) {
             return;
-        }
-        if buf.capacity() > SMALL {
-            let _ = buf.try_reclaim(LARGE);
         }
         match buf.capacity() {
             c if c < LARGE => {
@@ -361,7 +359,7 @@ mod tests {
     #[test]
     fn advanced_large_buffer_comes_back_large() {
         let pool = BufPool::default();
-        for consumed in [1000, LARGE - 1000] {
+        for consumed in [1000, LARGE - SMALL, LARGE - 1000] {
             let mut buf = pool.take_large();
             buf.extend_from_slice(&vec![b'x'; consumed]);
             let front = buf.split_to(consumed).freeze();
