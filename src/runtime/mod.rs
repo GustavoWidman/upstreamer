@@ -1138,7 +1138,7 @@ async fn control(core: Rc<Core>, mut rx: mpsc::UnboundedReceiver<ToCore>, ended:
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "epitaph"))]
+#[cfg(target_os = "epitaph")]
 fn pin(cpu: usize) -> io::Result<()> {
     // SAFETY: a zeroed cpu_set_t is the empty set; the size passed is the set's.
     unsafe {
@@ -1151,7 +1151,8 @@ fn pin(cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
+/// Linux leads a thread away from a CPU that another program keeps busy, if it may.
+#[cfg(not(target_os = "epitaph"))]
 fn pin(_cpu: usize) -> io::Result<()> {
     Ok(())
 }
@@ -1711,7 +1712,7 @@ mod tests {
         stop(workers, Instant::now());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
+    #[cfg(target_os = "epitaph")]
     #[test]
     fn each_core_thread_is_pinned_to_its_cpu() {
         let cpus = allowed_cpus().into_iter().rev().take(2).collect::<Vec<_>>();

@@ -76,7 +76,7 @@ limiting work, one without `metrics` counts nothing, and a proxy step with one o
 | key | default | meaning |
 |---|---|---|
 | `version` | required | `1` |
-| `workers` | one per CPU the process may run on | worker threads, each pinned to a CPU. `upstreamer run --workers N` overrides it |
+| `workers` | one per CPU the process may run on | worker threads. `upstreamer run --workers N` overrides it |
 | `listen.http` | `["0.0.0.0:80", "[::]:80"]` | addresses of plain HTTP sites and of the HTTP to HTTPS redirect |
 | `listen.https` | `["0.0.0.0:443", "[::]:443"]` | addresses of TLS sites: HTTPS on TCP, and HTTP/3 on the same UDP ports |
 | `http3` | `true` | serve HTTP/3 on every `https` address, for sites that do not turn it off |

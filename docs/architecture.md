@@ -255,10 +255,14 @@ Steps and logins:
 
 ## Threads and reload
 
-`runtime` runs one pinned thread per CPU in the process's affinity mask. Each thread runs a
-current-thread tokio runtime and binds its own `SO_REUSEPORT` socket per address. Connections,
-upstream pools, buffer and exchange pools, regex caches, the file catalog and the coarse clock
-belong to one core and are `!Send`. Cores share only immutable `Arc`s.
+`runtime` runs one thread per CPU in the process's affinity mask. Each runs a current-thread tokio
+runtime and binds its own `SO_REUSEPORT` socket per address. Connections, upstream pools, buffer and
+exchange pools, regex caches, the file catalog and the coarse clock belong to one core and are
+`!Send`. Cores share only immutable `Arc`s.
+
+On Epitaph each thread is pinned to its CPU. On Linux none is, because a pinned thread waits for
+whatever else runs on its CPU, even while another CPU is idle. Beside one busy program on two CPUs
+that takes the slowest answer in a hundred from 0.07 to 1.9 ms.
 
 The kernel picks the core of a new connection by a hash. With many short connections nothing would
 lead the cores back to even, and one of two would have nearly all of them at times. So a core that
