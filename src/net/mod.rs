@@ -1512,8 +1512,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(!sock.hung_up_or_readable(), "a quiet idle connection");
             drop(remote);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(sock.hung_up_or_readable(), "the peer closed");
+            let closed = async {
+                while !sock.hung_up_or_readable() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let told = tokio::time::timeout(Duration::from_secs(5), closed).await;
+            told.expect("the peer closed");
         });
     }
 
