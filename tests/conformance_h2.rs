@@ -494,7 +494,7 @@ async fn a_burst_of_requests_leaves_other_connections_a_turn() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("access.log");
     let port = Reserved::new();
-    let _proxy = Proxy::start_with(
+    let proxy = Proxy::start_with(
         json!([{
             "name": HOST,
             "hosts": [HOST],
@@ -519,8 +519,11 @@ async fn a_burst_of_requests_leaves_other_connections_a_turn() {
         .flat_map(|n| headers(1 + 2 * n, &fields, true))
         .collect();
     let lone = headers(1, &request("GET", "/other"), true);
+    // The proxy finds both waiting when it runs again, however late the second one is sent.
+    proxy.signal(libc::SIGSTOP);
     raw.send(&burst).await.unwrap();
     other.send(&lone).await.unwrap();
+    proxy.signal(libc::SIGCONT);
 
     let deadline = Instant::now() + PATIENCE;
     let lines = loop {
