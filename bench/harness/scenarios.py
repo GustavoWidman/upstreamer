@@ -91,7 +91,7 @@ MEDIUM = 64 << 10
 LARGE = 1 << 20
 STATIC_FILE = "small.html"
 LARGE_FILE = "large.html"
-# upstreamer's level, which it has no setting for. The servers that have one get the same.
+# Every server that has a setting for it compresses at this level.
 GZIP_LEVEL = 5
 IDLE = 10_000
 BUSY = 10_000

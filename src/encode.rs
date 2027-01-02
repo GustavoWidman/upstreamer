@@ -50,9 +50,22 @@ impl Encoding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// nginx's default too. The levels are zlib's: from 1, the fastest, to 9, the smallest bodies.
+pub(crate) const GZIP_LEVEL: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodingSet {
     order: [Option<Encoding>; 3],
+    pub gzip_level: u8,
+}
+
+impl Default for EncodingSet {
+    fn default() -> EncodingSet {
+        EncodingSet {
+            order: [None; 3],
+            gzip_level: GZIP_LEVEL,
+        }
+    }
 }
 
 impl EncodingSet {
@@ -66,6 +79,9 @@ impl EncodingSet {
             }
         }
         set
+    }
+    pub fn with_gzip_level(self, gzip_level: u8) -> EncodingSet {
+        EncodingSet { gzip_level, ..self }
     }
     pub fn is_empty(&self) -> bool {
         self.order[0].is_none()
@@ -202,6 +218,7 @@ fn compressible(content_type: &[u8]) -> bool {
 
 pub(crate) fn wrap(
     encoding: Encoding,
+    gzip_level: u8,
     body: Body,
     head: &mut ResponseHead,
     head_only: bool,
@@ -223,7 +240,7 @@ pub(crate) fn wrap(
         }));
     }
     let held = !matches!(body, Body::Empty | Body::Bytes(_));
-    let Some(mut encoder) = Encoder::take(encoding, held) else {
+    let Some(mut encoder) = Encoder::take(encoding, gzip_level, held) else {
         return body;
     };
     let body = match body {
@@ -241,12 +258,12 @@ pub(crate) fn wrap(
     body
 }
 
-pub(crate) fn whole(encoding: Encoding, body: &[u8]) -> Option<Bytes> {
-    Encoder::take(encoding, false)?.whole(body).ok()
+pub(crate) fn whole(encoding: Encoding, gzip_level: u8, body: &[u8]) -> Option<Bytes> {
+    Encoder::take(encoding, gzip_level, false)?.whole(body).ok()
 }
 
-pub(crate) fn stream(encoding: Encoding, body: Body) -> Option<Body> {
-    let encoder = Encoder::take(encoding, false)?;
+pub(crate) fn stream(encoding: Encoding, gzip_level: u8, body: Body) -> Option<Body> {
+    let encoder = Encoder::take(encoding, gzip_level, false)?;
     let inner = body;
     Some(Body::Encoded(Box::new(EncodedBody { inner, encoder })))
 }
@@ -295,7 +312,12 @@ thread_local! {
             live_gzip: 0,
         })
     };
-    static WHOLE: RefCell<Whole> = RefCell::new(Whole::new());
+    static WHOLE: RefCell<Whole> = const {
+        RefCell::new(Whole {
+            compressors: [const { None }; 9],
+            out: Vec::new(),
+        })
+    };
 }
 
 struct Idle {
@@ -306,7 +328,8 @@ struct Idle {
     live_gzip: usize,
 }
 
-const GZIP_LEVEL: u32 = 5;
+/// zlib-rs's level 1 leaves bodies a quarter larger than zlib's. Its level 2 matches zlib's 1.
+const LEAST_STREAM_LEVEL: u8 = 2;
 
 enum Codec {
     Zstd(CCtx<'static>),
@@ -316,8 +339,8 @@ enum Codec {
 
 /// A body that ends before its client has to get some of it is compressed in one call, by
 /// libdeflate. That takes less time than zlib-rs, which can stop for a flush and go on.
-#[derive(Default)]
 struct Gzip {
+    level: u8,
     gathered: Vec<u8>,
     stream: Option<Compress>,
 }
@@ -331,7 +354,8 @@ impl Gzip {
     }
 
     fn whole(&mut self, input: &[u8]) -> io::Result<Bytes> {
-        let compress = |body: &[u8]| WHOLE.with_borrow_mut(|whole| whole.gzip(body));
+        let level = self.level;
+        let compress = |body: &[u8]| WHOLE.with_borrow_mut(|whole| whole.gzip(level, body));
         if self.gathered.is_empty() {
             return compress(input);
         }
@@ -342,9 +366,11 @@ impl Gzip {
     fn run(&mut self, out: &mut BytesMut, input: &[u8], flush: FlushCompress) -> io::Result<()> {
         if self.stream.is_none() {
             let idle = IDLE.with_borrow_mut(|idle| idle.gzip.pop());
-            let fresh = || Compress::new_gzip(Compression::new(GZIP_LEVEL), 15);
+            let level = Compression::new(self.level.max(LEAST_STREAM_LEVEL).into());
+            let fresh = || Compress::new_gzip(level, 15);
             let stream = self.stream.insert(idle.unwrap_or_else(fresh));
             stream.reset();
+            stream.set_level(level).map_err(io::Error::other)?;
             let gathered = std::mem::take(&mut self.gathered);
             deflate(stream, out, &gathered, FlushCompress::None)?;
             keep(gathered);
@@ -393,26 +419,22 @@ fn keep(mut gathered: Vec<u8>) {
 }
 
 struct Whole {
-    compressor: Compressor,
+    /// One for each level from 1 to 9 that was used.
+    compressors: [Option<Compressor>; 9],
     out: Vec<u8>,
 }
 
 impl Whole {
-    fn new() -> Whole {
-        let level = CompressionLvl::new(GZIP_LEVEL as i32).expect("libdeflate has levels 0 to 12");
-        Whole {
-            compressor: Compressor::new(level),
-            out: Vec::new(),
-        }
-    }
-
-    fn gzip(&mut self, body: &[u8]) -> io::Result<Bytes> {
-        let most = self.compressor.gzip_compress_bound(body.len());
+    fn gzip(&mut self, level: u8, body: &[u8]) -> io::Result<Bytes> {
+        let compressor = self.compressors[usize::from(level) - 1].get_or_insert_with(|| {
+            let level = CompressionLvl::new(level.into());
+            Compressor::new(level.expect("libdeflate has levels 0 to 12"))
+        });
+        let most = compressor.gzip_compress_bound(body.len());
         if self.out.len() < most {
             self.out.resize(most, 0);
         }
-        let len = self
-            .compressor
+        let len = compressor
             .gzip_compress(body, &mut self.out)
             .map_err(io::Error::other)?;
         let bytes = Bytes::copy_from_slice(&self.out[..len]);
@@ -432,7 +454,7 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    fn take(encoding: Encoding, held: bool) -> Option<Encoder> {
+    fn take(encoding: Encoding, gzip_level: u8, held: bool) -> Option<Encoder> {
         let (codec, out) = IDLE.with_borrow_mut(|idle| {
             let taken = match encoding {
                 Encoding::Zstd if !held || idle.live_zstd < LIVE_ZSTD => match idle.zstd.pop() {
@@ -440,7 +462,12 @@ impl Encoder {
                     None => (Codec::Zstd(CCtx::try_create()?), BytesMut::new()),
                 },
                 Encoding::Gzip if !held || idle.live_gzip < LIVE_GZIP => {
-                    (Codec::Gzip(Gzip::default()), BytesMut::new())
+                    let gzip = Gzip {
+                        level: gzip_level,
+                        gathered: Vec::new(),
+                        stream: None,
+                    };
+                    (Codec::Gzip(gzip), BytesMut::new())
                 }
                 _ => return None,
             };
@@ -557,7 +584,9 @@ impl Encoder {
                         idle.zstd.push((cctx, out));
                     }
                 }
-                Codec::Gzip(Gzip { gathered, stream }) => {
+                Codec::Gzip(Gzip {
+                    gathered, stream, ..
+                }) => {
                     idle.live_gzip -= usize::from(self.held);
                     if let Some(stream) = stream
                         && idle.gzip.len() < IDLE_PER_CODING
@@ -661,6 +690,10 @@ mod tests {
     use zstd::zstd_safe::{DCtx, DParameter};
 
     use Encoding::{Br, Gzip, Zstd};
+
+    fn take(encoding: Encoding) -> Option<Encoder> {
+        Encoder::take(encoding, GZIP_LEVEL, true)
+    }
 
     #[test]
     fn encoding_set_keeps_order_and_drops_repeats() {
@@ -960,6 +993,7 @@ mod tests {
         );
         let body = wrap(
             Gzip,
+            GZIP_LEVEL,
             Body::Bytes(Bytes::from(vec![b'a'; 2048])),
             &mut head,
             false,
@@ -986,6 +1020,7 @@ mod tests {
         let mut head = response(200, &[("Content-Type", "text/html"), ("ETag", "W/\"v1\"")]);
         let body = wrap(
             Zstd,
+            GZIP_LEVEL,
             Body::Bytes(Bytes::from_static(b"hello")),
             &mut head,
             false,
@@ -1006,6 +1041,7 @@ mod tests {
         );
         let body = wrap(
             Br,
+            GZIP_LEVEL,
             Body::Bytes(Bytes::from_static(b"hello")),
             &mut head,
             false,
@@ -1022,6 +1058,7 @@ mod tests {
             let mut head = response(200, &[("Content-Type", "text/html"), ("ETag", "\"v1\"")]);
             let _ = wrap(
                 encoding,
+                GZIP_LEVEL,
                 Body::Bytes(Bytes::from_static(b"hello")),
                 &mut head,
                 false,
@@ -1047,6 +1084,7 @@ mod tests {
         );
         let body = wrap(
             Gzip,
+            GZIP_LEVEL,
             Body::Bytes(Bytes::from(vec![b'a'; 2048])),
             &mut head,
             true,
@@ -1185,7 +1223,7 @@ mod tests {
     #[test]
     fn every_chunk_of_a_slow_stream_decodes_before_the_next_is_fed() {
         for encoding in [Zstd, Gzip] {
-            let mut encoder = Encoder::take(encoding, true).unwrap();
+            let mut encoder = take(encoding).unwrap();
             let mut decoder = Decoder::new(encoding);
             let mut wire = Vec::new();
             for i in 0..200 {
@@ -1262,7 +1300,7 @@ mod tests {
                 } else {
                     &input[..]
                 };
-                let mut encoder = Encoder::take(encoding, true).unwrap();
+                let mut encoder = take(encoding).unwrap();
                 let mut wire = Vec::new();
                 for piece in source.chunks(size) {
                     wire.extend_from_slice(&flushed(&mut encoder, piece));
@@ -1291,7 +1329,7 @@ mod tests {
     fn a_gzip_body_decodes_wherever_its_first_flush_falls() {
         let input = text(300_000, 9);
         for first in [0, 1, 7, 18, usize::MAX] {
-            let mut encoder = Encoder::take(Gzip, true).unwrap();
+            let mut encoder = take(Gzip).unwrap();
             let mut wire = Vec::new();
             for (i, piece) in input.chunks(16 * 1024).enumerate() {
                 encoder.take_in(piece).unwrap();
@@ -1308,13 +1346,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_higher_gzip_level_makes_a_smaller_body() {
+        let input = text(100_000, 3);
+        let sizes = |flushed: bool| {
+            [1, 5, 9].map(|level| {
+                let mut encoder = Encoder::take(Gzip, level, true).unwrap();
+                let mut wire = Vec::new();
+                encoder.take_in(&input[..50_000]).unwrap();
+                if flushed {
+                    wire.extend_from_slice(&encoder.flush().unwrap());
+                }
+                encoder.take_in(&input[50_000..]).unwrap();
+                wire.extend_from_slice(&encoder.finish().unwrap());
+                let mut decoder = Decoder::new(Gzip);
+                assert!(decoder.feed(&wire) == input, "level {level}");
+                assert!(decoder.ended(), "level {level}");
+                wire.len()
+            })
+        };
+        for flushed in [false, true] {
+            let first = sizes(flushed);
+            assert!(first[0] > first[1] && first[1] > first[2], "{first:?}");
+            assert_eq!(sizes(flushed), first, "a used compressor keeps no level");
+        }
+    }
+
     #[tokio::test]
     async fn a_page_that_is_all_there_makes_one_chunk() {
         use crate::runtime::testing;
         let core = testing::core(&testing::generation(1, &[]));
         for encoding in [Zstd, Gzip] {
             let page = text(100_000, 5);
-            let encoder = Encoder::take(encoding, true).unwrap();
+            let encoder = take(encoding).unwrap();
             let mut body = Body::Encoded(Box::new(EncodedBody {
                 inner: Body::Cached(Bytes::from(page.clone())),
                 encoder,
@@ -1331,7 +1395,7 @@ mod tests {
     #[test]
     fn zstd_window_fits_the_http_decoder_limit() {
         let input = text(24 << 20, 3);
-        let mut encoder = Encoder::take(Zstd, true).unwrap();
+        let mut encoder = take(Zstd).unwrap();
         let mut decoder = Decoder::new(Zstd);
         let mut decoded = 0;
         for piece in input.chunks(256 * 1024) {
@@ -1346,7 +1410,7 @@ mod tests {
     fn whole_bodies_are_single_complete_streams() {
         for encoding in [Zstd, Gzip] {
             for input in [&b""[..], b"x", &text(100_000, 1)] {
-                let encoded = Encoder::take(encoding, true).unwrap().whole(input).unwrap();
+                let encoded = take(encoding).unwrap().whole(input).unwrap();
                 let mut decoder = Decoder::new(encoding);
                 assert_eq!(
                     decoder.feed(&encoded),
@@ -1363,13 +1427,11 @@ mod tests {
     fn compressors_in_use_are_bounded_per_core() {
         for (encoding, most) in [(Zstd, LIVE_ZSTD), (Gzip, LIVE_GZIP)] {
             let mut live: Vec<Encoder> = (0..most)
-                .map(|i| {
-                    Encoder::take(encoding, true).unwrap_or_else(|| panic!("{encoding:?} {i}"))
-                })
+                .map(|i| take(encoding).unwrap_or_else(|| panic!("{encoding:?} {i}")))
                 .collect();
-            assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
-            drop(stream(encoding, Body::Empty).expect("a compressor"));
-            assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
+            assert!(take(encoding).is_none(), "{encoding:?}");
+            drop(stream(encoding, GZIP_LEVEL, Body::Empty).expect("a compressor"));
+            assert!(take(encoding).is_none(), "{encoding:?}");
 
             let streamed = || {
                 Body::Encoded(Box::new(EncodedBody {
@@ -1383,7 +1445,7 @@ mod tests {
                 }))
             };
             let mut head = html();
-            let _as_it_was = wrap(encoding, streamed(), &mut head, false);
+            let _as_it_was = wrap(encoding, GZIP_LEVEL, streamed(), &mut head, false);
             let names: Vec<&[u8]> = head.fields.live().map(|(name, ..)| name).collect();
             assert_eq!(
                 names,
@@ -1391,7 +1453,7 @@ mod tests {
                 "{encoding:?}: the head is as it was"
             );
             let in_memory = Body::Bytes(Bytes::from(text(4096, 1)));
-            let _compressed = wrap(encoding, in_memory, &mut head, false);
+            let _compressed = wrap(encoding, GZIP_LEVEL, in_memory, &mut head, false);
             assert_eq!(
                 head.fields.get(Known::ContentEncoding),
                 Some(encoding.token()),
@@ -1399,15 +1461,13 @@ mod tests {
             );
 
             live.pop();
-            let after_a_drop = Encoder::take(encoding, true).expect("a dropped one makes room");
-            assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
+            let after_a_drop = take(encoding).expect("a dropped one makes room");
+            assert!(take(encoding).is_none(), "{encoding:?}");
             let mut ended = live.pop().unwrap();
             ended.finish().unwrap();
-            let after_an_end = Encoder::take(encoding, true).expect("a finished one makes room");
+            let after_an_end = take(encoding).expect("a finished one makes room");
             drop((live, ended, after_a_drop, after_an_end));
-            let all: Vec<Encoder> = (0..=most)
-                .filter_map(|_| Encoder::take(encoding, true))
-                .collect();
+            let all: Vec<Encoder> = (0..=most).filter_map(|_| take(encoding)).collect();
             assert_eq!(
                 all.len(),
                 most,
@@ -1419,16 +1479,13 @@ mod tests {
     #[test]
     fn a_reused_compressor_starts_a_fresh_stream() {
         for encoding in [Zstd, Gzip] {
-            let mut abandoned = Encoder::take(encoding, true).unwrap();
+            let mut abandoned = take(encoding).unwrap();
             abandoned.take_in(&text(50_000, 9)).unwrap();
             drop(abandoned);
-            let finished = Encoder::take(encoding, true)
-                .unwrap()
-                .whole(&text(5000, 4))
-                .unwrap();
+            let finished = take(encoding).unwrap().whole(&text(5000, 4)).unwrap();
             assert!(!finished.is_empty());
             for round in 0..3 {
-                let mut encoder = Encoder::take(encoding, true).unwrap();
+                let mut encoder = take(encoding).unwrap();
                 let mut decoder = Decoder::new(encoding);
                 for i in 0..5 {
                     let chunk = flushed(&mut encoder, &event(i));

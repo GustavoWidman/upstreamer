@@ -81,7 +81,7 @@ def _feature_routes(ctx: Context) -> list[dict]:
         assert isinstance(proxy, dict), "health checks need a balanced proxy"
         proxy["health"] = {"active": {"path": HEALTH_PATH, "interval": f"{HEALTH_INTERVAL_S}s"}}
     if Feature.GZIP in features:
-        routes.append({"encode": ["gzip"]})
+        routes.append({"encode": [{"gzip": ctx.gzip_level} if ctx.gzip_level else "gzip"]})
     routes.append({"proxy": proxy})
     return routes
 
@@ -221,7 +221,7 @@ def server() -> Server:
             f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
             f"cache-gzip: {ENCODE}",
             "websocket: no setting; a proxy step passes an upgrade on by itself",
-            f"gzip: the same encode step without the cache; it compresses at level {GZIP_LEVEL}, which no setting changes",
+            f"gzip: the same encode step without the cache, at level {GZIP_LEVEL} (default 1)",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
         access_log_tuning=("accessLog on the site, in the one format it has: a JSON object for each request",),

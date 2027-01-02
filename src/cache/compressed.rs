@@ -21,7 +21,7 @@ pub(crate) struct Original {
 }
 
 impl Original {
-    pub fn compressed(&self, coding: Encoding, body: &Body) -> Option<Body> {
+    pub fn compressed(&self, coding: Encoding, gzip_level: u8, body: &Body) -> Option<Body> {
         let store = &self.cache.shared.store;
         let mut key = [0; KEY];
         key[..16].copy_from_slice(&self.object.body_name());
@@ -41,12 +41,12 @@ impl Original {
         };
         match body {
             Body::Bytes(body) => {
-                let copy = encode::whole(coding, body)?;
+                let copy = encode::whole(coding, gzip_level, body)?;
                 self.keep(guard, &copy);
                 Some(pieces(copy))
             }
             _ => {
-                self.compress_beside(coding, guard);
+                self.compress_beside(coding, gzip_level, guard);
                 None
             }
         }
@@ -58,11 +58,11 @@ impl Original {
         }
     }
 
-    fn compress_beside(&self, coding: Encoding, mut guard: FillGuard<Freshness>) {
+    fn compress_beside(&self, coding: Encoding, gzip_level: u8, mut guard: FillGuard<Freshness>) {
         let Some(place) = Background::copy() else {
             return;
         };
-        let Some(mut body) = encode::stream(coding, whole(&self.object)) else {
+        let Some(mut body) = encode::stream(coding, gzip_level, whole(&self.object)) else {
             return;
         };
         if !guard.head(&[], *self.object.meta(), None) {
