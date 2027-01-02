@@ -14,8 +14,11 @@ export DEBIAN_FRONTEND=noninteractive
 hostnamectl set-hostname "$name"
 grep -qw "$name" /etc/hosts || echo "127.0.1.1 $name" >> /etc/hosts
 
-systemctl list-unit-files --type=timer --no-legend --plain | awk '$2 != "masked" {print $1}' \
-  | grep -v '@\.timer$' | xargs -r systemctl mask --now
+# A timer whose file the provider put into /etc cannot be masked.
+for timer in $(systemctl list-unit-files --type=timer --no-legend --plain \
+  | awk '$2 != "masked" && $1 !~ /@\.timer$/ {print $1}'); do
+  systemctl mask --now "$timer" 2> /dev/null || systemctl disable --now "$timer"
+done
 for unit in unattended-upgrades irqbalance snapd.socket snapd fwupd multipathd.socket multipathd; do
   if systemctl cat "$unit" > /dev/null 2>&1; then systemctl mask --now "$unit"; fi
 done
