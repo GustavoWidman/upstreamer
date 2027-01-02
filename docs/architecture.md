@@ -317,8 +317,12 @@ rest of the request's body as an `Upload` in the response's body, since the clie
 belongs to the protocol driver. The driver takes it out and runs both directions in the one task
 of the request (`http2::alongside`; over HTTP/1.1, where they share a socket,
 `proto::h1::duplex`). Neither holds more than a piece and what the windows allow: 256 KiB of a
-response per stream. The connection's own window is given back as bytes arrive, so a client that
-reads slowly holds up its own stream and no other.
+response per stream, which the origin may refill once the client has been sent what came. While a
+core has more than 128 exchanges open with HTTP/2 origins it is 64 KiB, about what a client that
+does not read costs with an HTTP/1.1 origin (`client::Crowd`). An origin learns of it before the
+next request, since it may have sent all that its windows allow before it reads anything. The
+connection's own window is given back as bytes arrive, so a client that reads slowly holds up its
+own stream and no other.
 
 The kernel finds connections whose origin is gone without a word (TCP keepalive and
 TCP_USER_TIMEOUT). No PING is sent, since gRPC servers close connections that send many. A

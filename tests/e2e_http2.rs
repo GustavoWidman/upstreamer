@@ -505,6 +505,79 @@ fn a_client_that_does_not_read_holds_the_origin_back() {
     });
 }
 
+/// In MiB, where there is a /proc to read it from.
+fn resident(proxy: &Proxy) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).ok()?;
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let kib = line?.split_whitespace().next()?;
+    Some(kib.parse::<usize>().ok()? >> 10)
+}
+
+#[test]
+fn many_clients_that_stop_reading_hold_little_each_and_can_read_on() {
+    const CLIENTS: usize = 2;
+    const DOWNLOADS: usize = 225;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = sent.clone();
+    let body = Bytes::from(payload(400 << 10));
+    let whole = body.clone();
+    let origin = Server::start(move |_, mut respond: SendResponse<Bytes>| {
+        let (sent, body) = (counted.clone(), body.clone());
+        async move {
+            let mut stream = respond.send_response(Response::new(()), false).unwrap();
+            for at in (0..body.len()).step_by(16 << 10) {
+                let piece = body.slice(at..body.len().min(at + (16 << 10)));
+                sent.fetch_add(piece.len(), Ordering::SeqCst);
+                if send(&mut stream, piece).await.is_err() {
+                    return;
+                }
+            }
+            let _ = stream.send_data(Bytes::new(), true);
+        }
+    });
+    let front = Front::to(origin.addr, json!({}));
+    run(async {
+        assert_eq!(front.h2().await.get("/").await.unwrap().body, whole);
+        let idle = resident(&front.proxy);
+        let mut clients = Vec::new();
+        let mut unread = Vec::new();
+        for _ in 0..CLIENTS {
+            let mut client = front.h2().await;
+            for _ in 0..DOWNLOADS {
+                let response = client.start_get("/").await.unwrap();
+                unread.push(response);
+            }
+            clients.push(client);
+        }
+        let mut before = 0;
+        // Until the origin has sent all that it may.
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match sent.load(Ordering::SeqCst) {
+                now if now == before => break,
+                now => before = now,
+            }
+        }
+        if let (Some(idle), Some(held)) = (idle, resident(&front.proxy)) {
+            let grown = held - idle;
+            assert!(
+                grown < 90,
+                "{grown} MiB for {} downloads",
+                CLIENTS * DOWNLOADS
+            );
+        }
+
+        let mut reading = tokio::task::JoinSet::new();
+        for response in unread {
+            reading.spawn(response);
+        }
+        while let Some(response) = reading.join_next().await {
+            let body = response.unwrap().unwrap().body;
+            assert!(body == whole, "{} bytes", body.len());
+        }
+    });
+}
+
 #[test]
 fn a_head_request_and_statuses_without_content_have_no_body() {
     let origin = Server::start(

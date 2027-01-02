@@ -40,7 +40,7 @@ impl Connection {
         T: 'static,
     {
         let conn = Rc::new(Connection {
-            engine: RefCell::new(Client::new(max_head, changed)),
+            engine: RefCell::new(Client::new(max_head, changed, core.crowd.clone())),
             driver: Cell::new(None),
             used: Cell::new(false),
             idle_since: Cell::new(Instant::now()),

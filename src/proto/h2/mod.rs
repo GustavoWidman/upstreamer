@@ -9,7 +9,7 @@ mod wake;
 
 #[cfg(test)]
 pub(crate) use client::lines;
-pub(crate) use client::{Answer, Broken, Expect, put_line};
+pub(crate) use client::{Answer, Broken, Crowd, Expect, put_line};
 pub(crate) use origin::{Connection, OriginStream};
 pub(crate) use task::trim as trim_tasks;
 
