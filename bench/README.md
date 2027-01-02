@@ -121,8 +121,17 @@ and CPU n+24 is the SMT sibling of CPU n.
 | `wide` | 6-9 | 1-5, 25-29 | 12-23, 36-47 | 0, 24 |
 | `single` | 6 | 1-5, 25-29 | 12-23, 36-47 | 0, 24 |
 
-The proxy runs one thread per core. The siblings of its cores and the rest of
-its group stay idle, so no other role uses its L3 cache.
+`bench-epyc-7313p` is the same with one AMD EPYC 7313P: 16 cores in four groups
+of four (0-3, 4-7, 8-11, 12-15), and CPU n+16 is the SMT sibling of CPU n.
+
+| Profile | proxy | origin | load generator | harness |
+|---|---|---|---|---|
+| `fleet` | 4, 5 | 1-3, 17-19 | 8-15, 24-31 | 0, 16 |
+| `wide` | 4-7 | 1-3, 17-19 | 8-15, 24-31 | 0, 16 |
+| `single` | 4 | 1-3, 17-19 | 8-15, 24-31 | 0, 16 |
+
+On both the proxy runs one thread per core. The siblings of its cores and the
+rest of its group stay idle, so no other role uses its L3 cache.
 
 The origin (`bench/origin`) is a small server for HTTP/1.1 and cleartext
 HTTP/2: one thread per vCPU, each with its own `SO_REUSEPORT` listener per

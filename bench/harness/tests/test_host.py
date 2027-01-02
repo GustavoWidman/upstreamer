@@ -35,13 +35,14 @@ class Layouts(unittest.TestCase):
                 self.assertEqual(len(cpus), len(set(cpus)), f"{name} {p.name}")
                 self.assertFalse(set(p.sink) & set(p.loadgen + p.harness), f"{name} {p.name}")
 
-    def test_the_epyc_layouts_fit_24_cores_numbered_first_threads_first(self):
-        cpu = machine(self.root(), 24, 2)
-        for p in topology.EPYC:
-            self.assertEqual(topology.misplaced(p, cpu), [])
+    def test_the_epyc_layouts_fit_cores_numbered_first_threads_first(self):
+        for cores, layouts in ((24, topology.EPYC_7443P), (16, topology.EPYC_7313P)):
+            cpu = machine(self.root(), cores, 2)
+            for p in layouts:
+                self.assertEqual(topology.misplaced(p, cpu), [], f"{cores} cores, {p.name}")
 
     def test_a_machine_numbered_another_way_or_smaller_is_refused(self):
-        fleet = topology.EPYC[0]
+        fleet = topology.EPYC_7443P[0]
         paired = topology.misplaced(fleet, machine(self.root(), 24, 2, "paired"))
         self.assertIn("proxy CPU 6 shares its core with CPU 7 of the proxy", paired)
         small = topology.misplaced(fleet, machine(self.root(), 16, 2))
@@ -50,7 +51,8 @@ class Layouts(unittest.TestCase):
 
     def test_cpus_for_a_reader(self):
         self.assertEqual(topology.cpuranges((6, 7)), "6, 7")
-        self.assertEqual(topology.cpuranges(topology.EPYC[0].origin), "1-5, 25-29")
+        self.assertEqual(topology.cpuranges(topology.EPYC_7443P[0].origin), "1-5, 25-29")
+        self.assertEqual(topology.cpuranges(topology.EPYC_7313P[0].loadgen), "8-15, 24-31")
 
     def test_the_page_describes_the_machine_the_runs_were_on(self):
         host = {"hostname": "bench-epyc-7443p", "kernel": "6.8.0-90-generic", "system": "Ubuntu 24.04.4 LTS"}

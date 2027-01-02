@@ -27,6 +27,9 @@ CPU n+24 is the SMT sibling of CPU n. The proxy gets one thread on each of its
 cores, and the rest of its group stays idle, so no other role uses its cache.
 The origin has the first group less the harness's core, the load generator the
 last two groups.
+
+bench-epyc-7313p is the same with 16 cores in four groups of four (0-3, 4-7,
+8-11, 12-15), and CPU n+16 the SMT sibling of CPU n.
 """
 
 import os
@@ -185,40 +188,32 @@ DESKTOP = (
     ),
 )
 
-_EPYC_HARNESS = (0, 24)
-_EPYC_ORIGIN = (*range(1, 6), *range(25, 30))
-_EPYC_LOADGEN = (*range(12, 24), *range(36, 48))
-_EPYC_SINK = (*range(1, 12), *range(25, 36))
+def _epyc(cores: int, group: int) -> tuple[Profile, ...]:
+    """The layouts of a one-socket EPYC whose cores share an L3 cache in groups, and whose SMT
+    siblings are numbered after all of its cores."""
+    def both(first: int, end: int) -> tuple[int, ...]:
+        return (*range(first, end), *range(first + cores, end + cores))
 
-EPYC = (
-    Profile(
-        "fleet",
-        proxy=(6, 7),
-        origin=_EPYC_ORIGIN,
-        loadgen=_EPYC_LOADGEN,
-        harness=_EPYC_HARNESS,
-        sink=_EPYC_SINK,
-        description="proxy on 2 cores, one thread each, like the 2-core production hosts",
-    ),
-    Profile(
-        "wide",
-        proxy=(6, 7, 8, 9),
-        origin=_EPYC_ORIGIN,
-        loadgen=_EPYC_LOADGEN,
-        harness=_EPYC_HARNESS,
-        sink=_EPYC_SINK,
-        description="proxy on 4 cores, one thread each",
-    ),
-    Profile(
-        "single",
-        proxy=(6,),
-        origin=_EPYC_ORIGIN,
-        loadgen=_EPYC_LOADGEN,
-        harness=_EPYC_HARNESS,
-        sink=_EPYC_SINK,
-        description="proxy on 1 core; used by the sensitivity check only",
-    ),
-)
+    def layout(name: str, workers: int, description: str) -> Profile:
+        return Profile(
+            name,
+            proxy=tuple(range(group, group + workers)),
+            origin=both(1, group),
+            loadgen=both(2 * group, cores),
+            harness=both(0, 1),
+            sink=both(1, 2 * group),
+            description=description,
+        )
+
+    return (
+        layout("fleet", 2, "proxy on 2 cores, one thread each, like the 2-core production hosts"),
+        layout("wide", 4, "proxy on 4 cores, one thread each"),
+        layout("single", 1, "proxy on 1 core; used by the sensitivity check only"),
+    )
+
+
+EPYC_7443P = _epyc(cores=24, group=6)
+EPYC_7313P = _epyc(cores=16, group=4)
 
 MACHINES = {
     "desktop-nixos": Machine(
@@ -229,13 +224,22 @@ MACHINES = {
               "siblings stay idle. The harness runs on CPUs 0 and 1.",
     ),
     "bench-epyc-7443p": Machine(
-        EPYC,
+        EPYC_7443P,
         is_a="a rented, bare-metal AMD EPYC 7443P",
         cpus="Its 24 cores are CPUs 0-23, in four groups of six that share an L3 cache each, and CPUs 24-47 are their "
              "SMT siblings in the same order.",
         roles="The proxy gets two cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
               "siblings and the other four cores of their group stay idle, so nothing else uses the proxy's L3 cache. "
               "The harness runs on CPUs 0 and 24.",
+    ),
+    "bench-epyc-7313p": Machine(
+        EPYC_7313P,
+        is_a="a rented, bare-metal AMD EPYC 7313P",
+        cpus="Its 16 cores are CPUs 0-15, in four groups of four that share an L3 cache each, and CPUs 16-31 are "
+             "their SMT siblings in the same order.",
+        roles="The proxy gets two cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
+              "siblings and the other two cores of their group stay idle, so nothing else uses the proxy's L3 cache. "
+              "The harness runs on CPUs 0 and 16.",
     ),
 }
 PROFILES = {p.name: p for p in (MACHINES[socket.gethostname()].layouts if socket.gethostname() in MACHINES else LAB)}
