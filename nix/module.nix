@@ -627,7 +627,7 @@
               self.packages.${pkgs.stdenv.hostPlatform.system}.epitaph
             else
               self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          defaultText = lib.literalExpression "upstreamer.packages.\${system}.default, .kubernetes when `kubernetes.enable` is set, or .epitaph in the system that `boot.epitaph.enable` adds for Epitaph's kernel";
+          defaultText = lib.literalExpression "upstreamer.packages.\${system}.default, .kubernetes when `kubernetes.enable` is set, or .epitaph when `boot.epitaph.compiled.enable` is set";
           description = ''
             The upstreamer package (also runs `upstreamer check` at build time). A switch to a
             configuration with another package does not restart the proxy: the new program takes
