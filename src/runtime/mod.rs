@@ -359,6 +359,8 @@ pub(crate) struct Core {
     pub forwards: metrics::Forwards,
     pub pipes: Pipes,
     pub datagrams: RefCell<crate::net::Batch>,
+    #[cfg(target_os = "linux")]
+    pub parted: crate::net::udp::Parted,
     pub draining: Cell<bool>,
     drain_started: Notify,
     pub keep_alive: Cell<bool>,
@@ -398,6 +400,8 @@ impl Core {
             forwards: metrics::Forwards::default(),
             pipes: Default::default(),
             datagrams: RefCell::default(),
+            #[cfg(target_os = "linux")]
+            parted: Default::default(),
             draining: Cell::new(false),
             rested: Cell::new(0),
             drain_started: Notify::new(),
@@ -672,6 +676,8 @@ impl Core {
     /// connections rested it collects at once, without the delay, because those pages are known to
     /// be unused.
     fn release_unused(&self) {
+        #[cfg(target_os = "linux")]
+        self.parted.trim();
         let released = self.bufs.trim()
             + crate::net::trim_pools()
             + self.exchanges.trim()

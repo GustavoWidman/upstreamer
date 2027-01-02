@@ -1,8 +1,12 @@
 //! Sockets whose datagrams go on to another socket, many with one system call.
 
 use super::cvt;
+#[cfg(target_os = "linux")]
+use crate::spare::Spare;
 use smallvec::SmallVec;
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
@@ -35,6 +39,8 @@ pub(crate) struct Datagrams {
     listens: bool,
     /// Whether the device behind it takes runs.
     runs: Cell<bool>,
+    #[cfg(target_os = "linux")]
+    v6: bool,
 }
 
 /// What became of messages that were passed on.
@@ -68,7 +74,11 @@ impl Datagrams {
     /// Opens a socket that sends to `addr` and hears from it alone.
     #[cfg(any(test, not(target_os = "epitaph")))]
     pub fn connected(addr: SocketAddr, buffer: usize) -> io::Result<Datagrams> {
-        Datagrams::new(connect(addr, buffer)?, false)
+        Ok(Datagrams {
+            #[cfg(target_os = "linux")]
+            v6: addr.is_ipv6(),
+            ..Datagrams::new(connect(addr, buffer)?, false)?
+        })
     }
 
     #[cfg(target_os = "epitaph")]
@@ -92,7 +102,43 @@ impl Datagrams {
             fd,
             listens,
             runs: Cell::new(runs),
+            #[cfg(target_os = "linux")]
+            v6: false,
         })
+    }
+
+    /// Parts the socket from its origin. It gives up its port with that, so nothing reaches it.
+    #[cfg(target_os = "linux")]
+    fn part(&self) -> io::Result<()> {
+        // SAFETY: an address is plain data, and the kernel reads no more of this one than its
+        // family.
+        unsafe {
+            let mut nobody: libc::sockaddr = std::mem::zeroed();
+            nobody.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+            let len = size_of::<libc::sockaddr>() as libc::socklen_t;
+            cvt(libc::connect(self.fd.get_ref().as_raw_fd(), &raw const nobody, len) as isize)?;
+        }
+        Ok(())
+    }
+
+    /// Connects a parted socket to `addr`, from another port. Says whether it is as good as new.
+    #[cfg(target_os = "linux")]
+    fn connect_again(&self, addr: SocketAddr) -> bool {
+        if socket2::SockRef::from(&self.fd)
+            .connect(&addr.into())
+            .is_err()
+        {
+            return false;
+        }
+        // Nothing was sent to `addr` yet, so what is there came before the socket was parted.
+        let (fd, mut byte) = (self.fd.get_ref().as_raw_fd(), 0u8);
+        // SAFETY: `byte` has room for the one byte asked for.
+        while unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) } >= 0
+            || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock
+        {}
+        // Tokio keeps in mind that an origin has refused.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        self.poll_refused(&mut cx).is_pending()
     }
 
     /// Fills `batch` with what has arrived, and says how many messages that is.
@@ -269,6 +315,41 @@ impl Datagrams {
         // SAFETY: every header points at a name, at parts and at a control message that outlive
         // the call, and the kernel only reads through them.
         unsafe { send(self.fd.get_ref(), &mut headers) }
+    }
+}
+
+/// Sockets whose sessions are over, for the next ones. To open and to close one takes the kernel
+/// longer than all else that it does for a client with one question, and what it does after a close
+/// holds up the clients that come then.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct Parted {
+    v4: RefCell<Spare<Datagrams>>,
+    v6: RefCell<Spare<Datagrams>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Parted {
+    const MOST: usize = 64;
+
+    fn of(&self, v6: bool) -> &RefCell<Spare<Datagrams>> {
+        if v6 { &self.v6 } else { &self.v4 }
+    }
+
+    pub fn keep(&self, socket: Datagrams) {
+        let mut spare = self.of(socket.v6).borrow_mut();
+        if spare.len() < Self::MOST && socket.part().is_ok() {
+            spare.push(socket);
+        }
+    }
+
+    pub fn connected(&self, addr: SocketAddr) -> Option<Datagrams> {
+        let socket = self.of(addr.is_ipv6()).borrow_mut().pop()?;
+        socket.connect_again(addr).then_some(socket)
+    }
+
+    pub fn trim(&self) -> usize {
+        self.v4.borrow_mut().trim_with(drop) + self.v6.borrow_mut().trim_with(drop)
     }
 }
 
@@ -958,6 +1039,67 @@ mod tests {
         let mut got = [0; 8];
         assert_eq!(there.recv(&mut got).unwrap(), 3);
         assert_eq!(&got[..3], b"two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_parted_socket_hears_nothing_of_its_last_origin() {
+        for ip in ["127.0.0.1:0", "[::1]:0"] {
+            let origin = || {
+                let origin = UdpSocket::bind(ip).unwrap();
+                origin
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let at = origin.local_addr().unwrap();
+                (origin, at)
+            };
+            let ((first, at_first), (second, at_second)) = (origin(), origin());
+            let asks = |socket: &Datagrams, origin: &UdpSocket| {
+                let sent = socket.send([(&b"question"[..], 8)].into_iter(), None);
+                assert_eq!(sent, Sent::default());
+                origin.recv_from(&mut [0; 16]).unwrap().1
+            };
+            let parted = Parted::default();
+            assert!(parted.connected(at_first).is_none());
+            let socket = Datagrams::connected(at_first, 1 << 20).unwrap();
+            let fd = socket.fd.get_ref().as_raw_fd();
+            let from = asks(&socket, &first);
+            first.send_to(b"in the queue", from).unwrap();
+            parted.keep(socket);
+            first.send_to(b"too late", from).unwrap();
+
+            let socket = parted.connected(at_second).unwrap();
+            assert_eq!(socket.fd.get_ref().as_raw_fd(), fd);
+            let from = asks(&socket, &second);
+            first.send_to(b"much too late", from).unwrap();
+            second.send_to(b"answer", from).unwrap();
+            let mut batch = Batch::default();
+            let receive = poll_fn(|cx| socket.poll_recv(cx, &mut batch));
+            let received = tokio::time::timeout(Duration::from_secs(5), receive).await;
+            assert_eq!(received.unwrap().unwrap(), 1);
+            assert_eq!(batch.len(0..1), 6, "the answer of the second alone");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_that_was_refused_is_not_used_again() {
+        let gone = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = Datagrams::connected(gone, 1 << 20).unwrap();
+        socket.send([(&b"question"[..], 8)].into_iter(), None);
+        let mut batch = Batch::default();
+        let refused = poll_fn(|cx| socket.poll_recv(cx, &mut batch)).await;
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        let parted = Parted::default();
+        parted.keep(socket);
+        assert!(parted.connected(origin.local_addr().unwrap()).is_none());
     }
 
     #[tokio::test]
