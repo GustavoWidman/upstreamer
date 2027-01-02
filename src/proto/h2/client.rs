@@ -10,16 +10,55 @@ use crate::proto::head::{self, Limits, Wire};
 use crate::proto::trailers::Trailers;
 use crate::proto::{framing_alias, parse_length};
 use bytes::Bytes;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use tokio::sync::Notify;
 
-pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
+const STREAM_WINDOW: u32 = 256 * 1024;
+const LEAN_WINDOW: u32 = 64 * 1024;
+const CROWD: usize = 128;
 // The heads of requests and the replies to an origin that reads none of them stop here. Bodies stop
 // at `OUT_HIGH`: an origin that waits for its own output to be read must not find this side waiting
 // for the same.
 const OUT_FULL: usize = 4 * OUT_HIGH;
+
+/// The exchanges that a core has open with HTTP/2 origins. Past `CROWD` of them, each origin may
+/// send less of a response ahead of the client.
+#[derive(Default)]
+pub(crate) struct Crowd {
+    open: Cell<usize>,
+    most: Cell<usize>,
+    lean: Cell<bool>,
+}
+
+impl Crowd {
+    fn enter(&self) {
+        let open = self.open.get() + 1;
+        self.open.set(open);
+        self.most.set(self.most.get().max(open));
+        self.lean.set(self.lean.get() || open > CROWD);
+    }
+
+    fn leave(&self) {
+        self.open.set(self.open.get() - 1);
+    }
+
+    /// Called once a second, so that a load near the limit does not change the windows all the time.
+    pub fn tick(&self) {
+        if self.most.replace(self.open.get()) <= CROWD / 2 {
+            self.lean.set(false);
+        }
+    }
+
+    fn window(&self) -> u32 {
+        match self.lean.get() {
+            true => LEAN_WINDOW,
+            false => STREAM_WINDOW,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -73,8 +112,11 @@ struct Stream {
     length: Option<u64>,
     remaining: Option<u64>,
     recv: Inbox,
+    /// What is left of `STREAM_WINDOW`, also where the origin was told of a smaller one.
     recv_window: i64,
     recv_unacked: u32,
+    /// The length of the piece that the client is being sent.
+    lent: u32,
     trailers: Option<Box<Fields>>,
     send_window: i64,
     send_end: bool,
@@ -126,12 +168,14 @@ pub(super) struct Client {
     send_window: i64,
     peer_window: i64,
     recv_unacked: u32,
+    crowd: Rc<Crowd>,
+    window: u32,
     waiting: VecDeque<u32>,
     heard: u64,
 }
 
 impl Client {
-    pub fn new(max_head: usize, changed: Rc<Notify>) -> Client {
+    pub fn new(max_head: usize, changed: Rc<Notify>, crowd: Rc<Crowd>) -> Client {
         let mut out = Outbox::default();
         out.buf.extend_from_slice(frame::PREFACE);
         frame::put_settings(
@@ -164,6 +208,8 @@ impl Client {
             send_window: DEFAULT_WINDOW,
             peer_window: DEFAULT_WINDOW,
             recv_unacked: 0,
+            crowd,
+            window: STREAM_WINDOW,
             waiting: VecDeque::new(),
             heard: 0,
         }
@@ -561,6 +607,29 @@ impl Client {
         Ok(())
     }
 
+    fn resize(&mut self) {
+        let window = self.crowd.window();
+        if window == self.window {
+            return;
+        }
+        let setting = (frame::SETTINGS_INITIAL_WINDOW_SIZE, window);
+        frame::put_settings(&mut self.out.buf, &[setting]);
+        self.window = window;
+        // What was too little to give back of a large window can be all of a small one.
+        for at in 0..self.open.len() {
+            self.give_back(self.open[at].1);
+        }
+    }
+
+    fn give_back(&mut self, slot: u32) {
+        let stream = &mut self.streams[slot as usize];
+        if stream.receiving == Receiving::Body && stream.recv_unacked >= self.window / 2 {
+            frame::put_window_update(&mut self.out.buf, stream.id, stream.recv_unacked);
+            stream.recv_window += i64::from(stream.recv_unacked);
+            stream.recv_unacked = 0;
+        }
+    }
+
     fn set_peer_window(&mut self, value: i64) -> Result<(), Reason> {
         if value > MAX_WINDOW {
             return Err(Reason::FlowControl);
@@ -690,6 +759,8 @@ impl Client {
         if self.next_id > frame::MAX_STREAM_ID {
             self.leave();
         }
+        self.crowd.enter();
+        self.resize();
         let out = &mut self.out.buf;
         let start = out.len();
         out.extend_from_slice(&[0; frame::HEADER_LEN]);
@@ -720,6 +791,7 @@ impl Client {
             recv: Inbox::default(),
             recv_window: STREAM_WINDOW.into(),
             recv_unacked: 0,
+            lent: 0,
             trailers: None,
             send_window: self.peer_window,
             send_end: ends,
@@ -760,6 +832,10 @@ impl Client {
 
     pub fn poll_data(&mut self, slot: u32, waker: &Waker) -> Poll<Result<Option<Bytes>, Broken>> {
         let stream = &mut self.streams[slot as usize];
+        // The client has taken the piece before this one.
+        stream.recv_unacked += std::mem::take(&mut stream.lent);
+        self.give_back(slot);
+        let stream = &mut self.streams[slot as usize];
         let Some(piece) = stream.recv.pop() else {
             return match stream.receiving {
                 Receiving::Ended => Poll::Ready(Ok(None)),
@@ -770,12 +846,7 @@ impl Client {
                 }
             };
         };
-        stream.recv_unacked += piece.len() as u32;
-        if stream.receiving == Receiving::Body && stream.recv_unacked >= STREAM_WINDOW / 2 {
-            frame::put_window_update(&mut self.out.buf, stream.id, stream.recv_unacked);
-            stream.recv_window += i64::from(stream.recv_unacked);
-            stream.recv_unacked = 0;
-        }
+        stream.lent = piece.len() as u32;
         Poll::Ready(Ok(Some(piece)))
     }
 
@@ -868,6 +939,7 @@ impl Client {
         stream.hints = VecDeque::new();
         stream.head = ResponseHead::new(Status::OK);
         stream.trailers = None;
+        self.crowd.leave();
         self.free.push(slot);
     }
 }

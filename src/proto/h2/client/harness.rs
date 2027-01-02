@@ -14,6 +14,7 @@ const EARLY_HINTS: u8 = 2;
 const SLOW: u8 = 4;
 const GIVES_UP: u8 = 8;
 const UNGREETED: u8 = 16;
+const CROWDED: u8 = 32;
 
 type Lines = Vec<(Vec<u8>, Vec<u8>, bool)>;
 type Table = (usize, usize, usize);
@@ -419,6 +420,10 @@ impl Proxy {
     }
 
     fn run(&mut self) {
+        if self.options & CROWDED != 0 {
+            let lean = &self.client.crowd.lean;
+            lean.set(!lean.get());
+        }
         for request in &mut self.requests {
             if request.is_none() && self.client.has_room() {
                 *request = Some(Request::open(
@@ -442,9 +447,11 @@ impl Proxy {
             self.origin.read(&mut self.client);
         }
         for stream in &self.client.streams {
-            let unread = i64::from(stream.recv_unacked);
+            let held = i64::from(stream.recv_unacked + stream.lent) + stream.recv.len() as i64;
             assert!(stream.id == 0 || stream.recv_window >= 0);
-            assert!(stream.recv_window + unread <= STREAM_WINDOW.into());
+            assert!(stream.recv_window + held <= STREAM_WINDOW.into());
+            let given_back = stream.recv_unacked < self.client.window / 2;
+            assert!(stream.receiving != Receiving::Body || given_back);
         }
     }
 
@@ -480,7 +487,7 @@ pub fn origin_input(data: &[u8]) {
         return;
     };
     let mut proxy = Proxy {
-        client: Client::new(MAX_HEAD, Rc::new(Notify::new())),
+        client: Client::new(MAX_HEAD, Rc::default(), Rc::default()),
         origin: Origin::new(),
         requests: [const { None }; REQUESTS],
         options,
@@ -518,6 +525,7 @@ pub fn origin_input(data: &[u8]) {
         proxy.client.release(request.slot);
     }
     assert_eq!(proxy.client.streams(), 0);
+    assert_eq!(proxy.client.crowd.open.get(), 0);
     proxy.origin.read(&mut proxy.client);
     assert!(proxy.origin.blocks.is_empty(), "every block was written");
 }

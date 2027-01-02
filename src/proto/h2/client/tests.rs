@@ -11,7 +11,7 @@ struct Origin {
 impl Origin {
     fn new() -> Origin {
         Origin {
-            client: Client::new(16 * 1024, Rc::default()),
+            client: Client::new(16 * 1024, Rc::default(), Rc::default()),
         }
     }
 
@@ -406,6 +406,84 @@ fn a_body_has_the_declared_length() {
     }
 }
 
+fn updates(received: &[(Head, Vec<u8>)]) -> Vec<(u32, u32)> {
+    let updates = received
+        .iter()
+        .filter(|(head, _)| head.kind == frame::WINDOW_UPDATE);
+    updates
+        .map(|(head, by)| (head.stream, frame::u32_at(by)))
+        .collect()
+}
+
+fn full_frames(stream: u32, bytes: u32) -> Vec<u8> {
+    data(stream, frame::MAX_FRAME, false).repeat(bytes as usize / frame::MAX_FRAME)
+}
+
+#[test]
+fn an_origin_may_send_more_once_the_client_has_taken_what_came() {
+    let mut origin = Origin::started(&[]);
+    let slot = origin.open(true);
+    origin.sends(&headers(1, &OK, false)).unwrap();
+    origin.sends(&full_frames(1, STREAM_WINDOW / 2)).unwrap();
+    origin.received();
+    let Poll::Ready(Ok(Some(piece))) = origin.client.poll_data(slot, Waker::noop()) else {
+        panic!("a piece");
+    };
+    assert_eq!(piece.len() as u32, STREAM_WINDOW / 2);
+    assert_eq!(
+        updates(&origin.received()),
+        [],
+        "the client is being sent it"
+    );
+    assert!(origin.client.poll_data(slot, Waker::noop()).is_pending());
+    assert_eq!(updates(&origin.received()), [(1, STREAM_WINDOW / 2)]);
+}
+
+#[test]
+fn a_crowd_has_smaller_windows_until_a_second_passes_without_one() {
+    let mut origin = Origin::started(&[]);
+    let told = |origin: &mut Origin| {
+        let received = origin.received();
+        let about = |(head, value): &(Head, Vec<u8>)| match head.kind {
+            frame::SETTINGS => Some((0, frame::u32_at(&value[2..]))),
+            frame::HEADERS => Some((head.stream, 0)),
+            _ => None,
+        };
+        received.iter().filter_map(about).collect::<Vec<_>>()
+    };
+    let mut slots: Vec<_> = (0..CROWD).map(|_| origin.open(true)).collect();
+    assert_eq!(told(&mut origin).len(), CROWD, "no word of a window");
+    slots.push(origin.open(true));
+    let id = 2 * CROWD as u32 + 1;
+    let expected = [(0, LEAN_WINDOW), (id, 0)];
+    assert_eq!(told(&mut origin), expected, "before the request");
+
+    for slot in slots.drain(1..) {
+        origin.client.release(slot);
+    }
+    origin.received();
+    origin.client.crowd.tick();
+    origin.open(true);
+    assert_eq!(told(&mut origin), [(id + 2, 0)], "there was a crowd");
+    origin.client.crowd.tick();
+    origin.open(true);
+    assert_eq!(told(&mut origin), [(0, STREAM_WINDOW), (id + 4, 0)]);
+}
+
+#[test]
+fn a_download_that_waits_goes_on_when_its_window_shrinks() {
+    let mut origin = Origin::started(&[]);
+    let slot = origin.open(true);
+    origin.sends(&headers(1, &OK, false)).unwrap();
+    origin.sends(&full_frames(1, LEAN_WINDOW)).unwrap();
+    while origin.client.poll_data(slot, Waker::noop()).is_ready() {}
+    assert_eq!(updates(&origin.received()), [], "little of its window");
+    origin.client.crowd.lean.set(true);
+    origin.open(true);
+    let all = [(1, LEAN_WINDOW)];
+    assert_eq!(updates(&origin.received()), all, "all of a small one");
+}
+
 #[test]
 fn a_reset_after_the_whole_response_only_stops_the_request() {
     let mut origin = Origin::started(&[]);
@@ -579,7 +657,7 @@ mod any_origin {
         fn frames_in_any_order_leave_no_request_waiting_and_none_past_its_limits(
             frames in proptest::collection::vec(a_frame(), 0..40),
             cut in 1usize..200,
-            options in 0u8..32,
+            options in 0u8..64,
         ) {
             let mut input = vec![options];
             for read in frames.concat().chunks(cut) {

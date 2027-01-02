@@ -347,6 +347,7 @@ pub(crate) struct Core {
     pub catalog: RefCell<Catalog>,
     pub bufs: BufPool,
     pub exchanges: ExchangePool,
+    pub crowd: Rc<crate::proto::h2::Crowd>,
     pub requests: slots::Slots,
     pub h3_requests: slots::Slots,
     pub h3_runners: crate::proto::h3::Runners,
@@ -389,6 +390,7 @@ impl Core {
             logins: RefCell::default(),
             bufs: BufPool::default(),
             exchanges: ExchangePool::default(),
+            crowd: Rc::default(),
             requests: slots::Slots::default(),
             h3_requests: slots::Slots::default(),
             h3_runners: crate::proto::h3::Runners::default(),
@@ -1186,6 +1188,7 @@ async fn tick(core: Rc<Core>) {
         every.tick().await;
         core.clock.tick();
         core.arrivals.tick();
+        core.crowd.tick();
         core.release_unused();
         core.access.flush();
         let dropped = core.access.take_dropped();
