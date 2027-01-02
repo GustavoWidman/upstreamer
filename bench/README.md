@@ -788,7 +788,7 @@ answered, those in flight at the end aside, or the run fails.
 
 `gzip` is what compressing a page costs when no cache keeps the result. The level
 decides that cost, so every server that has a setting for it compresses at 5.
-upstreamer always does. traefik and ferron have no setting and keep their own,
+traefik and ferron have no setting and keep their own,
 and the table shows the size each server sends. A server that compresses a page as
 it arrives makes every response a little different in length, so a response may be
 5% off the size of the ones checked before the window; the rest of the checks are

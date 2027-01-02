@@ -350,7 +350,7 @@ pub(crate) enum Action {
     TryFiles(FileProbeSpec),
     Headers(BTreeMap<String, Option<String>>),
     RequestHeaders(BTreeMap<String, Option<String>>),
-    Encode(Vec<EncodingName>),
+    Encode(Vec<CodingSpec>),
     Routes(Vec<Step>),
     FirstOf(Vec<Step>),
     Include(PathBuf),
@@ -534,6 +534,40 @@ pub(crate) enum EncodingName {
     Br,
     Zstd,
     Gzip,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodingSpec {
+    pub name: EncodingName,
+    pub level: Option<u8>,
+}
+
+impl<'de> Deserialize<'de> for CodingSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CodingSpec;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`br`, `zstd`, `gzip` or { gzip = a level from 1 to 9 }")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<CodingSpec, E> {
+                let name = EncodingName::deserialize(de::value::StrDeserializer::new(s))?;
+                Ok(CodingSpec { name, level: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CodingSpec, A::Error> {
+                let (Some((EncodingName::Gzip, level @ 1..=9)), None) =
+                    (map.next_entry()?, map.next_key::<String>()?)
+                else {
+                    return Err(de::Error::invalid_value(de::Unexpected::Map, &self));
+                };
+                Ok(CodingSpec {
+                    name: EncodingName::Gzip,
+                    level: Some(level),
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug)]

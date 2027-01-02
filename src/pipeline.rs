@@ -311,13 +311,15 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
         Decision::Encode(encoding) => {
             let body = std::mem::replace(&mut resp.body, Body::Empty);
             let head_only = ex.req.method == Method::Head;
-            let copy = original.and_then(|original| original.compressed(encoding, &body));
+            let gzip_level = ex.pending.encode.gzip_level;
+            let copy =
+                original.and_then(|original| original.compressed(encoding, gzip_level, &body));
             resp.body = match copy {
                 Some(copy) => {
                     encode::encoded_head(encoding, &mut resp.head);
                     copy
                 }
-                None => encode::wrap(encoding, body, &mut resp.head, head_only),
+                None => encode::wrap(encoding, gzip_level, body, &mut resp.head, head_only),
             };
             resp.head.vary_accept_encoding = true;
         }

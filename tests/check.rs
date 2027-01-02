@@ -566,6 +566,18 @@ fn corpus() -> Vec<(&'static str, String, &'static str, &'static str)> {
             "a/0: unknown variant `lz4`, expected one of `br`, `zstd`, `gzip`",
         ),
         (
+            "gzip level out of range",
+            at(r#"[{"encode":["zstd",{"gzip":10}]}]"#),
+            "/sites/0/routes/0/encode/1",
+            "a/0: invalid value: map, expected `br`, `zstd`, `gzip` or { gzip = a level from 1 to 9 }",
+        ),
+        (
+            "level of an encoding that has none",
+            at(r#"[{"encode":[{"zstd":3}]}]"#),
+            "/sites/0/routes/0/encode/0",
+            "a/0: invalid value: map, expected `br`, `zstd`, `gzip` or { gzip = a level from 1 to 9 }",
+        ),
+        (
             "header removal spelt true",
             at(r#"[{"headers":{"Server":true}}]"#),
             "/sites/0/routes/0/headers/Server",
@@ -634,7 +646,7 @@ fn a_body_limit_that_is_no_size_or_in_an_error_route_is_rejected() {
 #[test]
 fn the_same_mistake_gives_the_same_diagnostics_in_json_and_toml() {
     let cases = corpus();
-    assert_eq!(cases.len(), 20);
+    assert_eq!(cases.len(), 22);
     for (name, json, pointer, message) in cases {
         let toml = convert_to_toml(&json);
         let (from_json, from_toml) = (diagnostics_of("json", &json), diagnostics_of("toml", &toml));

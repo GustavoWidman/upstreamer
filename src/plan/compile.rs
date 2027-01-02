@@ -19,7 +19,7 @@ use super::{
     VarId,
 };
 use crate::config::{self, Config, Document, Format, OneOrMany};
-use crate::encode::{Encoding, EncodingSet};
+use crate::encode::{Encoding, EncodingSet, GZIP_LEVEL};
 use crate::msg::{HeaderName, Status};
 use crate::proto::h1::codec::MAX_HEADER_FIELDS;
 use regex_automata::meta::Regex;
@@ -565,7 +565,9 @@ impl<'s> Compiler<'s> {
                 Action::RequestHeaders(ops.into())
             }
             A::Encode(list) => {
-                Action::Encode(EncodingSet::new(list.iter().map(|&e| Encoding::from(e))))
+                let set = EncodingSet::new(list.iter().map(|coding| Encoding::from(coding.name)));
+                let level = list.iter().find_map(|coding| coding.level);
+                Action::Encode(set.with_gzip_level(level.unwrap_or(GZIP_LEVEL)))
             }
             A::Routes(steps) => Action::Block(self.nested(scope, |c| {
                 c.block(steps, BlockKind::Seq, ctx, &at.at("routes"))
