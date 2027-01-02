@@ -160,12 +160,12 @@ request and ignores what a server open to the world would refuse.
 
 ### A new machine
 
-`bench/setup-host.sh` turns a freshly installed Ubuntu 24.04 server into a
-bench host. It sets the hostname that picks the layout, masks every timer and
-the services that wake up on their own, loads the modules the network paths
-need, lets unprivileged users make namespaces, sets every CPU to the performance
-governor with turbo on, moves interrupts to the harness's core, makes the user
-`bench` and installs nix:
+`bench/setup-host.sh` turns a freshly installed Ubuntu 24.04 server into a bench
+host. It sets the hostname that picks the layout, masks every timer and the
+services that wake up on their own, loads the modules the network paths need,
+lets unprivileged users make namespaces, allows UDP buffers of 4 MiB, sets every
+CPU to the performance governor with turbo on, moves interrupts to the harness's
+core, makes the user `bench` and installs nix:
 
     ssh root@HOST 'bash -s' -- bench-epyc-7443p < bench/setup-host.sh
     ssh bench@HOST
