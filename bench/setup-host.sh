@@ -33,10 +33,12 @@ modprobe -a "${modules[@]}" 2> /dev/null || apt-get -qq install -y "linux-module
 modprobe -a "${modules[@]}"
 printf '%s\n' "${modules[@]}" > /etc/modules-load.d/bench.conf
 # The kernel's own 208 KiB would cap the UDP buffers that the load generator and the servers ask
-# for, without an error.
+# for, without an error. A virtual link delivers through the receiving CPU's input backlog, and the
+# packets an emulated delay releases at once overflow the kernel's own 1,000.
 cat > /etc/sysctl.d/90-bench.conf <<'EOF'
 kernel.apparmor_restrict_unprivileged_userns = 0
 net.core.bpf_jit_enable = 1
+net.core.netdev_max_backlog = 65536
 net.core.rmem_max = 4194304
 net.core.wmem_max = 4194304
 EOF
