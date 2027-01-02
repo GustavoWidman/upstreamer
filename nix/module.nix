@@ -638,7 +638,7 @@
         workers = mkOption {
           type = types.nullOr types.ints.positive;
           default = null;
-          description = "Worker threads, each pinned to one CPU. Null: one per CPU the service may run on.";
+          description = "Worker threads. Null: one per CPU the service may run on.";
         };
 
         http3 = mkOption {
@@ -1072,7 +1072,6 @@
             CacheDirectory = mkIf (cacheDir != null) cacheDir;
             CacheDirectoryMode = mkIf (cacheDir != null) "0700";
             ReadWritePaths = mkIf (writablePaths != [ ]) (map (d: "-${d}") writablePaths);
-            # @system-service keeps sched_setaffinity (worker pinning).
             SystemCallFilter = [
               "@system-service"
               "~@privileged"
